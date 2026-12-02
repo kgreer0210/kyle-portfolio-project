@@ -116,16 +116,20 @@ use it for texting.
   unknown or stale version gets a "please reload" answer and stores nothing.
   The stored page URL is server-owned too (`smsPageUrlFor`: the production
   `/sms` page, or a preview's own origin + `/sms`), never a submitted value
-  or the Referer. It stores a row, then emails Kyle the record including the
-  exact checkbox wording. It never sends a text or calls Twilio. Without
+  or the Referer. It stores a row, then emails Kyle a notice with only the
+  submitter's name and the `sms_consents` row id (the full record is in
+  Supabase). Never add the mobile number, the box state, the STOP status,
+  the consent version, or the consent wording to that email or anything
+  else sent to Resend: `/privacy` promises SMS opt-in data and consent go to
+  no third party except the texting provider (Twilio), per carrier error
+  30932 guidance. It never sends a text or calls Twilio. Without
   JavaScript the route redirects to `/sms?status=checked|unchecked|...`
   (`SMS_FORM_STATUSES`).
 - The visitor isn't verified, so the `/sms` response never depends on the
   number's history. Every checked submission gets the same
   `SMS_CHECKED_MESSAGE` ("If you ever texted STOP ..., text START ...").
-  Whether the number is still opted out by STOP goes only to Kyle's email,
-  which shows the box state and the effective status separately (opted in,
-  still opted out by STOP, or status unknown when the lookup failed).
+  The route doesn't look up STOP status; before texting a number, check
+  `sms_is_opted_out` (a checked form never clears a STOP).
 - `/api/sms-consent` order: same-site check (`isAllowedFormOrigin`: Origin,
   then Sec-Fetch-Site, then Referer, against the request host and
   kygrsolutions.com), JSON or urlencoded only, the shared rate limiter
@@ -140,7 +144,9 @@ use it for texting.
   one per event, with `method`:
   - `web_form`: an `/sms` submission, checked or not. This is the opt-in
     proof: name, `phone_e164`, `consent`, the exact `consent_text` and
-    `consent_version`, `occurred_at` (submitted), IP, user agent, page URL.
+    `consent_version`, `occurred_at` (submitted), IP, user agent, page URL
+    (required and non-blank for web form rows; keyword rows may leave it
+    null).
   - `sms_keyword`: a keyword texted to the Business number. Insert
     `consent = false` for STOP-type keywords and `consent = true` for
     START-type keywords, with `keyword` (upper-cased) and `occurred_at`

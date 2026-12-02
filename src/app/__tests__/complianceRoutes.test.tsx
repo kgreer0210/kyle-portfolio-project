@@ -58,13 +58,23 @@ describe("/privacy", () => {
       "whether or not you check the consent box, we store a record of the submission",
     );
     expect(body).toContain(
-      "We also email a copy of that record to ourselves through our email provider (Resend).",
+      "We get an email notice with your name through our email provider (Resend). That notice never includes your mobile number, whether you checked the box, or the consent wording.",
     );
+    expect(body).not.toContain("email a copy of that record");
+    // Carrier rule (30932): general service-provider sharing excludes SMS
+    // opt-in data, which goes only to the texting provider.
+    expect(body).toContain(
+      "Except for mobile phone numbers and text messaging opt-in data, which are excluded from this sharing, we share personal information only with service providers who help us operate our business (for example, hosting and email providers), or when required by law.",
+    );
+    expect(body).toContain(
+      "Text messaging originator opt-in data and consent will not be shared with any third parties, except with the providers that deliver text messages for us (Twilio).",
+    );
+    expect(body).not.toContain("except as needed to deliver these services");
     expect(body).toContain(
       "Contact. KYGR Solutions LLC, 162 Amelia Drive, Byron, GA 31008 · kylegreer@kygrsolutions.com · Text (478) 777-5799",
     );
     expect(body).toContain(
-      "Our site uses Google Analytics to understand traffic in aggregate, Sentry to diagnose errors, and Cloudflare Turnstile to block spam on our forms. These services may collect device and usage information such as IP address and browser type.",
+      "Our site uses Google Analytics to understand traffic in aggregate, Sentry to diagnose errors, and Cloudflare Turnstile to block spam in the site's chat assistant. These services may collect device and usage information such as IP address and browser type.",
     );
     expect(doc.querySelector('a[href="sms:+14787775799"]')?.textContent).toBe(
       "(478) 777-5799",

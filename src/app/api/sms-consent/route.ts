@@ -22,12 +22,12 @@ import {
   SMS_STALE_CONSENT_MESSAGE,
   SMS_UNCHECKED_MESSAGE,
 } from "@/data/smsConsent";
-import type { SmsEffectiveStatus } from "@/lib/notifications";
 
 /**
  * The /sms opt-in form. Stores a proof-of-consent record for every submission
- * and emails Kyle. It never sends a text message: the SMS campaign is not
- * approved, so nothing here talks to an SMS provider.
+ * and emails Kyle a notice with only the name and row id. It
+ * never sends a text message: the SMS campaign is not approved, so nothing
+ * here talks to an SMS provider.
  *
  * The page's form posts JSON from the browser. Without JavaScript it posts
  * application/x-www-form-urlencoded, and this route answers with a 303 back to
@@ -37,8 +37,9 @@ import type { SmsEffectiveStatus } from "@/lib/notifications";
  * and parsing, so rejected requests cost as little as possible.
  *
  * The visitor is not verified, so the response never depends on the number's
- * history: every checked submission gets the same message. Whether the
- * number is still opted out by an earlier STOP goes only to Kyle's email.
+ * history: every checked submission gets the same message, and the route
+ * never looks up STOP status. A checked form never clears a STOP; Kyle checks
+ * sms_is_opted_out before texting.
  */
 
 // Same budget as the contact form: 5 submissions per IP per 15 minutes.
@@ -166,62 +167,30 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
 
   // The record is the proof of consent, so it must be stored before the
   // visitor is told anything succeeded.
-  let supabase: ReturnType<typeof createAdminSupabaseClient>;
+  let recordId: string;
   try {
-    supabase = createAdminSupabaseClient();
-    const { error } = await supabase.from("sms_consents").insert(record);
+    const supabase = createAdminSupabaseClient();
+    const { data, error } = await supabase
+      .from("sms_consents")
+      .insert(record)
+      .select("id")
+      .single();
     if (error) {
       console.error("[sms-consent] Failed to store record:", error.code ?? "unknown");
       return { status: "error" };
     }
+    recordId = typeof data?.id === "string" ? data.id : "unknown";
   } catch (error) {
     console.error("[sms-consent] Failed to store record:", errorName(error));
     return { status: "error" };
   }
 
-  // A checked form never clears an SMS STOP; only texting START does. The
-  // lookup result goes only to Kyle's email, never to the visitor.
-  const effectiveStatus = record.consent
-    ? await lookUpEffectiveStatus(supabase, record.phone_e164)
-    : "not-checked";
-
-  await sendSmsConsentEmail({
-    name: record.name,
-    phoneE164: record.phone_e164,
-    consent: record.consent,
-    effectiveStatus,
-    consentText: record.consent_text,
-    consentVersion: record.consent_version,
-    submittedAt: record.occurred_at,
-    ipAddress: record.ip_address,
-    userAgent: record.user_agent,
-    pageUrl: record.page_url,
-  });
+  // A notice only: the name and the row id. The number, the box state, and
+  // the consent wording never go to the email provider; Kyle reads the full
+  // record in Supabase by its id.
+  await sendSmsConsentEmail({ name: record.name, recordId });
 
   return { status: record.consent ? "checked" : "unchecked" };
-}
-
-async function lookUpEffectiveStatus(
-  supabase: ReturnType<typeof createAdminSupabaseClient>,
-  phoneE164: string,
-): Promise<SmsEffectiveStatus> {
-  try {
-    const { data, error } = await supabase.rpc("sms_is_opted_out", {
-      p_phone_e164: phoneE164,
-    });
-    if (error) {
-      console.error("[sms-consent] Opt-out check failed:", error.code ?? "unknown");
-      return "unknown";
-    }
-    if (typeof data !== "boolean") {
-      console.error("[sms-consent] Opt-out check failed: unexpected result");
-      return "unknown";
-    }
-    return data ? "stopped" : "opted-in";
-  } catch (error) {
-    console.error("[sms-consent] Opt-out check failed:", errorName(error));
-    return "unknown";
-  }
 }
 
 const DONE_MESSAGES = {
