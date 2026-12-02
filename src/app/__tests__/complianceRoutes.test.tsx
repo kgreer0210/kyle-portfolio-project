@@ -58,7 +58,7 @@ describe("/privacy", () => {
       "whether or not you check the consent box, we store a record of the submission",
     );
     expect(body).toContain(
-      "We also send ourselves a short email notice through our email provider (Resend) with your name and whether you checked the box. That notice never includes your mobile number or the consent wording; the full record stays in our database.",
+      "We get an email notice with your name through our email provider (Resend). That notice never includes your mobile number, whether you checked the box, or the consent wording.",
     );
     expect(body).not.toContain("email a copy of that record");
     // Carrier rule (30932): general service-provider sharing excludes SMS

@@ -553,45 +553,15 @@ export async function sendChatDigestEmail(
 /* ------------------------------------------------------------------ */
 
 /**
- * The number's texting status after an /sms submission, for Kyle only:
- * - "opted-in": box checked and no outstanding SMS STOP.
- * - "stopped": box checked, but the number's latest keyword text was STOP; a
- *   checked form never clears that, only a START text does.
- * - "unknown": box checked, but the STOP lookup failed.
- * - "not-checked": box not checked; nothing changes.
- */
-export type SmsEffectiveStatus = "opted-in" | "stopped" | "unknown" | "not-checked";
-
-const SMS_EFFECTIVE_STATUS_LABELS: Record<
-  SmsEffectiveStatus,
-  { status: string; subject: string }
-> = {
-  "opted-in": { status: "Opted in", subject: "opted in" },
-  stopped: {
-    status:
-      "Still opted out by STOP: this number texted STOP earlier. Only a START text turns texts back on.",
-    subject: "still opted out by STOP",
-  },
-  unknown: {
-    status:
-      "Status unknown: the STOP lookup failed. Check sms_is_opted_out before texting this number.",
-    subject: "status unknown",
-  },
-  "not-checked": { status: "Not opted in", subject: "box not checked" },
-};
-
-/**
- * What Kyle's /sms notice may contain. The mobile number and the consent
- * wording are deliberately absent: SMS opt-in data goes only to the database
- * and the texting provider, never to the email provider. The full record is
- * the sms_consents row named by recordId.
+ * What Kyle's /sms notice may contain: the submitter's name and the
+ * sms_consents row id, nothing else. The mobile number, whether the box was
+ * checked, and the consent wording are SMS opt-in data, which /privacy
+ * promises goes to no third party except the texting provider (Twilio), so
+ * none of it goes to the email provider. Kyle reads the full record in
+ * Supabase by its id.
  */
 export interface SmsConsentEmailData {
   name: string;
-  /** Whether the consent box was checked. */
-  consent: boolean;
-  effectiveStatus: SmsEffectiveStatus;
-  consentVersion: string;
   /** The sms_consents row id. */
   recordId: string;
 }
@@ -601,17 +571,13 @@ export function buildSmsConsentEmail(data: SmsConsentEmailData): {
   html: string;
   text: string;
 } {
-  const label = SMS_EFFECTIVE_STATUS_LABELS[data.effectiveStatus];
-  const subject = `SMS form: ${data.name} (${label.subject})`;
+  const subject = `SMS form: ${data.name}`;
   const rows: Array<[string, string]> = [
     ["Name", data.name],
-    ["Box", data.consent ? "Checked" : "Not checked"],
-    ["Text status", label.status],
-    ["Consent version", data.consentVersion],
     ["Record id", data.recordId],
   ];
   const footer =
-    "The full record (mobile number, consent wording, time, IP, user agent, page) is in Supabase: sms_consents, by this record id. No text message was sent.";
+    "The full record is in Supabase: sms_consents, by this record id. No text message was sent.";
 
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto;">

@@ -64,10 +64,10 @@ export default function PrivacyPage() {
         whether or not you check the consent box, we store a record of the
         submission: your name, mobile number, whether you checked the box, the
         consent wording shown, the time, your IP address, your browser&apos;s
-        user agent, and the page address. We also send ourselves a short email
-        notice through our email provider (Resend) with your name and whether
-        you checked the box. That notice never includes your mobile number or
-        the consent wording; the full record stays in our database.
+        user agent, and the page address. We get an email notice with your
+        name through our email provider (Resend). That notice never includes
+        your mobile number, whether you checked the box, or the consent
+        wording.
       </p>
       <p>
         <strong>Sharing.</strong> We do not sell personal information. Except
