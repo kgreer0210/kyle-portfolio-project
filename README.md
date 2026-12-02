@@ -11,7 +11,7 @@ passkey authentication, and AI-assisted visitor and ticket workflows.
 - Tailwind CSS 4 and Motion
 - Supabase Auth and Postgres
 - Vercel AI SDK with OpenRouter
-- Resend email, Discord notifications, and Retell webhooks
+- Resend email and Discord notifications
 - Sentry monitoring
 
 The repository uses npm as its declared package manager.
@@ -52,7 +52,6 @@ are developing. Environment files are ignored by Git.
 | AI | `OPENROUTER_API_KEY` (SOW extraction, ticket triage, reply and update drafts) |
 | Email | `RESEND_API_KEY`, `CONTACT_EMAIL`, `NEXT_PUBLIC_SITE_URL` |
 | Notifications | `DISCORD_WEBHOOK_URL` |
-| Retell | `RETELL_API_KEY` |
 | Daily job | `CRON_SECRET` (Vercel Cron sends it as a bearer token to `/api/cron/daily`) |
 | Email replies | `RESEND_WEBHOOK_SECRET`, `INBOUND_REPLY_DOMAIN` (e.g. `reply.kygrsolutions.com`), `INBOUND_REPLY_SECRET`; all optional, and emails stay link-only until set |
 | Chat abuse protection | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_ALLOWED_HOSTNAMES`, `RATE_LIMIT_SECRET`; see [Chat abuse protection](#chat-abuse-protection) |
@@ -87,8 +86,7 @@ for schema changes.
   settings
 - Admin CRM: clients, projects, tickets, notes, billing metadata, and
   security settings
-- Integrations: contact email, Retell webhooks, Discord
-  notifications, and Sentry
+- Integrations: contact email, Discord notifications, and Sentry
 
 ### Projects
 
