@@ -1,8 +1,8 @@
 /**
  * Production adapters for the ticket desk's ports: Supabase (service role),
- * Resend, the OpenRouter triage, and the system clock. The SMS gateway and
- * Notion tasks are no-ops until their tickets land. Server-only: never import
- * this from client components.
+ * Resend, Twilio (SMS, disabled by default), the OpenRouter triage, and the
+ * system clock. Notion tasks are a no-op until their ticket lands.
+ * Server-only: never import this from client components.
  */
 import { getAdminNotificationEmails, ticketCategoryLabels, ticketPriorityLabels } from "@/lib/crm";
 import {
@@ -20,13 +20,15 @@ import type {
   DeskTicket,
   Mailer,
   NotionTasks,
-  SmsGateway,
+  TextContact,
   TicketPatch,
   TicketStore,
   Triage,
 } from "@/lib/ticketDesk/ports";
 import { triageTicket } from "@/lib/ticketTriage";
+import { createTwilioSmsGateway, getTwilioConfig } from "@/lib/twilio";
 import type {
+  BillingType,
   TicketCategory,
   TicketChannel,
   TicketMessageVisibility,
@@ -176,6 +178,80 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     listOrganizationMemberEmails(organizationId) {
       return listOrganizationMemberEmails(organizationId);
     },
+
+    async findContactByPhone(phoneE164): Promise<TextContact | null> {
+      const { data, error } = await supabase
+        .from("contact_phone_numbers")
+        .select("organization_id, contact_name, phone_e164, organizations(name, billing_type)")
+        .eq("phone_e164", phoneE164)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return null;
+      const organization = data.organizations as unknown as {
+        name?: string | null;
+        billing_type?: string | null;
+      } | null;
+      return {
+        organizationId: data.organization_id as string,
+        organizationName: organization?.name || "Unknown organization",
+        billingType: (organization?.billing_type as BillingType | null) ?? null,
+        contactName: data.contact_name as string,
+        phoneE164: data.phone_e164 as string,
+      };
+    },
+
+    async findLatestTicket(organizationId) {
+      const { data, error } = await supabase
+        .from("tickets")
+        .select(ticketColumns)
+        .eq("organization_id", organizationId)
+        .order("last_activity_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw error;
+      return data ? toDeskTicket(data) : null;
+    },
+
+    async claimInboundText(claim) {
+      const { error } = await supabase.from("inbound_texts").insert({
+        provider_message_id: claim.providerMessageId,
+        from_number: claim.fromNumber,
+        received_at: claim.receivedAt,
+      });
+      if (!error) return true;
+      // Unique violation on provider_message_id: a retried webhook.
+      if (error.code === "23505") return false;
+      throw error;
+    },
+
+    async linkInboundText(providerMessageId, ticketId) {
+      const { error } = await supabase
+        .from("inbound_texts")
+        .update({ ticket_id: ticketId })
+        .eq("provider_message_id", providerMessageId);
+      if (error) throw error;
+    },
+
+    async releaseInboundText(providerMessageId) {
+      const { error } = await supabase
+        .from("inbound_texts")
+        .delete()
+        .eq("provider_message_id", providerMessageId);
+      if (error) throw error;
+    },
+
+    async findTextNumberForTicket(ticketId) {
+      const { data, error } = await supabase
+        .from("inbound_texts")
+        .select("from_number")
+        .eq("ticket_id", ticketId)
+        .order("received_at", { ascending: false })
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw error;
+      return (data?.from_number as string | undefined) ?? null;
+    },
   };
 }
 
@@ -224,14 +300,6 @@ export const resendMailer: Mailer = {
   },
 };
 
-/** Texting isn't wired yet; nothing calls this until the SMS tickets land. */
-export const disabledSmsGateway: SmsGateway = {
-  async send(message) {
-    console.info("[ticket-desk] SMS gateway disabled; not sending to", message.to);
-    return { providerMessageId: null };
-  },
-};
-
 /** Notion sync isn't wired yet. */
 export const noopNotionTasks: NotionTasks = {
   async createTask() {
@@ -267,7 +335,8 @@ export function createProductionTicketDesk() {
   return createTicketDesk({
     store: createSupabaseTicketStore(supabase),
     mailer: resendMailer,
-    sms: disabledSmsGateway,
+    // Logs instead of sending unless SMS_GATEWAY_MODE=live (A2P approval).
+    sms: createTwilioSmsGateway(getTwilioConfig()),
     notion: noopNotionTasks,
     triage: createOpenRouterTriage(),
     clock: systemClock,

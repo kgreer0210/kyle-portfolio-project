@@ -1,0 +1,137 @@
+/**
+ * Twilio for the Business number: webhook signature checks, server-only
+ * config, and the SMS gateway adapter for the ticket desk. Server-only:
+ * never import this from client components.
+ *
+ * Hand-rolled (no `twilio` SDK), like the old Retell signature helper: the
+ * signature is a base64 HMAC-SHA1 of the URL plus the sorted form params,
+ * keyed by the auth token; sending is one REST call.
+ */
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { normalizePhoneNumber } from "@/lib/contactPhones";
+import type { SmsGateway } from "@/lib/ticketDesk/ports";
+
+export type SmsGatewayMode = "disabled" | "live";
+
+export interface TwilioConfig {
+  accountSid: string | null;
+  authToken: string;
+  messagingServiceSid: string | null;
+  /** The Business number, E.164. */
+  businessNumber: string | null;
+  /** Kyle's personal phone, E.164. Its texts are Relay replies, never client texts. */
+  kylePersonalPhone: string | null;
+  /** `disabled` (the default) logs texts instead of sending them, until A2P approval. */
+  smsMode: SmsGatewayMode;
+}
+
+type Env = Record<string, string | undefined>;
+
+function readPhone(value: string | undefined): string | null {
+  return value?.trim() ? normalizePhoneNumber(value) : null;
+}
+
+/**
+ * Twilio settings from the environment. Null without an auth token: inbound
+ * webhooks can't be verified, so texting is off.
+ */
+export function getTwilioConfig(env: Env = process.env): TwilioConfig | null {
+  const authToken = env.TWILIO_AUTH_TOKEN?.trim();
+  if (!authToken) return null;
+  return {
+    accountSid: env.TWILIO_ACCOUNT_SID?.trim() || null,
+    authToken,
+    messagingServiceSid: env.TWILIO_MESSAGING_SERVICE_SID?.trim() || null,
+    businessNumber: readPhone(env.TWILIO_BUSINESS_NUMBER),
+    kylePersonalPhone: readPhone(env.KYLE_PERSONAL_PHONE),
+    smsMode: env.SMS_GATEWAY_MODE?.trim().toLowerCase() === "live" ? "live" : "disabled",
+  };
+}
+
+/**
+ * Check `X-Twilio-Signature` against the public URL Twilio called and the
+ * POSTed form params. Never throws.
+ */
+export function verifyTwilioSignature(
+  authToken: string,
+  signature: string | null,
+  url: string,
+  params: URLSearchParams,
+): boolean {
+  if (!authToken || !signature) return false;
+
+  const data = [...new Set(params.keys())]
+    .sort()
+    .reduce((acc, key) => acc + params.getAll(key).map((value) => key + value).join(""), url);
+  const expected = createHmac("sha1", authToken).update(data).digest();
+
+  let received: Buffer;
+  try {
+    received = Buffer.from(signature, "base64");
+  } catch {
+    return false;
+  }
+  if (received.length !== expected.length) return false;
+  return timingSafeEqual(received, expected);
+}
+
+/** An empty TwiML reply: Twilio sends nothing back on its own. */
+export function emptyTwimlResponse(): Response {
+  return new Response("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response></Response>", {
+    status: 200,
+    headers: { "Content-Type": "text/xml" },
+  });
+}
+
+function maskNumber(phone: string) {
+  return phone.length > 4 ? `…${phone.slice(-4)}` : phone;
+}
+
+/**
+ * The desk's SMS gateway. Sends through the Messaging Service on the
+ * Business number when live; otherwise logs and sends nothing.
+ */
+export function createTwilioSmsGateway(
+  config: TwilioConfig | null,
+  fetchImpl: typeof fetch = fetch,
+): SmsGateway {
+  return {
+    async send({ to, body }) {
+      const live =
+        config?.smsMode === "live" && config.accountSid && config.messagingServiceSid
+          ? config
+          : null;
+      if (!live) {
+        if (config?.smsMode === "live") {
+          console.warn("[twilio] SMS_GATEWAY_MODE is live but Twilio is not fully configured");
+        }
+        console.info(
+          `[twilio] SMS gateway disabled; not sending ${body.length} chars to ${maskNumber(to)}`,
+        );
+        return { providerMessageId: null };
+      }
+
+      const response = await fetchImpl(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(live.accountSid!)}/Messages.json`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Basic ${Buffer.from(`${live.accountSid}:${live.authToken}`).toString("base64")}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            MessagingServiceSid: live.messagingServiceSid!,
+            To: to,
+            Body: body,
+          }),
+        },
+      );
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new Error(`Twilio send failed (${response.status}): ${detail.slice(0, 300)}`);
+      }
+      const data = (await response.json().catch(() => null)) as { sid?: string } | null;
+      return { providerMessageId: data?.sid ?? null };
+    },
+  };
+}

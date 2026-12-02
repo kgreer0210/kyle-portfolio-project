@@ -3,6 +3,8 @@ import { createAdminSupabaseClient } from "@/lib/supabase";
 const fallbackAdminName = "KYGR Solutions";
 const systemAuthorName = "System";
 const unknownAuthorName = "Unknown author";
+/** A client's text to the Business number: no login, so no author. */
+export const textMessageAuthorName = "Text message";
 
 /**
  * Resolves ticket message authors to display names.
@@ -53,8 +55,12 @@ export async function resolveTicketAuthorNames(
 export function getTicketAuthorLabel(args: {
   authorId?: string | null;
   isSystem?: boolean | null;
+  channel?: string | null;
   names: Map<string, string>;
 }): string {
+  if (!args.isSystem && !args.authorId && args.channel === "text") {
+    return textMessageAuthorName;
+  }
   if (args.isSystem || !args.authorId) {
     return systemAuthorName;
   }

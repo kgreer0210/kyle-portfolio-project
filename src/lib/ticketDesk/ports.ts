@@ -88,6 +88,23 @@ export interface AttachFilesInput {
   messageId?: string;
 }
 
+/** A client contact matched by a saved mobile number (Client setup). */
+export interface TextContact {
+  organizationId: string;
+  organizationName: string;
+  billingType: BillingType | null;
+  contactName: string;
+  phoneE164: string;
+}
+
+/** An inbound text's provider record, claimed before the desk acts on it. */
+export interface InboundTextClaim {
+  /** Provider message ID (Twilio MessageSid). Admin-only. */
+  providerMessageId: string;
+  fromNumber: string;
+  receivedAt: string;
+}
+
 /** Tickets, their messages and attachments, and who to tell about them. */
 export interface TicketStore {
   createTicket(input: NewTicket): Promise<DeskTicket>;
@@ -110,6 +127,22 @@ export interface TicketStore {
   ): Promise<boolean>;
   /** Email addresses of everyone in the client organization. */
   listOrganizationMemberEmails(organizationId: string): Promise<string[]>;
+
+  /** The client contact a mobile number (E.164) is saved to, if any. */
+  findContactByPhone(phoneE164: string): Promise<TextContact | null>;
+  /** The organization's Ticket with the most recent activity, any state. */
+  findLatestTicket(organizationId: string): Promise<DeskTicket | null>;
+  /**
+   * Record an inbound text's provider message ID. Returns false when it was
+   * already recorded, so a retried webhook is ignored.
+   */
+  claimInboundText(claim: InboundTextClaim): Promise<boolean>;
+  /** Link a claimed inbound text to the Ticket it opened or joined. */
+  linkInboundText(providerMessageId: string, ticketId: string): Promise<void>;
+  /** Forget a claim whose processing failed, so the provider's retry can succeed. */
+  releaseInboundText(providerMessageId: string): Promise<void>;
+  /** The number that most recently texted about this Ticket, for SMS replies. */
+  findTextNumberForTicket(ticketId: string): Promise<string | null>;
 }
 
 export interface TriageEmailSummary {
