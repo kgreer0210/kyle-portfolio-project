@@ -78,6 +78,19 @@ supabase db push
 Do not edit a migration that has already been applied. Add a later migration
 for schema changes.
 
+## Deployment
+
+Apply pending migrations to the target database before deploying the code
+that needs them. In particular, the `/sms` text-message opt-in form needs
+`supabase/migrations/20261202160000_sms_consents.sql` (the `sms_consents`
+table and `sms_is_opted_out` function). Apply it **before** this form
+deploys: without it, every `/sms` submission returns an error and nothing is
+stored.
+
+Sentry is configured in `sentry.server.config.ts` and `sentry.edge.config.ts`.
+Both scrub `/api/sms-consent` (see `src/lib/sentryScrub.ts`) so the mobile
+number, name, and opt-in choice never reach Sentry, as `/privacy` promises.
+
 ## Application areas
 
 - Public site: home, about, services, projects, and contact pages
