@@ -11,13 +11,8 @@ export type OnboardingStatus =
   | "reopened"
   | "skipped_legacy";
 export type TicketType = "request" | "issue";
-export type TicketStatus =
-  | "new"
-  | "open"
-  | "waiting_on_client"
-  | "in_progress"
-  | "resolved"
-  | "closed";
+/** A Ticket state (GLOSSARY.md): Open, Waiting on client, or Done. */
+export type TicketStatus = "open" | "waiting_on_client" | "done";
 export type TicketPriority = "low" | "normal" | "high" | "urgent";
 export type TicketCategory =
   | "website"

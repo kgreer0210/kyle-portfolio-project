@@ -13,7 +13,8 @@ import {
 } from "@/lib/projects";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
-import type { ProjectRequestStatus } from "@/types/crm";
+import { statusAfterReply } from "@/lib/ticket-replies";
+import type { ProjectRequestStatus, TicketStatus } from "@/types/crm";
 
 export const maxDuration = 60;
 
@@ -111,7 +112,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
             project_id: projectRequest.project_id,
             created_by: context.user.id,
             type: "request",
-            status: "new",
+            status: "open",
             priority: "normal",
             title: materialsTicketTitle(projectRequest.title),
             description: messageBody,
@@ -181,25 +182,15 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           .select("status")
           .eq("id", ticketId)
           .maybeSingle();
-        const existingStatus = existingTicket?.status as string | undefined;
-        const reopened =
-          existingStatus === "waiting_on_client" ||
-          existingStatus === "resolved" ||
-          existingStatus === "closed";
+        const statusChange = existingTicket
+          ? statusAfterReply(existingTicket.status as TicketStatus, "client", "public")
+          : null;
 
         await adminSupabase
           .from("tickets")
           .update({
             last_activity_at: new Date().toISOString(),
-            ...(reopened
-              ? {
-                  status: "open",
-                  resolved_at: null,
-                  closed_at: null,
-                  waiting_since: null,
-                  nudged_at: null,
-                }
-              : {}),
+            ...(statusChange ?? {}),
           })
           .eq("id", ticketId);
 

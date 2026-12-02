@@ -121,6 +121,13 @@ client-visible tasks, requests, updates, and project support in separate tabs.
 
 ### Tickets and AI triage
 
+A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
+see GLOSSARY.md). Admin may set any of the three. A public client reply on a
+Waiting-on-client or Done Ticket reopens it to Open (`statusAfterReply` in
+`src/lib/ticket-replies.ts`). The only status email a client gets is one Done
+notice when a Ticket moves to Done. The daily cron does not nudge or
+auto-resolve Tickets. The portal's open view is Open plus Waiting on client.
+
 New client tickets are triaged after creation. AI may add an internal-only
 analysis note, raise priority, infer category, and enrich the admin email. A
 triage failure must not block ticket creation. Never return internal notes to a

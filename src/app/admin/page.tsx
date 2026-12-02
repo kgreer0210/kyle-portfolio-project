@@ -142,7 +142,7 @@ export default async function AdminDashboardPage() {
   });
 
   const awaitingReply = activeTickets
-    .filter((ticket) => ticket.status === "new" || ticket.status === "open")
+    .filter((ticket) => ticket.status === "open")
     .sort(
       (a, b) =>
         new Date(a.last_activity_at).getTime() -

@@ -224,12 +224,9 @@ export const onboardingSteps: OnboardingStepDefinition[] = [
 ];
 
 export const ticketStatusLabels: Record<TicketStatus, string> = {
-  new: "New",
   open: "Open",
   waiting_on_client: "Waiting on client",
-  in_progress: "In progress",
-  resolved: "Resolved",
-  closed: "Closed",
+  done: "Done",
 };
 
 export const ticketPriorities: TicketPriority[] = [
@@ -299,21 +296,8 @@ export function isTicketCategory(value: string): value is TicketCategory {
   return (ticketCategories as string[]).includes(value);
 }
 
-export const ticketStatusTransitions: Record<TicketStatus, TicketStatus[]> = {
-  new: ["open", "in_progress", "waiting_on_client", "resolved", "closed"],
-  open: ["in_progress", "waiting_on_client", "resolved", "closed"],
-  waiting_on_client: ["open", "in_progress", "resolved", "closed"],
-  in_progress: ["open", "waiting_on_client", "resolved", "closed"],
-  resolved: ["closed", "open"],
-  closed: ["open"],
-};
-
-export const activeTicketStatuses: TicketStatus[] = [
-  "new",
-  "open",
-  "waiting_on_client",
-  "in_progress",
-];
+/** Not Done yet: the portal's and admin's "open" view. */
+export const activeTicketStatuses: TicketStatus[] = ["open", "waiting_on_client"];
 
 export const onboardingStatusLabels: Record<OnboardingStatus, string> = {
   not_started: "Not started",

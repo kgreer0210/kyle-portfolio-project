@@ -181,7 +181,7 @@ export async function POST(request: NextRequest) {
         organization_id: context.membership.organization_id,
         created_by: context.user.id,
         type,
-        status: "new",
+        status: "open",
         priority,
         category: clientCategory,
         project_id: projectId,

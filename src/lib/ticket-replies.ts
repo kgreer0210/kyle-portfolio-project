@@ -19,16 +19,13 @@ export interface ReplyAuthor {
 
 export interface TicketStatusChange {
   status: TicketStatus;
-  resolved_at?: null;
-  closed_at?: null;
-  waiting_since?: null;
-  nudged_at?: null;
+  done_at: null;
 }
 
 /**
  * How a ticket's status reacts to a new message. A client reply reopens a
- * ticket that was waiting on them or already resolved/closed; admin replies
- * and internal notes never change status.
+ * Waiting-on-client or Done ticket to Open; admin replies and internal notes
+ * never change status.
  */
 export function statusAfterReply(
   currentStatus: TicketStatus,
@@ -39,12 +36,8 @@ export function statusAfterReply(
     return null;
   }
 
-  if (currentStatus === "waiting_on_client") {
-    return { status: "open", waiting_since: null, nudged_at: null };
-  }
-
-  if (currentStatus === "resolved" || currentStatus === "closed") {
-    return { status: "open", resolved_at: null, closed_at: null, waiting_since: null, nudged_at: null };
+  if (currentStatus === "waiting_on_client" || currentStatus === "done") {
+    return { status: "open", done_at: null };
   }
 
   return null;

@@ -110,19 +110,21 @@ describe("Resend webhook verification", () => {
 });
 
 describe("statusAfterReply", () => {
-  it("reopens waiting, resolved, and closed tickets on a client reply", () => {
+  it("reopens Waiting-on-client and Done tickets on a client reply", () => {
     expect(statusAfterReply("waiting_on_client", "client", "public")).toEqual({
       status: "open",
-      waiting_since: null,
-      nudged_at: null,
+      done_at: null,
     });
-    expect(statusAfterReply("resolved", "client", "public")?.status).toBe("open");
-    expect(statusAfterReply("closed", "client", "public")?.status).toBe("open");
+    expect(statusAfterReply("done", "client", "public")).toEqual({
+      status: "open",
+      done_at: null,
+    });
   });
 
-  it("leaves status alone for admins, internal notes, and active tickets", () => {
+  it("leaves status alone for admins, internal notes, and Open tickets", () => {
     expect(statusAfterReply("waiting_on_client", "admin", "public")).toBeNull();
-    expect(statusAfterReply("resolved", "admin", "internal")).toBeNull();
-    expect(statusAfterReply("in_progress", "client", "public")).toBeNull();
+    expect(statusAfterReply("done", "admin", "public")).toBeNull();
+    expect(statusAfterReply("done", "client", "internal")).toBeNull();
+    expect(statusAfterReply("open", "client", "public")).toBeNull();
   });
 });

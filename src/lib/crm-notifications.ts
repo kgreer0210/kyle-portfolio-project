@@ -1,14 +1,9 @@
 import { Resend } from "resend";
 import { BUSINESS_EMAIL } from "@/data/contact";
 import { createAdminSupabaseClient } from "@/lib/supabase";
-import {
-  getAdminNotificationEmails,
-  getSiteUrl,
-  ticketStatusLabels,
-} from "@/lib/crm";
+import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
-import type { TicketStatus } from "@/types/crm";
 
 /**
  * Ticket titles are client-supplied and only trimmed/length-capped on the way in,
@@ -331,32 +326,29 @@ export async function sendTicketReplyNotifications(args: {
   ]);
 }
 
-export async function sendTicketStatusChangeNotifications(args: {
+/**
+ * The one status email a client gets: their Ticket is Done. Other status
+ * changes are silent (see GLOSSARY.md, "Ticket state").
+ */
+export async function sendTicketDoneEmail(args: {
   organizationId: string;
-  organizationName: string;
   ticketId: string;
   title: string;
-  status: TicketStatus;
 }) {
   const recipients = await getOrganizationMemberEmails(args.organizationId);
-  const statusLabel = ticketStatusLabels[args.status] || args.status;
+  if (recipients.length === 0) return;
   const portalUrl = getPortalTicketUrl(args.ticketId);
-  const needsClientReply = args.status === "waiting_on_client";
-  const prompt = needsClientReply
-    ? "We need some more information from you before we can continue."
-    : "";
 
   await sendEmail({
     to: recipients,
     replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`Ticket update: ${args.title}`),
+    subject: toEmailSubject(`Done: ${args.title}`),
     html: `
-      <p>Your ticket <strong>${escapeHtml(args.title)}</strong> was updated.</p>
-      <p>New status: <strong>${escapeHtml(statusLabel)}</strong></p>
-      ${prompt ? `<p>${escapeHtml(prompt)}</p>` : ""}
-      ${ticketCallToActionHtml(portalUrl, needsClientReply ? "View and reply in the portal" : "View ticket")}
+      <p>Your ticket <strong>${escapeHtml(args.title)}</strong> is done.</p>
+      <p>Something not right? Reply to this email and the ticket reopens.</p>
+      ${ticketCallToActionHtml(portalUrl, "View ticket")}
     `,
-    text: `Your ticket "${args.title}" is now ${statusLabel}.${prompt ? ` ${prompt}` : ""}\n\n${ticketCallToActionText(portalUrl, needsClientReply ? "View and reply in the portal" : "View ticket")}`,
+    text: `Your ticket "${args.title}" is done. Something not right? Reply to this email and the ticket reopens.\n\n${ticketCallToActionText(portalUrl, "View ticket")}`,
   });
 }
 
@@ -393,51 +385,6 @@ export async function sendPortalAccessLinkEmail(args: {
 
 function getPortalHomeUrl() {
   return `${getSiteUrl()}/portal`;
-}
-
-export async function sendWaitingNudgeEmail(args: {
-  organizationId: string;
-  ticketId: string;
-  title: string;
-  idempotencyKey?: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0) return false;
-  const portalUrl = getPortalTicketUrl(args.ticketId);
-
-  return sendEmail({
-    to: recipients,
-    replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`Quick reminder: ${args.title}`),
-    html: `
-      <p>Just a friendly reminder: your ticket <strong>${escapeHtml(args.title)}</strong> is waiting on a reply from you before Kyle can keep going.</p>
-      ${ticketCallToActionHtml(portalUrl, "View and reply in the portal")}
-    `,
-    text: `Just a friendly reminder: your ticket "${args.title}" is waiting on a reply from you before Kyle can keep going.\n\n${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
-    idempotencyKey: args.idempotencyKey,
-  });
-}
-
-export async function sendAutoResolvedEmail(args: {
-  organizationId: string;
-  ticketId: string;
-  title: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0) return;
-  const portalUrl = getPortalTicketUrl(args.ticketId);
-
-  await sendEmail({
-    to: recipients,
-    replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`Ticket closed for now: ${args.title}`),
-    html: `
-      <p>We haven't heard back on <strong>${escapeHtml(args.title)}</strong>, so it's been marked resolved for now.</p>
-      <p>Still need help? Reply on the ticket and it reopens automatically.</p>
-      ${ticketCallToActionHtml(portalUrl, "View ticket")}
-    `,
-    text: `We haven't heard back on "${args.title}", so it's been marked resolved for now. Still need help? Reply on the ticket and it reopens automatically.\n\n${ticketCallToActionText(portalUrl, "View ticket")}`,
-  });
 }
 
 export async function sendRequestReminderEmail(args: {

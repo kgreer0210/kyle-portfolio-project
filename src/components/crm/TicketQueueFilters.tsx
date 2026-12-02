@@ -7,9 +7,7 @@ import {
   ticketPriorityLabels,
   ticketStatusLabels,
 } from "@/lib/crm";
-import type { TicketStatus } from "@/types/crm";
-
-const statusOptions = Object.keys(ticketStatusLabels) as TicketStatus[];
+import { ticketStatuses } from "@/lib/ticketStatus";
 
 interface TicketQueueFiltersProps {
   view: string;
@@ -86,7 +84,7 @@ export default function TicketQueueFilters({
         className={selectClasses}
       >
         <option value="">All statuses</option>
-        {statusOptions.map((value) => (
+        {ticketStatuses.map((value) => (
           <option key={value} value={value}>
             {ticketStatusLabels[value]}
           </option>
