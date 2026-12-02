@@ -64,7 +64,9 @@ _Avoid_: Triage (that means the AI analysis of a new Ticket), lead (until assign
 **SMS consent**:
 A number's choice to get texts from the Business number: opted in through the
 /sms form or START, or opted out with STOP. Every choice is one row in the
-consent and opt-out record; the latest one decides. HELP is not a choice.
+consent and opt-out record. Only STOP and START decide whether a number is
+opted out (the latest wins); a form opt-in never clears a STOP. HELP is not a
+choice.
 _Avoid_: Subscription, opt-out list
 
 **Ticket state**:

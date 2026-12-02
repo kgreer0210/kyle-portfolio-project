@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import LegalPage from "@/components/LegalPage";
-import SmsOptInForm, { type SmsFormStatus } from "@/components/SmsOptInForm";
+import SmsOptInForm from "@/components/SmsOptInForm";
+import { SMS_FORM_STATUSES } from "@/data/smsConsent";
 import {
   LEGAL_ENTITY_NAME,
   SMS_BUSINESS_NUMBER,
@@ -17,14 +18,6 @@ export const metadata: Metadata = {
   },
 };
 
-const FORM_STATUSES: SmsFormStatus[] = [
-  "opted-in",
-  "not-opted-in",
-  "invalid",
-  "rate-limited",
-  "error",
-];
-
 interface SmsPageProps {
   searchParams?: Promise<{ status?: string | string[] }>;
 }
@@ -32,7 +25,7 @@ interface SmsPageProps {
 export default async function SmsPage({ searchParams }: SmsPageProps) {
   // Set only after a form post without JavaScript (see /api/sms-consent).
   const status = firstParam(((await searchParams) ?? {}).status);
-  const initialStatus = FORM_STATUSES.find((value) => value === status);
+  const initialStatus = SMS_FORM_STATUSES.find((value) => value === status);
 
   return (
     <LegalPage title="Get project updates by text">

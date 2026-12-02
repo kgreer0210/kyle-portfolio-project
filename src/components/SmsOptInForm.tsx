@@ -3,23 +3,31 @@
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import {
   SMS_CONSENT_STATEMENT,
+  SMS_CONSENT_VERSION,
   SMS_NOT_OPTED_IN_MESSAGE,
   SMS_OPTED_IN_MESSAGE,
+  SMS_STALE_CONSENT_MESSAGE,
+  SMS_STOPPED_MESSAGE,
+  type SmsFormStatus,
 } from "@/data/smsConsent";
 import {
   MAX_NAME_LENGTH,
   normalizeUsMobileNumber,
+  SMS_PAGE_URL,
   type SmsConsentFieldErrors,
 } from "@/lib/smsConsent";
 
-export type SmsFormStatus =
-  | "opted-in"
-  | "not-opted-in"
-  | "invalid"
-  | "rate-limited"
-  | "error";
+type DoneStatus = Extract<SmsFormStatus, "opted-in" | "not-opted-in" | "stopped">;
+type ErrorStatus = Exclude<SmsFormStatus, DoneStatus>;
 
-const ERROR_MESSAGES: Record<"invalid" | "rate-limited" | "error", string> = {
+const DONE_MESSAGES: Record<DoneStatus, string> = {
+  "opted-in": SMS_OPTED_IN_MESSAGE,
+  "not-opted-in": SMS_NOT_OPTED_IN_MESSAGE,
+  stopped: SMS_STOPPED_MESSAGE,
+};
+
+const ERROR_MESSAGES: Record<ErrorStatus, string> = {
+  stale: SMS_STALE_CONSENT_MESSAGE,
   invalid: "Please enter your name and a valid US mobile number.",
   "rate-limited": "Too many requests. Please try again in a few minutes.",
   error: "An unexpected error occurred. Please try again later.",
@@ -31,15 +39,20 @@ const LABEL_CLASS =
   "block text-text-primary mb-2 font-medium text-sm sm:text-base";
 
 type Result =
-  | { kind: "done"; consent: boolean }
+  | { kind: "done"; status: DoneStatus }
   | { kind: "error"; message: string }
   | null;
 
+function isDoneStatus(status: unknown): status is DoneStatus {
+  return (
+    typeof status === "string" && Object.prototype.hasOwnProperty.call(DONE_MESSAGES, status)
+  );
+}
+
 function resultFromStatus(status: SmsFormStatus | undefined): Result {
-  if (status === "opted-in") return { kind: "done", consent: true };
-  if (status === "not-opted-in") return { kind: "done", consent: false };
-  if (status) return { kind: "error", message: ERROR_MESSAGES[status] };
-  return null;
+  if (!status) return null;
+  if (isDoneStatus(status)) return { kind: "done", status };
+  return { kind: "error", message: ERROR_MESSAGES[status] };
 }
 
 function validate(name: string, phone: string): SmsConsentFieldErrors {
@@ -56,8 +69,9 @@ function validate(name: string, phone: string): SmsConsentFieldErrors {
 /**
  * The public SMS opt-in form. The consent box starts unchecked and is never
  * required: the form submits either way, and the server records whether it
- * was checked. Without JavaScript the form posts to the same route, which
- * redirects back to /sms?status=...
+ * was checked. Both paths submit the consent version shown and the page URL.
+ * Without JavaScript the form posts to the same route, which redirects back
+ * to /sms?status=...
  */
 export default function SmsOptInForm({
   initialStatus,
@@ -80,9 +94,7 @@ export default function SmsOptInForm({
         role="status"
         className="p-5 rounded-lg bg-green-900/30 border border-green-500 text-green-100"
       >
-        <p className="font-semibold">
-          {result.consent ? SMS_OPTED_IN_MESSAGE : SMS_NOT_OPTED_IN_MESSAGE}
-        </p>
+        <p className="font-semibold">{DONE_MESSAGES[result.status]}</p>
       </div>
     );
   }
@@ -109,11 +121,12 @@ export default function SmsOptInForm({
           phone,
           consent,
           website,
+          consentVersion: SMS_CONSENT_VERSION,
           pageUrl: window.location.href,
         }),
       });
       const data = (await response.json()) as {
-        consent?: boolean;
+        status?: string;
         error?: string;
         errors?: SmsConsentFieldErrors;
       };
@@ -127,7 +140,10 @@ export default function SmsOptInForm({
         return;
       }
 
-      setResult({ kind: "done", consent: data.consent === true });
+      setResult({
+        kind: "done",
+        status: isDoneStatus(data.status) ? data.status : "not-opted-in",
+      });
     } catch {
       setResult({ kind: "error", message: ERROR_MESSAGES.error });
     } finally {
@@ -202,6 +218,10 @@ export default function SmsOptInForm({
           </p>
         ) : null}
       </div>
+
+      {/* Sent by the no-JavaScript post too; the fetch path sends its own. */}
+      <input type="hidden" name="consentVersion" value={SMS_CONSENT_VERSION} />
+      <input type="hidden" name="pageUrl" value={SMS_PAGE_URL} />
 
       {/* Honeypot: hidden from people, filled only by bots. */}
       <div className="hidden" aria-hidden="true">

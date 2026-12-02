@@ -4,9 +4,11 @@
  * share the phone validation with the API route.
  */
 
-import { SMS_CONSENT_TEXT, SMS_CONSENT_VERSION } from "@/data/smsConsent";
+import { CANONICAL_SITE_URL } from "@/lib/siteUrl";
 
 export const MAX_NAME_LENGTH = 100;
+/** The /sms page URL the native (no-JavaScript) form submits as `pageUrl`. */
+export const SMS_PAGE_URL = `${CANONICAL_SITE_URL}/sms`;
 const MAX_USER_AGENT_LENGTH = 1024;
 const MAX_PAGE_URL_LENGTH = 2048;
 
@@ -111,7 +113,7 @@ export interface SmsConsentRecord {
   occurred_at: string;
   ip_address: string | null;
   user_agent: string | null;
-  page_url: string | null;
+  page_url: string;
 }
 
 function clip(value: string | null | undefined, max: number): string | null {
@@ -135,20 +137,25 @@ export function cleanPageUrl(value: unknown): string | null {
 }
 
 /**
- * The proof-of-consent record. The consent text and version are always the
- * server's current values, which are what the page rendered.
+ * The proof-of-consent record. `consentText` is the server-owned text for the
+ * `consentVersion` the form submitted (see `resolveSmsConsentText`), never
+ * text sent by the browser.
  */
 export function buildSmsConsentRecord({
   submission,
+  consentVersion,
+  consentText,
   ipAddress,
   userAgent,
   pageUrl,
   now,
 }: {
   submission: SmsConsentSubmission;
+  consentVersion: string;
+  consentText: string;
   ipAddress: string | null;
   userAgent: string | null;
-  pageUrl: string | null;
+  pageUrl: string;
   now: Date;
 }): SmsConsentRecord {
   return {
@@ -156,8 +163,8 @@ export function buildSmsConsentRecord({
     name: submission.name,
     phone_e164: submission.phoneE164,
     consent: submission.consent,
-    consent_text: SMS_CONSENT_TEXT,
-    consent_version: SMS_CONSENT_VERSION,
+    consent_text: consentText,
+    consent_version: consentVersion,
     occurred_at: now.toISOString(),
     ip_address: ipAddress,
     user_agent: clip(userAgent, MAX_USER_AGENT_LENGTH),

@@ -5,7 +5,11 @@ import {
   normalizeUsMobileNumber,
   parseSmsConsentInput,
 } from "../smsConsent";
-import { SMS_CONSENT_TEXT, SMS_CONSENT_VERSION } from "@/data/smsConsent";
+import {
+  resolveSmsConsentText,
+  SMS_CONSENT_TEXT,
+  SMS_CONSENT_VERSION,
+} from "@/data/smsConsent";
 
 describe("normalizeUsMobileNumber", () => {
   it.each([
@@ -78,6 +82,8 @@ describe("buildSmsConsentRecord", () => {
   it("records the server's consent text and version with the submission metadata", () => {
     const record = buildSmsConsentRecord({
       submission: { name: "Pat", phoneE164: "+14785550123", consent: true },
+      consentVersion: SMS_CONSENT_VERSION,
+      consentText: SMS_CONSENT_TEXT,
       ipAddress: "203.0.113.9",
       userAgent: "  Mozilla/5.0  ",
       pageUrl: "https://www.kygrsolutions.com/sms",
@@ -102,5 +108,14 @@ describe("buildSmsConsentRecord", () => {
       "I agree to receive customer care text messages from KYGR Solutions LLC at the mobile number provided, about my support requests and project updates. Message frequency varies. Message & data rates may apply. Reply HELP for help, STOP to opt out. Consent is not a condition of purchase. Terms · Privacy Policy",
     );
     expect(SMS_CONSENT_VERSION).toBe("sms-consent-v1-2026-12-02");
+  });
+});
+
+describe("resolveSmsConsentText", () => {
+  it("returns the server's text for the current version only", () => {
+    expect(resolveSmsConsentText(SMS_CONSENT_VERSION)).toBe(SMS_CONSENT_TEXT);
+    expect(resolveSmsConsentText("sms-consent-v0")).toBeNull();
+    expect(resolveSmsConsentText("toString")).toBeNull();
+    expect(resolveSmsConsentText(undefined)).toBeNull();
   });
 });
