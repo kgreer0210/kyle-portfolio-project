@@ -81,11 +81,17 @@ describe("/terms", () => {
       "Terms of Service — KYGR Solutions LLC",
     );
     expect(doc.getElementById("sms-terms")?.textContent).toBe("SMS Program Terms");
+    // Same program scope as the /sms checkbox.
+    const scope = "from Kyle at KYGR Solutions LLC about your support requests and project updates";
+    expect(body).toContain(`Customer care text messages ${scope}`);
+    expect(SMS_CONSENT_TEXT).toContain(
+      "customer care text messages from Kyle at KYGR Solutions LLC at the mobile number provided, about my support requests and project updates.",
+    );
     expect(body).toContain("These terms are governed by the laws of the State of Georgia.");
     expect(body).toContain(
       "Program: KYGR Solutions Client Support texts, sent by KYGR Solutions LLC from (478) 777-5799.",
     );
-    expect(body).toContain("Frequency: Message frequency varies based on your requests.");
+    expect(body).toContain("Frequency: Message frequency varies.");
     expect(body).toContain("Cost: Msg & data rates may apply.");
     expect(body).toContain("Opt out: Reply STOP at any time to stop all messages. Reply START to resume.");
     expect(body).toContain(
@@ -144,26 +150,27 @@ describe("/sms", () => {
       ["Privacy Policy", "/privacy"],
     ]);
 
-    // The no-JavaScript post carries the consent version shown and the page URL.
-    const hidden = (field: string) =>
-      doc.querySelector<HTMLInputElement>(`input[type="hidden"][name="${field}"]`)?.value;
-    expect(hidden("consentVersion")).toBe(SMS_CONSENT_VERSION);
-    expect(hidden("pageUrl")).toBe("https://www.kygrsolutions.com/sms");
+    // The no-JavaScript post carries the consent version shown. The server
+    // owns the stored page URL, so there's no pageUrl field.
+    const hidden = [...doc.querySelectorAll<HTMLInputElement>('input[type="hidden"]')];
+    expect(hidden.map((input) => [input.name, input.value])).toEqual([
+      ["consentVersion", SMS_CONSENT_VERSION],
+    ]);
 
     expect(doc.querySelector('button[type="submit"]')?.textContent).toBe("Submit");
     expectNothingHidden(doc);
   });
 
   it("shows the outcome after a form post without JavaScript", async () => {
-    expect(text(await smsDocument("opted-in"))).toContain(
-      "Thanks, I got your info and you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
+    expect(text(await smsDocument("checked"))).toContain(
+      "Thanks, I got your info. If you ever texted STOP to (478) 777-5799, text START to that number to turn texts back on.",
     );
-    expect(text(await smsDocument("not-opted-in"))).toContain(
+    expect(text(await smsDocument("unchecked"))).toContain(
       "Thanks, I got your info. You haven't opted in to text messages.",
     );
-    expect(text(await smsDocument("stopped"))).toContain(
-      "This number texted STOP earlier, so I won't text it until you text START to (478) 777-5799.",
-    );
+    // There is no separate "stopped" state for visitors.
+    expect(text(await smsDocument("stopped"))).not.toContain("texted STOP");
+    expect((await smsDocument("stopped")).querySelector("form")).not.toBeNull();
     const stale = await smsDocument("stale");
     expect(stale.querySelector('[role="alert"]')?.textContent).toBe(
       "This page has changed since you opened it. Please reload it and submit again.",

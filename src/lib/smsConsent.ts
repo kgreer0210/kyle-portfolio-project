@@ -7,10 +7,10 @@
 import { CANONICAL_SITE_URL } from "@/lib/siteUrl";
 
 export const MAX_NAME_LENGTH = 100;
-/** The /sms page URL the native (no-JavaScript) form submits as `pageUrl`. */
+/** The production /sms page, stored as the page URL of production submissions. */
 export const SMS_PAGE_URL = `${CANONICAL_SITE_URL}/sms`;
 const MAX_USER_AGENT_LENGTH = 1024;
-const MAX_PAGE_URL_LENGTH = 2048;
+const CANONICAL_HOSTS = new Set(["kygrsolutions.com", "www.kygrsolutions.com"]);
 
 // Formatting people type around a number. Anything else is rejected.
 const FORMATTING = /[\s().-]/g;
@@ -121,18 +121,20 @@ function clip(value: string | null | undefined, max: number): string | null {
   return trimmed ? trimmed.slice(0, max) : null;
 }
 
-/** Keep only an absolute http(s) URL; anything else is not a page URL. */
-export function cleanPageUrl(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const candidate = value.trim();
-  if (!candidate || candidate.length > MAX_PAGE_URL_LENGTH) return null;
+/**
+ * The page URL stored with a submission, owned by the server: the production
+ * /sms page, or for a preview deployment the request's own origin + "/sms".
+ * Never the submitted value or the Referer, and never credentials, a query,
+ * or a fragment (URL.origin carries none of them).
+ */
+export function smsPageUrlFor(requestUrl: string): string {
   try {
-    const url = new URL(candidate);
-    return url.protocol === "https:" || url.protocol === "http:"
-      ? url.toString()
-      : null;
+    const url = new URL(requestUrl);
+    if (CANONICAL_HOSTS.has(url.hostname)) return SMS_PAGE_URL;
+    if (url.protocol !== "https:" && url.protocol !== "http:") return SMS_PAGE_URL;
+    return `${url.origin}/sms`;
   } catch {
-    return null;
+    return SMS_PAGE_URL;
   }
 }
 

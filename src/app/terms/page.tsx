@@ -48,14 +48,14 @@ export default function TermsPage() {
           who opt in.
         </li>
         <li>
-          <strong>What you&apos;ll receive:</strong> Customer care messages
-          about your support requests, such as request acknowledgements,
-          replies, and completion notices. No marketing or promotional
-          messages.
+          <strong>What you&apos;ll receive:</strong> Customer care text
+          messages from Kyle at {LEGAL_ENTITY_NAME} about your support
+          requests and project updates, such as request acknowledgements,
+          replies, completion notices, and updates on your project. No
+          marketing or promotional messages.
         </li>
         <li>
-          <strong>Frequency:</strong> Message frequency varies based on your
-          requests.
+          <strong>Frequency:</strong> Message frequency varies.
         </li>
         <li>
           <strong>Cost:</strong> Msg &amp; data rates may apply.

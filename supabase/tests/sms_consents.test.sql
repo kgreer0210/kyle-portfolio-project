@@ -1,6 +1,6 @@
 -- Database tests for supabase/migrations/20261202160000_sms_consents.sql.
 --
--- Run against a throwaway Postgres 16 with scripts/test-sms-consents-db.sh,
+-- Run against a throwaway Postgres 16 with supabase/tests/run-sms-consents-tests.sh,
 -- which creates stub Supabase roles, applies the migration, then runs this
 -- file with ON_ERROR_STOP. Any failed assert aborts with a non-zero exit.
 -- Never run this against a real project.
@@ -117,6 +117,53 @@ do $$ begin
     raise exception 'keyword row without keyword should be rejected';
   exception when check_violation then null;
   end;
+end $$;
+
+-- Keyword family must agree with consent; HELP and anything else is rejected.
+do $$
+declare
+  bad record;
+begin
+  for bad in
+    select * from (values
+      ('STOP', true), ('UNSUBSCRIBE', true), ('OPTOUT', true),
+      ('START', false), ('YES', false), ('UNSTOP', false),
+      ('HELP', false), ('HELP', true), ('INFO', false),
+      ('stop', false), ('PLEASE STOP', false), ('', false)
+    ) as t(keyword, consent)
+  loop
+    begin
+      insert into public.sms_consents (phone_e164, consent, method, occurred_at, keyword)
+      values ('+14785550110', bad.consent, 'sms_keyword', now(), bad.keyword);
+      raise exception 'keyword row (%, consent %) should be rejected', bad.keyword, bad.consent;
+    exception when check_violation then null;
+    end;
+  end loop;
+
+  begin
+    insert into public.sms_consents
+      (phone_e164, consent, method, occurred_at, name, consent_text, consent_version, keyword)
+    values ('+14785550110', true, 'web_form', now(), 'Test Person', 'consent text', 'v-test', 'START');
+    raise exception 'web form row with a keyword should be rejected';
+  exception when check_violation then null;
+  end;
+end $$;
+
+-- Every keyword in the ticket desk's lists is accepted with its family's consent.
+do $$
+declare
+  ok record;
+begin
+  for ok in
+    select * from (values
+      ('STOP', false), ('STOPALL', false), ('UNSUBSCRIBE', false), ('CANCEL', false),
+      ('END', false), ('QUIT', false), ('REVOKE', false), ('OPTOUT', false),
+      ('START', true), ('YES', true), ('UNSTOP', true)
+    ) as t(keyword, consent)
+  loop
+    insert into public.sms_consents (phone_e164, consent, method, occurred_at, keyword)
+    values ('+14785550111', ok.consent, 'sms_keyword', now(), ok.keyword);
+  end loop;
 end $$;
 
 reset role;

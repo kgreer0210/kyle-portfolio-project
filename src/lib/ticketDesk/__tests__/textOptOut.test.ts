@@ -34,6 +34,28 @@ function text(body: string, from = janePhone) {
   return { from, body, providerMessageId: `SMopt${sid}`, mediaCount: 0 };
 }
 
+// sms_consents_keyword_matches_consent (20261202160000_sms_consents.sql):
+// the only keyword rows the database accepts.
+const STOP_FAMILY = ["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "REVOKE", "OPTOUT"];
+const START_FAMILY = ["START", "YES", "UNSTOP"];
+
+describe("ticket desk: keyword rows the consent record accepts", () => {
+  it.each([...STOP_FAMILY, ...START_FAMILY, "help", "INFO", " Stop ", "yes", "stop please"])(
+    "%j records nothing the database would reject",
+    async (word) => {
+      const { desk, store } = setup();
+      await desk.receiveClientText(text(word));
+      for (const row of store.smsConsents) {
+        const family = row.consent ? START_FAMILY : STOP_FAMILY;
+        expect(family).toContain(row.keyword);
+      }
+      const upper = word.trim().toUpperCase();
+      const expected = STOP_FAMILY.includes(upper) || START_FAMILY.includes(upper) ? 1 : 0;
+      expect(store.smsConsents).toHaveLength(expected);
+    },
+  );
+});
+
 describe("ticket desk: STOP, START and HELP", () => {
   it("records STOP as a consent-withdrawn keyword row and creates no Ticket", async () => {
     const { desk, store, sms } = setup();

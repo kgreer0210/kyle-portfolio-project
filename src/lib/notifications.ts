@@ -409,16 +409,42 @@ export async function sendChatDigestEmail(
 /*  SMS opt-in notifications                                           */
 /* ------------------------------------------------------------------ */
 
+/**
+ * The number's texting status after an /sms submission, for Kyle only:
+ * - "opted-in": box checked and no outstanding SMS STOP.
+ * - "stopped": box checked, but the number's latest keyword text was STOP; a
+ *   checked form never clears that, only a START text does.
+ * - "unknown": box checked, but the STOP lookup failed.
+ * - "not-checked": box not checked; nothing changes.
+ */
+export type SmsEffectiveStatus = "opted-in" | "stopped" | "unknown" | "not-checked";
+
+const SMS_EFFECTIVE_STATUS_LABELS: Record<
+  SmsEffectiveStatus,
+  { status: string; subject: string }
+> = {
+  "opted-in": { status: "Opted in", subject: "opted in" },
+  stopped: {
+    status:
+      "Still opted out by STOP: this number texted STOP earlier. Only a START text turns texts back on.",
+    subject: "still opted out by STOP",
+  },
+  unknown: {
+    status:
+      "Status unknown: the STOP lookup failed. Check sms_is_opted_out before texting this number.",
+    subject: "status unknown",
+  },
+  "not-checked": { status: "Not opted in", subject: "box not checked" },
+};
+
 export interface SmsConsentEmailData {
   name: string;
   phoneE164: string;
+  /** Whether the consent box was checked. */
   consent: boolean;
-  /**
-   * For a checked form: whether the number is still opted out by an earlier
-   * SMS STOP (a checked form never clears it). Null when not checked or the
-   * check failed.
-   */
-  optedOutByKeyword?: boolean | null;
+  effectiveStatus: SmsEffectiveStatus;
+  /** The exact checkbox wording stored for this submission. */
+  consentText: string;
   consentVersion: string;
   submittedAt: string;
   ipAddress: string | null;
@@ -431,20 +457,14 @@ export function buildSmsConsentEmail(data: SmsConsentEmailData): {
   html: string;
   text: string;
 } {
-  const status = data.consent ? "Opted in to texts" : "Did NOT opt in to texts";
-  const subject = `SMS form: ${data.name} (${data.consent ? "opted in" : "no consent"})`;
+  const label = SMS_EFFECTIVE_STATUS_LABELS[data.effectiveStatus];
+  const subject = `SMS form: ${data.name} (${label.subject})`;
   const rows: Array<[string, string]> = [
     ["Name", data.name],
     ["Mobile", `${formatUsPhone(data.phoneE164)} (${data.phoneE164})`],
-    ["Consent", status],
-    ...(data.optedOutByKeyword
-      ? ([
-          [
-            "Opt-out",
-            "Still opted out: this number texted STOP. Only a START text resumes messages.",
-          ],
-        ] as Array<[string, string]>)
-      : []),
+    ["Box", data.consent ? "Checked" : "Not checked"],
+    ["Text status", label.status],
+    ["Checkbox wording shown", data.consentText],
     ["Consent version", data.consentVersion],
     ["Submitted (UTC)", data.submittedAt],
     ["IP address", data.ipAddress ?? "unknown"],
@@ -464,7 +484,7 @@ export function buildSmsConsentEmail(data: SmsConsentEmailData): {
           .join("")}
       </table>
       <p style="margin-top: 24px; color: #666; font-size: 12px;">
-        The full consent record, including the exact checkbox text, is stored in the sms_consents table. No text message was sent.
+        The full consent record is stored in the sms_consents table. No text message was sent.
       </p>
     </div>
   `;

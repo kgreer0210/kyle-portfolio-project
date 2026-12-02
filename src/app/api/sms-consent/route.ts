@@ -12,17 +12,17 @@ import {
 import { getSharedRateLimiter } from "@/lib/sharedRateLimiter";
 import {
   buildSmsConsentRecord,
-  cleanPageUrl,
   parseSmsConsentInput,
+  smsPageUrlFor,
   type SmsConsentFieldErrors,
 } from "@/lib/smsConsent";
 import {
   resolveSmsConsentText,
-  SMS_NOT_OPTED_IN_MESSAGE,
-  SMS_OPTED_IN_MESSAGE,
+  SMS_CHECKED_MESSAGE,
   SMS_STALE_CONSENT_MESSAGE,
-  SMS_STOPPED_MESSAGE,
+  SMS_UNCHECKED_MESSAGE,
 } from "@/data/smsConsent";
+import type { SmsEffectiveStatus } from "@/lib/notifications";
 
 /**
  * The /sms opt-in form. Stores a proof-of-consent record for every submission
@@ -35,6 +35,10 @@ import {
  *
  * Order: origin check, content type, rate limit, then the capped body read
  * and parsing, so rejected requests cost as little as possible.
+ *
+ * The visitor is not verified, so the response never depends on the number's
+ * history: every checked submission gets the same message. Whether the
+ * number is still opted out by an earlier STOP goes only to Kyle's email.
  */
 
 // Same budget as the contact form: 5 submissions per IP per 15 minutes.
@@ -47,7 +51,7 @@ const memoryLimiter = createMemoryRateLimiter();
 type BodyKind = "json" | "form";
 
 type Outcome =
-  | { status: "opted-in" | "not-opted-in" | "stopped" }
+  | { status: "checked" | "unchecked" }
   | { status: "stale" }
   | { status: "invalid"; errors: SmsConsentFieldErrors }
   | { status: "rate-limited"; retryAfterSeconds: number }
@@ -135,7 +139,7 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
   // Honeypot: a bot filled the hidden field. Answer as if it worked, store nothing.
   if (typeof body.website === "string" && body.website.trim() !== "") {
     return {
-      status: parsed.ok && parsed.value.consent ? "opted-in" : "not-opted-in",
+      status: parsed.ok && parsed.value.consent ? "checked" : "unchecked",
     };
   }
 
@@ -155,10 +159,8 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
     consentText,
     ipAddress,
     userAgent: request.headers.get("user-agent"),
-    pageUrl:
-      cleanPageUrl(body.pageUrl) ??
-      cleanPageUrl(request.headers.get("referer")) ??
-      new URL("/sms", request.url).toString(),
+    // Server-owned: never the submitted value or the Referer.
+    pageUrl: smsPageUrlFor(request.url),
     now: new Date(),
   });
 
@@ -177,30 +179,18 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
     return { status: "error" };
   }
 
-  // A checked form never clears an SMS STOP; only texting START does. Tell
-  // the visitor when that applies. If the check fails, fall back to the
-  // normal message rather than failing a stored submission.
-  let optedOutByKeyword: boolean | null = null;
-  if (record.consent) {
-    try {
-      const { data, error } = await supabase.rpc("sms_is_opted_out", {
-        p_phone_e164: record.phone_e164,
-      });
-      if (error) {
-        console.error("[sms-consent] Opt-out check failed:", error.code ?? "unknown");
-      } else {
-        optedOutByKeyword = data === true;
-      }
-    } catch (error) {
-      console.error("[sms-consent] Opt-out check failed:", errorName(error));
-    }
-  }
+  // A checked form never clears an SMS STOP; only texting START does. The
+  // lookup result goes only to Kyle's email, never to the visitor.
+  const effectiveStatus = record.consent
+    ? await lookUpEffectiveStatus(supabase, record.phone_e164)
+    : "not-checked";
 
   await sendSmsConsentEmail({
     name: record.name,
     phoneE164: record.phone_e164,
     consent: record.consent,
-    optedOutByKeyword,
+    effectiveStatus,
+    consentText: record.consent_text,
     consentVersion: record.consent_version,
     submittedAt: record.occurred_at,
     ipAddress: record.ip_address,
@@ -208,24 +198,44 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
     pageUrl: record.page_url,
   });
 
-  if (!record.consent) return { status: "not-opted-in" };
-  return { status: optedOutByKeyword ? "stopped" : "opted-in" };
+  return { status: record.consent ? "checked" : "unchecked" };
+}
+
+async function lookUpEffectiveStatus(
+  supabase: ReturnType<typeof createAdminSupabaseClient>,
+  phoneE164: string,
+): Promise<SmsEffectiveStatus> {
+  try {
+    const { data, error } = await supabase.rpc("sms_is_opted_out", {
+      p_phone_e164: phoneE164,
+    });
+    if (error) {
+      console.error("[sms-consent] Opt-out check failed:", error.code ?? "unknown");
+      return "unknown";
+    }
+    if (typeof data !== "boolean") {
+      console.error("[sms-consent] Opt-out check failed: unexpected result");
+      return "unknown";
+    }
+    return data ? "stopped" : "opted-in";
+  } catch (error) {
+    console.error("[sms-consent] Opt-out check failed:", errorName(error));
+    return "unknown";
+  }
 }
 
 const DONE_MESSAGES = {
-  "opted-in": SMS_OPTED_IN_MESSAGE,
-  "not-opted-in": SMS_NOT_OPTED_IN_MESSAGE,
-  stopped: SMS_STOPPED_MESSAGE,
+  checked: SMS_CHECKED_MESSAGE,
+  unchecked: SMS_UNCHECKED_MESSAGE,
 } as const;
 
 function jsonResponse(outcome: Outcome): NextResponse {
   switch (outcome.status) {
-    case "opted-in":
-    case "not-opted-in":
-    case "stopped":
+    case "checked":
+    case "unchecked":
       return NextResponse.json({
         status: outcome.status,
-        consent: outcome.status !== "not-opted-in",
+        consent: outcome.status === "checked",
         message: DONE_MESSAGES[outcome.status],
       });
     case "stale":

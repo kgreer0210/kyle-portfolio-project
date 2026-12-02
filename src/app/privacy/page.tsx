@@ -48,7 +48,8 @@ export default function PrivacyPage() {
       <p>
         <strong>Text messaging (SMS).</strong> If you opt in to text messages
         from KYGR Solutions, we collect your mobile number and a record of your
-        consent. We use them only to provide customer care for your projects.
+        consent. We use them only to text you about your support requests and
+        project updates.
       </p>
       <p>
         <strong>

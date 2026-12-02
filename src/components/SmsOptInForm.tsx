@@ -2,28 +2,25 @@
 
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import {
+  SMS_CHECKED_MESSAGE,
   SMS_CONSENT_STATEMENT,
   SMS_CONSENT_VERSION,
-  SMS_NOT_OPTED_IN_MESSAGE,
-  SMS_OPTED_IN_MESSAGE,
   SMS_STALE_CONSENT_MESSAGE,
-  SMS_STOPPED_MESSAGE,
+  SMS_UNCHECKED_MESSAGE,
   type SmsFormStatus,
 } from "@/data/smsConsent";
 import {
   MAX_NAME_LENGTH,
   normalizeUsMobileNumber,
-  SMS_PAGE_URL,
   type SmsConsentFieldErrors,
 } from "@/lib/smsConsent";
 
-type DoneStatus = Extract<SmsFormStatus, "opted-in" | "not-opted-in" | "stopped">;
+type DoneStatus = Extract<SmsFormStatus, "checked" | "unchecked">;
 type ErrorStatus = Exclude<SmsFormStatus, DoneStatus>;
 
 const DONE_MESSAGES: Record<DoneStatus, string> = {
-  "opted-in": SMS_OPTED_IN_MESSAGE,
-  "not-opted-in": SMS_NOT_OPTED_IN_MESSAGE,
-  stopped: SMS_STOPPED_MESSAGE,
+  checked: SMS_CHECKED_MESSAGE,
+  unchecked: SMS_UNCHECKED_MESSAGE,
 };
 
 const ERROR_MESSAGES: Record<ErrorStatus, string> = {
@@ -69,7 +66,8 @@ function validate(name: string, phone: string): SmsConsentFieldErrors {
 /**
  * The public SMS opt-in form. The consent box starts unchecked and is never
  * required: the form submits either way, and the server records whether it
- * was checked. Both paths submit the consent version shown and the page URL.
+ * was checked. Both paths submit the consent version shown; the server owns
+ * the stored page URL.
  * Without JavaScript the form posts to the same route, which redirects back
  * to /sms?status=...
  */
@@ -122,7 +120,6 @@ export default function SmsOptInForm({
           consent,
           website,
           consentVersion: SMS_CONSENT_VERSION,
-          pageUrl: window.location.href,
         }),
       });
       const data = (await response.json()) as {
@@ -142,7 +139,7 @@ export default function SmsOptInForm({
 
       setResult({
         kind: "done",
-        status: isDoneStatus(data.status) ? data.status : "not-opted-in",
+        status: isDoneStatus(data.status) ? data.status : consent ? "checked" : "unchecked",
       });
     } catch {
       setResult({ kind: "error", message: ERROR_MESSAGES.error });
@@ -221,7 +218,6 @@ export default function SmsOptInForm({
 
       {/* Sent by the no-JavaScript post too; the fetch path sends its own. */}
       <input type="hidden" name="consentVersion" value={SMS_CONSENT_VERSION} />
-      <input type="hidden" name="pageUrl" value={SMS_PAGE_URL} />
 
       {/* Honeypot: hidden from people, filled only by bots. */}
       <div className="hidden" aria-hidden="true">
