@@ -1,5 +1,8 @@
 # Client workspace redesign
 
+> Historical. The Projects screens described here were removed in #162
+> (ADR-0002); project work is tracked in Notion.
+
 This change reshapes the signed-in client portal on top of current `master`. It
 adds no new dependencies, database migrations, or production configuration.
 

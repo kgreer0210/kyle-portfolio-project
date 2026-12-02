@@ -369,70 +369,12 @@ export async function sendPortalAccessLinkEmail(args: {
     subject: `Your client portal access for ${args.organizationName}`,
     html: `
       <p>${greeting}</p>
-      <p>Here's your sign-in link for the <strong>${escapeHtml(args.organizationName)}</strong> client portal. Use it once to set up your access, then you can follow your project and send requests from there.</p>
+      <p>Here's your sign-in link for the <strong>${escapeHtml(args.organizationName)}</strong> client portal. Use it once to set up your access, then you can follow your support tickets and ask for help from there.</p>
       <p style="margin:24px 0;">
         <a href="${escapeHtml(args.actionLink)}" style="display:inline-block;padding:12px 20px;border-radius:9999px;background:#0b3c6b;color:#ffffff;text-decoration:none;font-weight:600;">Set up portal access</a>
       </p>
       <p style="font-size:12px;color:#6b7280;">This link is single-use and expires. If it has expired, reply to this email and we'll send a new one.</p>
     `,
-    text: `${args.clientName ? `Hi ${args.clientName},` : "Hi,"}\n\nHere's your sign-in link for the ${args.organizationName} client portal. Use it once to set up your access, then you can follow your project and send requests from there.\n\n${args.actionLink}\n\nThis link is single-use and expires. If it has expired, reply to this email and we'll send a new one.`,
+    text: `${args.clientName ? `Hi ${args.clientName},` : "Hi,"}\n\nHere's your sign-in link for the ${args.organizationName} client portal. Use it once to set up your access, then you can follow your support tickets and ask for help from there.\n\n${args.actionLink}\n\nThis link is single-use and expires. If it has expired, reply to this email and we'll send a new one.`,
   });
-}
-
-// ---------------------------------------------------------------------------
-// Daily automation and project updates (client-facing)
-// ---------------------------------------------------------------------------
-
-function getPortalHomeUrl() {
-  return `${getSiteUrl()}/portal`;
-}
-
-export async function sendRequestReminderEmail(args: {
-  organizationId: string;
-  items: Array<{ title: string; due_date: string | null }>;
-  idempotencyKey?: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0 || args.items.length === 0) return false;
-  const portalUrl = getPortalHomeUrl();
-  const count = args.items.length;
-
-  return sendEmail({
-    to: recipients,
-    subject: count === 1 ? `Still needed: ${toEmailSubject(args.items[0].title)}` : `${count} items still needed for your project`,
-    html: `
-      <p>A few things are still needed to keep your project moving:</p>
-      <ul>${args.items.map((item) => `<li>${escapeHtml(item.title)}${item.due_date ? ` (was due ${escapeHtml(item.due_date)})` : ""}</li>`).join("")}</ul>
-      <p>You can upload files, mark items done, or ask for help right from your portal.</p>
-      <p style="margin:24px 0;">
-        <a href="${escapeHtml(portalUrl)}" style="display:inline-block;padding:12px 20px;border-radius:9999px;background:#0b3c6b;color:#ffffff;text-decoration:none;font-weight:600;">Open your portal</a>
-      </p>
-    `,
-    text: `A few things are still needed to keep your project moving:\n${args.items.map((item) => `- ${item.title}${item.due_date ? ` (was due ${item.due_date})` : ""}`).join("\n")}\n\nYou can upload files, mark items done, or ask for help from your portal: ${portalUrl}`,
-    idempotencyKey: args.idempotencyKey,
-  });
-}
-
-export async function sendProjectUpdateEmail(args: {
-  organizationId: string;
-  projectTitle: string;
-  body: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0) return 0;
-  const portalUrl = getPortalHomeUrl();
-
-  const sent = await sendEmail({
-    to: recipients,
-    subject: toEmailSubject(`Project update: ${args.projectTitle}`),
-    html: `
-      <p style="white-space:pre-wrap;">${escapeHtml(args.body)}</p>
-      <p style="margin:24px 0;">
-        <a href="${escapeHtml(portalUrl)}" style="display:inline-block;padding:12px 20px;border-radius:9999px;background:#0b3c6b;color:#ffffff;text-decoration:none;font-weight:600;">See progress in your portal</a>
-      </p>
-    `,
-    text: `${args.body}\n\nSee progress in your portal: ${portalUrl}`,
-  });
-
-  return sent ? recipients.length : 0;
 }

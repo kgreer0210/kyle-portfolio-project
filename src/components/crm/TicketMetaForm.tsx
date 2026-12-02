@@ -16,16 +16,12 @@ export default function TicketMetaForm({
   currentCategory,
   currentCost,
   currentOutOfScope = false,
-  currentProjectId = null,
-  projects = [],
 }: {
   ticketId: string;
   currentPriority: TicketPriority;
   currentCategory: TicketCategory | null;
   currentCost?: number | null;
   currentOutOfScope?: boolean;
-  currentProjectId?: string | null;
-  projects?: Array<{ id: string; title: string }>;
 }) {
   const router = useRouter();
   const [priority, setPriority] = useState<TicketPriority>(currentPriority);
@@ -34,7 +30,6 @@ export default function TicketMetaForm({
     currentCost !== null && currentCost !== undefined ? String(currentCost) : "",
   );
   const [outOfScope, setOutOfScope] = useState(currentOutOfScope);
-  const [projectId, setProjectId] = useState<string>(currentProjectId || "");
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -60,7 +55,6 @@ export default function TicketMetaForm({
           category: category || null,
           cost_amount: trimmedCost ? Number(trimmedCost) : null,
           out_of_scope: outOfScope,
-          project_id: projectId || null,
         }),
       });
 
@@ -137,27 +131,6 @@ export default function TicketMetaForm({
           Visible to the client on their ticket once set.
         </p>
       </div>
-
-      {projects.length > 0 ? (
-        <div className="space-y-2">
-          <label htmlFor="ticket-project" className="text-sm font-medium text-text-primary">
-            Project
-          </label>
-          <select
-            id="ticket-project"
-            value={projectId}
-            onChange={(event) => setProjectId(event.target.value)}
-            className="w-full rounded-2xl border border-penn-blue bg-rich-black px-4 py-3"
-          >
-            <option value="">No project</option>
-            {projects.map((project) => (
-              <option key={project.id} value={project.id}>
-                {project.title}
-              </option>
-            ))}
-          </select>
-        </div>
-      ) : null}
 
       <label className="flex items-start gap-3 text-sm text-text-primary">
         <input
