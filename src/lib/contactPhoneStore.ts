@@ -11,9 +11,16 @@ export interface StoredContactPhone {
   id: string;
   contactName: string;
   phoneE164: string;
+  textingEnabled: boolean;
 }
 
-type PhoneRow = { id: string; organization_id: string; contact_name: string; phone_e164: string };
+type PhoneRow = {
+  id: string;
+  organization_id: string;
+  contact_name: string;
+  phone_e164: string;
+  texting_enabled: boolean;
+};
 
 const DUPLICATE_MESSAGE =
   "One of these numbers was just saved to another client. A number can match only one contact.";
@@ -25,9 +32,10 @@ export function parseContactPhoneEntries(value: unknown): ContactPhoneEntry[] | 
   const entries: ContactPhoneEntry[] = [];
   for (const item of value) {
     if (!item || typeof item !== "object") return null;
-    const { contactName, phone } = item as Record<string, unknown>;
+    const { contactName, phone, textingEnabled } = item as Record<string, unknown>;
     if (typeof contactName !== "string" || typeof phone !== "string") return null;
-    entries.push({ contactName, phone });
+    if (textingEnabled !== undefined && typeof textingEnabled !== "boolean") return null;
+    entries.push({ contactName, phone, textingEnabled: textingEnabled !== false });
   }
   return entries;
 }
@@ -69,68 +77,38 @@ export async function checkContactPhones(
 }
 
 /**
- * Make the organization's saved numbers exactly `numbers`: removed numbers are
- * deleted, kept ones get their contact name updated, new ones are inserted
- * (and returned as `added`, for the welcome text).
- * The database unique constraint is the final guard against a race.
+ * Make the organization's saved numbers exactly `numbers`, in one database
+ * transaction (`replace_contact_phones`): removed numbers are deleted, kept
+ * ones get their name and texting switch updated, new ones are inserted. Any
+ * failure rolls back the whole save, and saves for one client are
+ * serialized. `welcome` lists the numbers due a welcome text: new ones with
+ * texting on, and saved ones whose texting was just turned on.
  */
 export async function replaceContactPhones(
   supabase: SupabaseClient,
   organizationId: string,
   numbers: ContactPhoneNumber[],
-): Promise<{ ok: true; added: string[] } | { ok: false; error: string; conflict: boolean }> {
-  const { data: existingRows, error: loadError } = await supabase
-    .from("contact_phone_numbers")
-    .select("id, organization_id, contact_name, phone_e164")
-    .eq("organization_id", organizationId);
-  if (loadError) return { ok: false, error: "Unable to load the saved numbers.", conflict: false };
-
-  const existing = (existingRows || []) as PhoneRow[];
-  const wanted = new Map(numbers.map((number) => [number.phoneE164, number]));
-  const removedIds = existing
-    .filter((row) => !wanted.has(row.phone_e164))
-    .map((row) => row.id);
-
-  if (removedIds.length > 0) {
-    const { error } = await supabase
-      .from("contact_phone_numbers")
-      .delete()
-      .in("id", removedIds);
-    if (error) return { ok: false, error: "Unable to remove phone numbers.", conflict: false };
-  }
-
-  const existingByPhone = new Map(existing.map((row) => [row.phone_e164, row]));
-  for (const number of numbers) {
-    const row = existingByPhone.get(number.phoneE164);
-    if (row && row.contact_name !== number.contactName) {
-      const { error } = await supabase
-        .from("contact_phone_numbers")
-        .update({ contact_name: number.contactName })
-        .eq("id", row.id);
-      if (error) return { ok: false, error: "Unable to update a phone number.", conflict: false };
-    }
-  }
-
-  const inserts = numbers
-    .filter((number) => !existingByPhone.has(number.phoneE164))
-    .map((number) => ({
-      organization_id: organizationId,
+): Promise<{ ok: true; welcome: string[] } | { ok: false; error: string; conflict: boolean }> {
+  const { data, error } = await supabase.rpc("replace_contact_phones", {
+    p_organization_id: organizationId,
+    p_numbers: numbers.map((number) => ({
       contact_name: number.contactName,
       phone_e164: number.phoneE164,
-    }));
-  if (inserts.length > 0) {
-    const { error } = await supabase.from("contact_phone_numbers").insert(inserts);
-    if (error) {
-      const conflict = error.code === "23505";
-      return {
-        ok: false,
-        error: conflict ? DUPLICATE_MESSAGE : "Unable to save phone numbers.",
-        conflict,
-      };
-    }
+      texting_enabled: number.textingEnabled,
+    })),
+  });
+  if (error) {
+    const conflict = error.code === "23505";
+    return {
+      ok: false,
+      error: conflict ? DUPLICATE_MESSAGE : "Unable to save phone numbers.",
+      conflict,
+    };
   }
-
-  return { ok: true, added: inserts.map((row) => row.phone_e164) };
+  return {
+    ok: true,
+    welcome: ((data || []) as Array<{ welcome_phone: string }>).map((row) => row.welcome_phone),
+  };
 }
 
 export async function listContactPhones(
@@ -139,7 +117,7 @@ export async function listContactPhones(
 ): Promise<StoredContactPhone[]> {
   const { data, error } = await supabase
     .from("contact_phone_numbers")
-    .select("id, organization_id, contact_name, phone_e164")
+    .select("id, organization_id, contact_name, phone_e164, texting_enabled")
     .eq("organization_id", organizationId)
     .order("created_at", { ascending: true });
   if (error) throw new Error(`Unable to load phone numbers: ${error.message}`);
@@ -147,5 +125,6 @@ export async function listContactPhones(
     id: row.id,
     contactName: row.contact_name,
     phoneE164: row.phone_e164,
+    textingEnabled: row.texting_enabled !== false,
   }));
 }

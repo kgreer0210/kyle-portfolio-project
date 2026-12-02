@@ -126,11 +126,13 @@ export const WELCOME_TEXT =
 
 /**
  * A text the desk tried to send. `not_sent` covers a disabled gateway (no
- * A2P approval yet) and a failed send; the failure is logged.
+ * A2P approval yet) and a failed send; the failure is logged. `texting_off`
+ * means the number is saved with texting turned off in Client setup.
  */
 export type SendTextResult =
   | { status: "sent" }
   | { status: "opted_out" }
+  | { status: "texting_off" }
   | { status: "not_sent" };
 
 export type WelcomeTextResult = SendTextResult | { status: "already_sent" };
@@ -254,17 +256,22 @@ function logNotionFailure(what: string) {
 
 /**
  * The SMS gateway as the desk sees it: nothing reaches a number that texted
- * STOP (until START). Every desk text goes through this, so a new kind of
- * text (Done notices, alerts) can't skip the opt-out.
+ * STOP (until START) or is saved with texting turned off. Every desk text
+ * goes through this, so a new kind of text (Done notices, alerts) can't
+ * skip either check.
  */
 function withOptOuts(gateway: SmsGateway, store: TicketStore) {
   return {
     async send(message: { to: string; body: string }) {
       if (await store.isTextOptedOut(message.to)) {
         console.info("[ticket-desk] text to an opted-out number suppressed");
-        return { providerMessageId: null, optedOut: true };
+        return { providerMessageId: null, optedOut: true, textingOff: false };
       }
-      return { ...(await gateway.send(message)), optedOut: false };
+      if (await store.isTextingDisabled(message.to)) {
+        console.info("[ticket-desk] text to a number with texting off suppressed");
+        return { providerMessageId: null, optedOut: false, textingOff: true };
+      }
+      return { ...(await gateway.send(message)), optedOut: false, textingOff: false };
     },
   } satisfies SmsGateway;
 }
@@ -278,8 +285,9 @@ export function createTicketDesk(ports: DeskPorts) {
   /** Send a text unless the number opted out. Never throws. */
   async function sendText(message: { to: string; body: string }): Promise<SendTextResult> {
     try {
-      const { providerMessageId, optedOut } = await sms.send(message);
+      const { providerMessageId, optedOut, textingOff } = await sms.send(message);
       if (optedOut) return { status: "opted_out" };
+      if (textingOff) return { status: "texting_off" };
       return providerMessageId ? { status: "sent" } : { status: "not_sent" };
     } catch (error) {
       logFailure("text failed")(error);
@@ -407,6 +415,10 @@ export function createTicketDesk(ports: DeskPorts) {
       console.info(`[ticket-desk] client opted out of texts on ticket #${ticket.number}; emailing`);
       return false;
     }
+    if (sent.status !== "sent") {
+      console.warn(`[ticket-desk] reply text not sent on ticket #${ticket.number}; emailing`);
+      return false;
+    }
     return true;
   }
 
@@ -455,16 +467,18 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * Text Kyle's personal phone about a Ticket event and log the alert
-   * (ADR-0002). Never for Logged tickets. Failures are logged; they never
-   * undo the event.
+   * (ADR-0002). Never for Logged tickets, except a Business-number text
+   * that joins one: nobody else would see it. Failures are logged; they
+   * never undo the event.
    */
   async function relayToKyle(
     ticket: DeskTicket,
     text: string,
     messageId: string | null,
     flags: string[] = [],
+    incomingChannel?: TicketChannel,
   ) {
-    if (!sendsRelayAlert(ticket.channel)) return;
+    if (incomingChannel !== "text" && !sendsRelayAlert(ticket.channel)) return;
     const to = config.kylePersonalPhone;
     if (!to) {
       console.warn(`[ticket-desk] KYLE_PERSONAL_PHONE unset; no Relay alert for #${ticket.number}`);
@@ -472,7 +486,11 @@ export function createTicketDesk(ports: DeskPorts) {
     }
     try {
       const body = formatRelayAlert(ticket, text, flags);
-      const { providerMessageId } = await sms.send({ to, body });
+      const { providerMessageId, optedOut, textingOff } = await sms.send({ to, body });
+      if (optedOut || textingOff) {
+        console.warn(`[ticket-desk] Kyle's phone opted out; Relay alert for #${ticket.number} not sent`);
+        return;
+      }
       await store.recordRelayAlert({
         ticketId: ticket.id,
         messageId,
@@ -607,7 +625,7 @@ export function createTicketDesk(ports: DeskPorts) {
       if (reopen && latest.status === "done") {
         await reopenNotionTask(latest.id);
       }
-      await relayToKyle(latest, body, message.id);
+      await relayToKyle(latest, body, message.id, [], "text");
       return { status: "joined", ticket: latest, messageId: message.id };
     }
 
@@ -791,7 +809,11 @@ export function createTicketDesk(ports: DeskPorts) {
     }
     try {
       const body = formatUnmatchedAlert(unmatched.fromNumber, unmatched.body);
-      const { providerMessageId } = await sms.send({ to, body });
+      const { providerMessageId, optedOut, textingOff } = await sms.send({ to, body });
+      if (optedOut || textingOff) {
+        console.warn("[ticket-desk] Kyle's phone opted out; Unmatched text alert not sent");
+        return;
+      }
       await store.recordRelayAlert({
         ticketId: null,
         unmatchedTextId: unmatched.id,

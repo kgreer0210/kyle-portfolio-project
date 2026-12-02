@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createTestDesk, testAdminEmail } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
 
 const kyle = { id: "admin-1", email: testAdminEmail };
 const clientEmails = ["jane@acme.com", "bob@acme.com"];
@@ -36,7 +36,8 @@ function clientFacing(world: ReturnType<typeof setup>) {
   const emails = world.mailer.sent.filter((email) =>
     email.to.some((address) => clientEmails.includes(address)),
   );
-  return { emails, texts: world.sms.sent };
+  // Relay alerts go to Kyle, not the client.
+  return { emails, texts: world.sms.sent.filter((text) => text.to !== testKylePhone) };
 }
 
 describe("ticket desk: Logged ticket", () => {

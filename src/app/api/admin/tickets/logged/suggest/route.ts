@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { listQuickAddClients } from "@/lib/loggedTicketClients";
@@ -13,8 +15,8 @@ export async function POST(request: NextRequest) {
     return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
   }
 
-  const body = (await request.json().catch(() => null)) as { text?: unknown } | null;
-  const text = typeof body?.text === "string" ? body.text.trim() : "";
+  const body = await parseJsonBody(request, z.object({ text: z.string().trim() }));
+  const text = body?.text ?? "";
   if (!text) return jsonError("Add the client's text.");
   if (text.length > sharedTextMaxLength) {
     return jsonError(`The text must be ${sharedTextMaxLength} characters or fewer.`);

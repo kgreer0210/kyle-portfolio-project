@@ -3,7 +3,9 @@
 import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
 import ContactPhoneFields, {
+  contactPhoneEntries,
   newContactPhoneRow,
+  type ContactPhoneFieldError,
   type ContactPhoneRow,
 } from "@/components/crm/ContactPhoneFields";
 import { formatUsPhone } from "@/lib/chatContact";
@@ -11,12 +13,26 @@ import { formatUsPhone } from "@/lib/chatContact";
 interface ContactPhonesFormProps {
   organizationId: string;
   defaultContactName?: string;
-  initialPhones: Array<{ contactName: string; phoneE164: string }>;
+  initialPhones: SavedPhone[];
+}
+
+interface SavedPhone {
+  contactName: string;
+  phoneE164: string;
+  textingEnabled: boolean;
+}
+
+function rowsFrom(phones: SavedPhone[]) {
+  return phones.map((phone) =>
+    newContactPhoneRow(phone.contactName, formatUsPhone(phone.phoneE164), phone.textingEnabled),
+  );
 }
 
 /**
  * Edit a client's saved contact mobile numbers on the client record. Saving a
- * new number sends it the welcome text; Kyle can resend it per number.
+ * new number with texting on sends it the welcome text; Kyle can resend it
+ * per number. The fields are locked while a save is pending, so the saved
+ * list it returns never discards newer edits.
  */
 export default function ContactPhonesForm({
   organizationId,
@@ -24,12 +40,9 @@ export default function ContactPhonesForm({
   initialPhones,
 }: ContactPhonesFormProps) {
   const router = useRouter();
-  const [rows, setRows] = useState<ContactPhoneRow[]>(() =>
-    initialPhones.map((phone) =>
-      newContactPhoneRow(phone.contactName, formatUsPhone(phone.phoneE164)),
-    ),
-  );
+  const [rows, setRows] = useState<ContactPhoneRow[]>(() => rowsFrom(initialPhones));
   const [errors, setErrors] = useState<string[]>([]);
+  const [fieldErrors, setFieldErrors] = useState<ContactPhoneFieldError[]>([]);
   const [message, setMessage] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [savedPhones, setSavedPhones] = useState(initialPhones);
@@ -67,6 +80,7 @@ export default function ContactPhonesForm({
     event.preventDefault();
     setIsSaving(true);
     setErrors([]);
+    setFieldErrors([]);
     setMessage("");
 
     try {
@@ -74,27 +88,25 @@ export default function ContactPhonesForm({
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          contactPhones: rows.map(({ contactName, phone }) => ({ contactName, phone })),
+          contactPhones: contactPhoneEntries(rows),
         }),
       });
       const payload = (await response.json()) as {
         error?: string;
         errors?: string[];
-        contactPhones?: Array<{ contactName: string; phoneE164: string }>;
+        fieldErrors?: ContactPhoneFieldError[];
+        contactPhones?: SavedPhone[];
       };
 
       if (!response.ok || !payload.contactPhones) {
         setErrors(payload.errors?.length ? payload.errors : [payload.error || "Unable to save phone numbers."]);
+        setFieldErrors(payload.fieldErrors ?? []);
         return;
       }
 
-      setRows(
-        payload.contactPhones.map((phone) =>
-          newContactPhoneRow(phone.contactName, formatUsPhone(phone.phoneE164)),
-        ),
-      );
+      setRows(rowsFrom(payload.contactPhones));
       setSavedPhones(payload.contactPhones);
-      setMessage("Mobile numbers saved. New numbers get the welcome text.");
+      setMessage("Mobile numbers saved. New numbers with texting on get the welcome text.");
       router.refresh();
     } catch {
       setErrors(["Unable to save phone numbers."]);
@@ -112,6 +124,8 @@ export default function ContactPhonesForm({
           setMessage("");
         }}
         defaultContactName={defaultContactName}
+        disabled={isSaving}
+        fieldErrors={fieldErrors}
       />
       {errors.length > 0 ? (
         <ul

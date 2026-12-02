@@ -1,4 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { isRowId, parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import {
@@ -9,6 +11,9 @@ import {
 } from "@/lib/contactPhoneStore";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { welcomeContactNumbers } from "@/lib/ticketDesk/production";
+
+// Entry shapes are checked by parseContactPhoneEntries.
+const bodySchema = z.object({ contactPhones: z.array(z.unknown()) });
 
 interface RouteParams {
   params: Promise<{ organizationId: string }>;
@@ -27,12 +32,9 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
   }
 
   const { organizationId } = await params;
-  let body: { contactPhones?: unknown };
-  try {
-    body = (await request.json()) as { contactPhones?: unknown };
-  } catch {
-    return jsonError("Invalid request body.");
-  }
+  if (!isRowId(organizationId)) return jsonError("Client not found.");
+  const body = await parseJsonBody(request, bodySchema);
+  if (!body) return jsonError("Invalid request body.");
 
   const entries = parseContactPhoneEntries(body.contactPhones);
   if (!entries) {
@@ -55,14 +57,18 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
     const validation = await checkContactPhones(supabase, organizationId, entries);
     if (!validation.ok) {
       return NextResponse.json(
-        { error: validation.errors.join(" "), errors: validation.errors },
+        {
+          error: validation.errors.join(" "),
+          errors: validation.errors,
+          fieldErrors: validation.fieldErrors,
+        },
         { status: 400 },
       );
     }
 
     const saved = await replaceContactPhones(supabase, organizationId, validation.numbers);
     if (!saved.ok) return jsonError(saved.error, saved.conflict ? 409 : 500);
-    after(() => welcomeContactNumbers(saved.added));
+    after(() => welcomeContactNumbers(saved.welcome));
 
     return NextResponse.json({
       contactPhones: await listContactPhones(supabase, organizationId),

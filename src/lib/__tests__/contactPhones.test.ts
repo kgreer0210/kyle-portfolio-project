@@ -48,9 +48,22 @@ describe("validateContactPhones", () => {
     expect(result).toEqual({
       ok: true,
       numbers: [
-        { contactName: "Dana Reed", phoneE164: "+14785550142" },
-        { contactName: "Sam Ortiz", phoneE164: "+14785550199" },
+        { contactName: "Dana Reed", phoneE164: "+14785550142", textingEnabled: true },
+        { contactName: "Sam Ortiz", phoneE164: "+14785550199", textingEnabled: true },
       ],
+    });
+  });
+
+  it("keeps a number's texting switch, on unless turned off", () => {
+    const result = validateContactPhones({
+      organizationId,
+      entries: [{ contactName: "Dana Reed", phone: "(478) 555-0142", textingEnabled: false }],
+      takenNumbers: [],
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      numbers: [{ contactName: "Dana Reed", phoneE164: "+14785550142", textingEnabled: false }],
     });
   });
 
@@ -70,6 +83,9 @@ describe("validateContactPhones", () => {
     expect(result).toEqual({
       ok: false,
       errors: ["\"555-0142\" for Dana Reed is not a valid mobile number."],
+      fieldErrors: [
+        { index: 0, field: "phone", message: "\"555-0142\" for Dana Reed is not a valid mobile number." },
+      ],
     });
   });
 
@@ -83,6 +99,9 @@ describe("validateContactPhones", () => {
     expect(result).toEqual({
       ok: false,
       errors: ["Add a contact name for (478) 555-0142."],
+      fieldErrors: [
+        { index: 0, field: "contactName", message: "Add a contact name for (478) 555-0142." },
+      ],
     });
   });
 
@@ -99,6 +118,7 @@ describe("validateContactPhones", () => {
     expect(result).toEqual({
       ok: false,
       errors: ["(478) 555-0142 is listed more than once."],
+      fieldErrors: [{ index: 1, field: "phone", message: "(478) 555-0142 is listed more than once." }],
     });
   });
 
@@ -113,6 +133,14 @@ describe("validateContactPhones", () => {
       ok: false,
       errors: [
         "(478) 555-0142 already belongs to another client. A number can match only one contact.",
+      ],
+      fieldErrors: [
+        {
+          index: 0,
+          field: "phone",
+          message:
+            "(478) 555-0142 already belongs to another client. A number can match only one contact.",
+        },
       ],
     });
   });

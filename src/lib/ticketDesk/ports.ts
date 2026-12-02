@@ -146,6 +146,11 @@ export interface TicketStore {
 
   /** Whether the number texted STOP (and not START since). Admin-only data. */
   isTextOptedOut(phoneE164: string): Promise<boolean>;
+  /**
+   * Whether the number is saved to a contact with texting turned off in
+   * Client setup. Numbers not saved to any contact are not.
+   */
+  isTextingDisabled(phoneE164: string): Promise<boolean>;
   /** Record STOP (`optedOut: true`) or START (`optedOut: false`) from a number. */
   setTextOptOut(phoneE164: string, optedOut: boolean, at: string): Promise<void>;
   /**

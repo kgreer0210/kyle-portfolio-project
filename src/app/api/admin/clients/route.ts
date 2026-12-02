@@ -66,7 +66,11 @@ export async function POST(request: NextRequest) {
     const phoneValidation = await checkContactPhones(adminSupabase, null, phoneEntries);
     if (!phoneValidation.ok) {
       return NextResponse.json(
-        { error: phoneValidation.errors.join(" "), errors: phoneValidation.errors },
+        {
+          error: phoneValidation.errors.join(" "),
+          errors: phoneValidation.errors,
+          fieldErrors: phoneValidation.fieldErrors,
+        },
         { status: 400 },
       );
     }
@@ -115,7 +119,7 @@ export async function POST(request: NextRequest) {
           { status: 207 },
         );
       }
-      after(() => welcomeContactNumbers(saved.added));
+      after(() => welcomeContactNumbers(saved.welcome));
     }
 
     return NextResponse.json({ organizationId: organization.id }, { status: 201 });

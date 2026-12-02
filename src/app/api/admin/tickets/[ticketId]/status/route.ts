@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { isRowId, parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
@@ -8,6 +10,9 @@ interface RouteParams {
     ticketId: string;
   }>;
 }
+
+// The desk owns which states are valid.
+const bodySchema = z.object({ status: z.string() });
 
 export async function PATCH(request: NextRequest, { params }: RouteParams) {
   let context;
@@ -20,7 +25,9 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
 
   try {
     const { ticketId } = await params;
-    const body = (await request.json()) as { status?: unknown };
+    if (!isRowId(ticketId)) return jsonError("Ticket not found.");
+    const body = await parseJsonBody(request, bodySchema);
+    if (!body) return jsonError("Invalid ticket status.");
 
     const result = await createProductionTicketDesk().setTicketState({
       ticketId,

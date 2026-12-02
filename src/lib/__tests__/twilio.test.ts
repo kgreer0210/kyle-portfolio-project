@@ -139,9 +139,27 @@ describe("createTwilioSmsGateway", () => {
     const form = new URLSearchParams(String(init?.body));
     expect(Object.fromEntries(form)).toEqual({
       MessagingServiceSid: "MG123",
+      From: "+14785550000",
       To: "+14785550101",
       Body: "Got it",
     });
+  });
+
+  it("sends nothing in live mode without a Business number, so no pool number is used", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    const result = await createTwilioSmsGateway(
+      { ...config, smsMode: "live", businessNumber: null },
+      fetchImpl,
+    ).send({ to: "+14785550101", body: "Got it" });
+
+    expect(result).toEqual({ providerMessageId: null });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+    info.mockRestore();
   });
 
   it("throws when Twilio refuses the send", async () => {

@@ -37,7 +37,19 @@ const suggestionSchema = z.object({
 type RawSuggestion = z.infer<typeof suggestionSchema>;
 
 /** Runs the model on a prompt. Null when AI is unavailable. */
-export type SuggestionModel = ((prompt: string) => Promise<RawSuggestion>) | null;
+export type SuggestionModel =
+  | ((prompt: string, abortSignal: AbortSignal) => Promise<RawSuggestion>)
+  | null;
+
+/** How long the quick-add screen waits for a suggestion before falling back. */
+export const suggestionTimeoutMs = 10_000;
+
+/** Error metadata safe to log: never the message, which can echo the prompt. */
+function errorMetadata(error: unknown) {
+  if (!(error instanceof Error)) return { name: "unknown" };
+  const status = (error as { statusCode?: unknown }).statusCode;
+  return { name: error.name, ...(typeof status === "number" ? { statusCode: status } : {}) };
+}
 
 type ShareParam = string | string[] | undefined;
 
@@ -97,12 +109,27 @@ export async function suggestLoggedTicket(
   text: string,
   clients: SuggestionClient[],
   model: SuggestionModel = openRouterSuggestionModel(),
+  { timeoutMs = suggestionTimeoutMs }: { timeoutMs?: number } = {},
 ): Promise<LoggedTicketSuggestion> {
   const fallback = { organizationId: null, title: fallbackTitle(text) };
   if (!text.trim() || !model) return fallback;
 
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const timeout = new Error("suggestion timed out");
+      timeout.name = "TimeoutError";
+      controller.abort(timeout);
+      reject(timeout);
+    }, timeoutMs);
+  });
+
   try {
-    const raw = await model(buildPrompt(text, clients));
+    const raw = await Promise.race([
+      model(buildPrompt(text, clients), controller.signal),
+      deadline,
+    ]);
     const known = clients.some((client) => client.id === raw.client_id);
     const title = raw.title.trim().slice(0, ticketTitleMaxLength);
     return {
@@ -110,8 +137,11 @@ export async function suggestLoggedTicket(
       title: title || fallback.title,
     };
   } catch (error) {
-    console.error("Logged ticket suggestion failed:", error);
+    // The prompt holds the shared text and contact names; log metadata only.
+    console.error("Logged ticket suggestion failed:", errorMetadata(error));
     return fallback;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -121,8 +151,9 @@ export function openRouterSuggestionModel(
 ): SuggestionModel {
   if (!apiKey) return null;
   const openrouter = createOpenRouter({ apiKey });
-  return async (prompt) => {
+  return async (prompt, abortSignal) => {
     const { output } = await generateText({
+      abortSignal,
       model: openrouter.chat("anthropic/claude-haiku-4.5"),
       prompt,
       output: Output.object({ schema: suggestionSchema }),

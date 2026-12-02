@@ -3,6 +3,11 @@
 -- guard below refuses to drop anything if that is no longer true, so no client
 -- data is lost silently.
 --
+-- The migration runs in one transaction. Each retired table (and tickets,
+-- for the project link) is locked ACCESS EXCLUSIVE before it is counted, and
+-- the locks hold until the drops commit, so no row can be written between
+-- the check and the drop.
+--
 -- Legacy onboarding history (client_onboardings, onboarding_step_responses)
 -- is unrelated and stays.
 
@@ -11,6 +16,10 @@ declare
   retired_table text;
   row_count bigint;
 begin
+  if to_regclass('public.tickets') is not null then
+    lock table public.tickets in access exclusive mode;
+  end if;
+
   foreach retired_table in array array[
     'projects',
     'project_milestones',
@@ -20,6 +29,7 @@ begin
     'project_sow'
   ] loop
     if to_regclass(format('public.%I', retired_table)) is not null then
+      execute format('lock table public.%I in access exclusive mode', retired_table);
       execute format('select count(*) from public.%I', retired_table) into row_count;
       if row_count > 0 then
         raise exception 'Refusing to retire projects: public.% has % row(s)', retired_table, row_count;

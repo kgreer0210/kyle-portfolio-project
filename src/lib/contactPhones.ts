@@ -50,11 +50,21 @@ export function normalizePhoneNumber(input: string): string | null {
 export interface ContactPhoneEntry {
   contactName: string;
   phone: string;
+  /** Whether the desk may text this number; on unless turned off. */
+  textingEnabled?: boolean;
 }
 
 export interface ContactPhoneNumber {
   contactName: string;
   phoneE164: string;
+  textingEnabled: boolean;
+}
+
+/** A validation error tied to one entry's field, for the form to mark. */
+export interface ContactPhoneFieldError {
+  index: number;
+  field: "contactName" | "phone";
+  message: string;
 }
 
 export interface TakenPhoneNumber {
@@ -64,7 +74,7 @@ export interface TakenPhoneNumber {
 
 export type ContactPhoneValidation =
   | { ok: true; numbers: ContactPhoneNumber[] }
-  | { ok: false; errors: string[] };
+  | { ok: false; errors: string[]; fieldErrors: ContactPhoneFieldError[] };
 
 /**
  * Validate the full list of numbers an admin wants saved for one client.
@@ -80,7 +90,7 @@ export function validateContactPhones({
   entries: ContactPhoneEntry[];
   takenNumbers: TakenPhoneNumber[];
 }): ContactPhoneValidation {
-  const errors: string[] = [];
+  const fieldErrors: ContactPhoneFieldError[] = [];
   const numbers: ContactPhoneNumber[] = [];
   const seen = new Set<string>();
   const reportedDuplicates = new Set<string>();
@@ -88,13 +98,18 @@ export function validateContactPhones({
     takenNumbers.map((taken) => [taken.phoneE164, taken.organizationId]),
   );
 
-  for (const entry of entries) {
+  const fail = (index: number, field: ContactPhoneFieldError["field"], message: string) =>
+    fieldErrors.push({ index, field, message });
+
+  for (const [index, entry] of entries.entries()) {
     const contactName = entry.contactName.trim();
     const phoneE164 = normalizePhoneNumber(entry.phone);
 
     if (!phoneE164) {
       const typed = entry.phone.trim();
-      errors.push(
+      fail(
+        index,
+        "phone",
         typed
           ? `"${typed}" for ${contactName || "this contact"} is not a valid mobile number.`
           : `Enter a mobile number for ${contactName || "each contact"}.`,
@@ -104,13 +119,13 @@ export function validateContactPhones({
 
     const display = formatUsPhone(phoneE164);
     if (!contactName) {
-      errors.push(`Add a contact name for ${display}.`);
+      fail(index, "contactName", `Add a contact name for ${display}.`);
       continue;
     }
 
     if (seen.has(phoneE164)) {
       if (!reportedDuplicates.has(phoneE164)) {
-        errors.push(`${display} is listed more than once.`);
+        fail(index, "phone", `${display} is listed more than once.`);
         reportedDuplicates.add(phoneE164);
       }
       continue;
@@ -119,14 +134,18 @@ export function validateContactPhones({
 
     const owner = ownerByNumber.get(phoneE164);
     if (owner && owner !== organizationId) {
-      errors.push(
+      fail(
+        index,
+        "phone",
         `${display} already belongs to another client. A number can match only one contact.`,
       );
       continue;
     }
 
-    numbers.push({ contactName, phoneE164 });
+    numbers.push({ contactName, phoneE164, textingEnabled: entry.textingEnabled !== false });
   }
 
-  return errors.length > 0 ? { ok: false, errors } : { ok: true, numbers };
+  return fieldErrors.length > 0
+    ? { ok: false, errors: fieldErrors.map((error) => error.message), fieldErrors }
+    : { ok: true, numbers };
 }

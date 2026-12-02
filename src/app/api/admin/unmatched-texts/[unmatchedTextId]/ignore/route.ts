@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
+import { isRowId } from "@/lib/adminRouteInput";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 
 interface RouteParams {
@@ -16,6 +17,7 @@ export async function POST(_request: Request, { params }: RouteParams) {
   }
 
   const { unmatchedTextId } = await params;
+  if (!isRowId(unmatchedTextId)) return jsonError("That text no longer exists.");
   try {
     const result = await createProductionTicketDesk().ignoreUnmatchedText(unmatchedTextId);
     switch (result.status) {

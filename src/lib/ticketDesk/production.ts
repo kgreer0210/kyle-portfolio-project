@@ -257,6 +257,16 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data?.from_number as string | undefined) ?? null;
     },
 
+    async isTextingDisabled(phoneE164) {
+      const { data, error } = await supabase
+        .from("contact_phone_numbers")
+        .select("texting_enabled")
+        .eq("phone_e164", phoneE164)
+        .maybeSingle();
+      if (error) throw error;
+      return data?.texting_enabled === false;
+    },
+
     async isTextOptedOut(phoneE164) {
       const { data, error } = await supabase
         .from("sms_opt_outs")

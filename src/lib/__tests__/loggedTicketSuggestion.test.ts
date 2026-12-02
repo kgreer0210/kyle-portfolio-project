@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   parseLoggedTicketInput,
   sharedTextFromParams,
@@ -83,6 +83,49 @@ describe("suggestLoggedTicket", () => {
         throw new Error("rate limited");
       }),
     ).resolves.toEqual({ organizationId: null, title: text });
+  });
+
+  it("falls back when the model doesn't answer before the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      const pending = suggestLoggedTicket(
+        text,
+        clients,
+        (_prompt, abortSignal) => {
+          signal = abortSignal;
+          return new Promise(() => {});
+        },
+        { timeoutMs: 1000 },
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(pending).resolves.toEqual({ organizationId: null, title: text });
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never logs the shared text or contact names when the model fails", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failure = Object.assign(new Error(`Bad request: ${text} Jane Doe`), {
+      name: "AI_APICallError",
+      statusCode: 400,
+      requestBodyValues: { prompt: text },
+    });
+
+    await suggestLoggedTicket(text, clients, async () => {
+      throw failure;
+    });
+
+    const logged = JSON.stringify(error.mock.calls, (_key, value) =>
+      value instanceof Error ? { ...value, message: value.message } : value,
+    );
+    expect(logged).not.toContain("hero photo");
+    expect(logged).not.toContain("Jane Doe");
+    expect(logged).toContain("AI_APICallError");
+    expect(logged).toContain("400");
+    error.mockRestore();
   });
 
   it("caps the model's title at the ticket title limit", async () => {

@@ -119,8 +119,15 @@ Admins manage them; organization members can only read their own
 organization's numbers (RLS). Normalization and duplicate detection are pure
 in `src/lib/contactPhones.ts` (numbers without `+` are read as US/NANP);
 `src/lib/contactPhoneStore.ts` checks stored numbers and replaces an
-organization's list. The admin form saves the whole list through
-`PUT /api/admin/clients/[organizationId]/phones`.
+organization's list through the `replace_contact_phones` database function
+(service role only): one transaction, serialized per client, so a failed
+save changes nothing. Each number has a texting switch (`texting_enabled`,
+on by default). The admin form saves the whole list through
+`PUT /api/admin/clients/[organizationId]/phones`; validation errors come back
+per field (`fieldErrors`) so the form marks the right input.
+
+Admin routes validate params and bodies with zod before any query
+(`src/lib/adminRouteInput.ts`: row IDs are UUIDs).
 
 ### Tickets and AI triage
 
@@ -177,8 +184,12 @@ webhook must be configured with exactly that URL. It then calls the desk's
 ### Relay alerts and Relay replies (ADR-0002)
 
 Kyle gets no Ticket emails. Every new Ticket and every new client message, on
-any Channel except Logged, is texted to `KYLE_PERSONAL_PHONE` as a Relay alert
-(`[#12 Acme] can you swap the hero image?`). A new Ticket's alert is sent
+any Channel except Logged, is texted to `KYLE_PERSONAL_PHONE` as a Relay alert.
+The gate is the incoming message's Channel: a client's text to the Business
+number that joins a Logged ticket still alerts Kyle, or nobody would see it.
+An alert suppressed because Kyle's phone opted out is not logged, so no
+Relay reply can follow it. An example alert:
+`[#12 Acme] can you swap the hero image?`. A new Ticket's alert is sent
 after triage and carries its triage flags (`⚠ likely out of scope`,
 `⚠ urgent`, `⚠ major work`, `⚠ missing info`); later alerts don't. Format and
 flags live in `src/lib/ticketDesk/rules.ts`. Each alert is logged in
@@ -196,7 +207,9 @@ Kyle's text back to the Business number is a Relay reply:
   log or treat any other text as an alert.
 - The reply is posted as Kyle's public message (his admin profile, Channel
   `text`) and delivered on the Ticket's Channel: SMS for Text Tickets, email
-  to the client contacts for Portal and Email Tickets.
+  to the client contacts for Portal and Email Tickets. If the SMS isn't sent
+  (opted out, texting off, gateway disabled, Twilio error) it is emailed
+  instead.
 - Every reply is logged in `relay_replies` by Twilio `MessageSid` (so a
   retried webhook posts once) with its outcome: relayed, split, or rejected
   plus the reason. A rejected reply also texts Kyle a short notice (not an
@@ -242,12 +255,14 @@ Email replies and the admin Ticket page remain as backup reply paths.
   HELP (INFO) gets `TEXT_HELP_REPLY` from the desk. Keywords are claimed in
   `inbound_texts` like any text, so a retried webhook does nothing twice.
   The keyword lists are in `src/lib/ticketDesk/rules.ts` (`carrierKeyword`).
-- The desk never texts an opted-out number: acknowledgements, replies, the
-  welcome text, and any future text (Done notices, ...). Every desk text goes
+- The desk never texts an opted-out number, or one saved with texting off
+  (`texting_enabled = false`, status `texting_off`): acknowledgements,
+  replies, the welcome text, and any future text (Done notices, ...). Every desk text goes
   through `sendText` (or the guarded gateway inside `createTicketDesk`); never
   call the raw SMS gateway from new desk code.
-- Client setup: saving a new contact number (client creation or the client
-  record) sends `WELCOME_TEXT` after the response, once per number
+- Client setup: saving a new contact number with texting on, or turning
+  texting on for a saved one (client creation or the client record), sends
+  `WELCOME_TEXT` after the response, once per number
   (`contact_phone_welcome_texts`; removing a number clears it). A welcome
   that wasn't sent (gateway disabled, Twilio error) isn't recorded. Kyle can
   resend it per number on the client record
@@ -440,7 +455,9 @@ Secret:
 - `WEBAUTHN_CHALLENGE_SECRET`
 - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_MESSAGING_SERVICE_SID`
 - `TWILIO_BUSINESS_NUMBER`, `KYLE_PERSONAL_PHONE` (E.164; server-only, never
-  `NEXT_PUBLIC_`, and not `PHONE_E164` from `src/data/contact.ts`)
+  `NEXT_PUBLIC_`, and not `PHONE_E164` from `src/data/contact.ts`). Live
+  sends set `From` to the Business number, so it must be in the Messaging
+  Service's Sender Pool; without it, nothing is sent.
 - `NOTION_API_TOKEN` (Notion internal integration token, shared with the HQ
   Tasks database; server-only)
 - `CRON_SECRET` (bearer secret for `/api/cron/*`; Vercel Cron sends it)
