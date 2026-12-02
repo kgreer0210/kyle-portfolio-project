@@ -14,9 +14,8 @@ surfaces:
 - A public marketing site with portfolio, services, contact, and an AI
   visitor assistant.
 - An authenticated Supabase CRM with separate client and admin experiences,
-  projects (milestones, tasks, client requests), support tickets, organization
-  notes, billing metadata,
-  and passkey management.
+  support tickets, organization notes, billing metadata, and passkey
+  management. Project work is tracked in Notion, not here (ADR-0002).
 
 The application is deployed at `kygrsolutions.com`. npm is the declared package
 manager.
@@ -39,7 +38,7 @@ automated coverage.
 - `src/app/` — pages, layouts, metadata, and API route handlers
 - `src/components/` — public UI and `crm/` components
 - `src/data/` — portfolio data and live AI knowledge Markdown
-- `src/lib/` — auth, Supabase clients, CRM logic, projects, AI, and external
+- `src/lib/` — auth, Supabase clients, CRM logic, AI, and external
   integrations
 - `src/types/` — shared domain types
 - `supabase/migrations/` — ordered database schema changes
@@ -96,27 +95,15 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
 `diagnostic-questions.md` keeps its historical filename but now contains the
 visitor-intent response guide. Do not rename it without updating the loader.
 
-### Projects (replaces onboarding)
+### Legacy onboarding
 
-There is no client questionnaire. An admin creates a client and project (from
-a SOW or by hand) with milestones, tasks, and "needs from client" requests. The
-portal home summarizes client-visible progress, outstanding requests, and
-recent updates. `/portal/projects/[projectId]` shows the milestone roadmap,
-client-visible tasks, requests, updates, and project support in separate tabs.
+There is no client questionnaire, and the Projects feature that replaced it is
+retired too (ADR-0002); its tables were dropped by
+`20261202120000_retire_projects.sql`. Don't reintroduce project, milestone,
+task, request, update, or SOW storage; project work lives in Notion.
 
-- Pure logic: `src/lib/projects.ts` (progress, milestone state, request
-  actions), `src/lib/projectDraft.ts` (draft schema and row building),
-  `src/lib/projectItems.ts` (admin item edits), `src/lib/projectCreate.ts`
-  (create with compensating rollback).
-- Clients have SELECT-only RLS on project tables; hidden tasks are filtered by
-  RLS. Every client write goes through `/api/crm/projects/requests/[id]`,
-  which checks membership and uses the service role. Uploads and "help me"
-  reuse one `Materials: …` ticket per request.
-- `project_sow` is admin-only (source file, extraction, out-of-scope notes).
-  Never expose it to clients.
-- Legacy onboarding is retired. `client_onboardings` and
-  `onboarding_step_responses` are read-only history shown at
-  `/admin/clients/[id]/onboarding`; keep `onboardingSteps` and
+- `client_onboardings` and `onboarding_step_responses` are read-only history
+  shown at `/admin/clients/[id]/onboarding`; keep `onboardingSteps` and
   `formatFieldValue` in `src/lib/crm.ts` for that page.
 
 ### Tickets and AI triage
@@ -141,21 +128,22 @@ and organization-member access for CRM tables.
 
 ## Client workspace
 
-`PortalNavigation` links Home, Projects, Support, and Settings. The project
-index includes completed projects. New tickets are created at
-`/portal/tickets/new`; `/portal/tickets` is searchable support history with open
-and all views. Replies stay below the conversation. Keep portal surface styling
-scoped under `.client-workspace` / `.client-panel`, and reuse request/assistant
-components instead of introducing new write paths. All project reads must use
-the signed-in client's RLS-scoped connection; never expose SOW, internal tasks,
-or admin notes in client tab content.
+`PortalNavigation` links Home, Support, and Settings. The portal home shows
+recent support only. New tickets are created at `/portal/tickets/new`;
+`/portal/tickets` is searchable support history with open and all views.
+Replies stay below the conversation. Keep portal surface styling scoped under
+`.client-workspace` / `.client-panel`, and reuse the ticket and assistant
+components instead of introducing new write paths. Client reads must use the
+signed-in client's RLS-scoped connection; never expose internal notes or AI
+triage output to clients.
 
 ## Admin workspace
 
 Admin navigation lives in `AdminNavigation`; the authenticated layout provides
-its persistent sidebar and compact header. `/admin/projects` lists projects
-across clients. Client profiles and project work use `WorkspaceTabs`, which
-supports keyboard navigation and retains mounted form state when changing tabs.
+its persistent sidebar and compact header, and links Overview, Tickets,
+Clients, and Settings. Client profiles use `WorkspaceTabs`, which supports
+keyboard navigation and retains mounted form state when changing tabs. New
+clients are created contact-only at `/admin/clients/new`.
 Keep admin surface styles scoped under `.admin-workspace` or `.admin-panel`;
 shared portal forms must retain their client behavior. Ticket reply composition
 belongs below the conversation, with secondary editing and AI instructions
@@ -184,8 +172,8 @@ Public navigation and portfolio copy are data-driven where possible. Update
 ## Verification
 
 Verify the relevant public, client, or admin flow at mobile and desktop widths
-for UI work. Pay particular attention to project request actions, authorization,
-and client visibility when those areas change. Report any check that could not
+for UI work. Pay particular attention to ticket authorization and client
+visibility when those areas change. Report any check that could not
 be run because it needs external credentials or deployed infrastructure.
 
 ## Agent skills

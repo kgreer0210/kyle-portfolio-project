@@ -10,10 +10,6 @@ export const dailyRules = {
   nudgeAfterDays: 3,
   /** Auto-resolve a ticket still waiting after this many days. */
   resolveAfterDays: 10,
-  /** Minimum days between reminders for the same overdue request. */
-  remindEveryDays: 3,
-  /** Delete pending SOW uploads that were never used after this long. */
-  pendingSowMaxAgeDays: 1,
 } as const;
 
 export interface WaitingTicket {
@@ -25,27 +21,9 @@ export interface WaitingTicket {
   nudged_at: string | null;
 }
 
-export interface OpenRequest {
-  id: string;
-  organization_id: string;
-  project_id: string;
-  title: string;
-  status: string;
-  due_date: string | null;
-  last_reminded_at: string | null;
-}
-
-export interface PendingSowFile {
-  path: string;
-  created_at: string | null;
-}
-
 export interface DailyPlan {
   nudge: WaitingTicket[];
   resolve: WaitingTicket[];
-  /** Overdue requests to remind, grouped by organization for one email each. */
-  remind: Map<string, OpenRequest[]>;
-  deleteSowFiles: string[];
 }
 
 function daysBetween(from: string, now: Date): number {
@@ -55,14 +33,9 @@ function daysBetween(from: string, now: Date): number {
 export function planDailyActions(args: {
   now: Date;
   tickets: WaitingTicket[];
-  requests: OpenRequest[];
-  pendingSowFiles: PendingSowFile[];
-  /** SOW paths referenced by project_sow, which must never be deleted. */
-  referencedSowPaths: Set<string>;
 }): DailyPlan {
   const { now } = args;
-  const today = now.toISOString().slice(0, 10);
-  const plan: DailyPlan = { nudge: [], resolve: [], remind: new Map(), deleteSowFiles: [] };
+  const plan: DailyPlan = { nudge: [], resolve: [] };
 
   for (const ticket of args.tickets) {
     if (ticket.status !== "waiting_on_client" || !ticket.waiting_since) {
@@ -84,30 +57,6 @@ export function planDailyActions(args: {
 
     if (waitingDays >= dailyRules.nudgeAfterDays && !alreadyNudged) {
       plan.nudge.push(ticket);
-    }
-  }
-
-  for (const request of args.requests) {
-    if (request.status === "done" || !request.due_date || request.due_date >= today) {
-      continue;
-    }
-    if (
-      request.last_reminded_at &&
-      daysBetween(request.last_reminded_at, now) < dailyRules.remindEveryDays
-    ) {
-      continue;
-    }
-    const list = plan.remind.get(request.organization_id) ?? [];
-    list.push(request);
-    plan.remind.set(request.organization_id, list);
-  }
-
-  for (const file of args.pendingSowFiles) {
-    if (!file.path.startsWith("pending/") || args.referencedSowPaths.has(file.path)) {
-      continue;
-    }
-    if (file.created_at && daysBetween(file.created_at, now) >= dailyRules.pendingSowMaxAgeDays) {
-      plan.deleteSowFiles.push(file.path);
     }
   }
 

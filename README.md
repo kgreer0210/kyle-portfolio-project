@@ -2,7 +2,7 @@
 
 The production website for [KYGR Solutions](https://kygrsolutions.com). In
 addition to the public portfolio and service pages, this repository contains a
-Supabase-backed client portal, admin CRM, project onboarding, support tickets,
+Supabase-backed client portal, admin CRM, support tickets,
 passkey authentication, and AI-assisted visitor and ticket workflows.
 
 ## Stack
@@ -49,7 +49,7 @@ are developing. Environment files are ignored by Git.
 | Area | Variables |
 | --- | --- |
 | Supabase | `NEXT_PUBLIC_SUPABASE_URL` and a supported publishable key; a service-role or secret key for server-side admin work |
-| AI | `OPENROUTER_API_KEY` (SOW extraction, ticket triage, reply and update drafts) |
+| AI | `OPENROUTER_API_KEY` (ticket triage and reply drafts) |
 | Email | `RESEND_API_KEY`, `CONTACT_EMAIL`, `NEXT_PUBLIC_SITE_URL` |
 | Notifications | `DISCORD_WEBHOOK_URL` |
 | Retell | `RETELL_API_KEY` |
@@ -83,19 +83,18 @@ for schema changes.
 - Public site: home, about, services, projects, and contact pages
 - Visitor assistant: streaming OpenRouter chat with Markdown knowledge in
   `src/data/knowledge/`, Supabase persistence, lead scoring, and email digests
-- Client portal: authentication, project progress, requests, support tickets, and security
+- Client portal: authentication, support tickets, and security
   settings
-- Admin CRM: clients, projects, tickets, notes, billing metadata, and
+- Admin CRM: clients, tickets, notes, billing metadata, and
   security settings
 - Integrations: contact email, Retell webhooks, Discord
   notifications, and Sentry
 
-### Projects
+### Client work
 
-An admin creates a client and project with milestones, tasks, and a list of
-things needed from the client. Clients see progress over client-visible tasks
-and can upload files, mark items done, defer them, or ask for help from the
-portal home. Legacy onboarding answers remain readable at
+Project work is tracked in Notion, not in this app (see
+`docs/adr/0002-personal-phone-is-kyles-inbox.md`). The client portal covers
+support tickets and settings. Legacy onboarding answers remain readable at
 `/admin/clients/[organizationId]/onboarding`.
 
 ### Chat abuse protection

@@ -75,12 +75,6 @@ export default async function AdminTicketDetailPage({
     notFound();
   }
 
-  const { data: orgProjects } = await supabase
-    .from("projects")
-    .select("id, title")
-    .eq("organization_id", ticket.organization_id)
-    .order("created_at", { ascending: false });
-
   const signedAttachments = await createSignedAttachmentUrls(
     (attachments || []) as Array<{
       id: string;
@@ -242,10 +236,6 @@ export default async function AdminTicketDetailPage({
                   currentCategory={ticket.category || null}
                   currentCost={ticket.cost_amount ?? null}
                   currentOutOfScope={Boolean(ticket.out_of_scope)}
-                  currentProjectId={ticket.project_id ?? null}
-                  projects={
-                    (orgProjects || []) as Array<{ id: string; title: string }>
-                  }
                 />
               </div>
             </details>

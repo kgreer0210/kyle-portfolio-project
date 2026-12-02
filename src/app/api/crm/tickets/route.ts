@@ -9,7 +9,6 @@ import {
 } from "@/lib/crm";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
-import { loadProjectScope, resolveTicketProjectId } from "@/lib/ticketProjects";
 import {
   assessBillability,
   formatTriageNote,
@@ -32,7 +31,6 @@ interface TriageOutcome {
   clarifyingQuestions: string[];
   workScope: string;
   billingAssessment: string;
-  likelyOutOfScope: boolean | null;
 }
 
 /**
@@ -97,7 +95,6 @@ async function runTicketTriage(
           appliedPriority,
           appliedCategory,
           billingType: args.input.billingType,
-          hasProjectScope: Boolean(args.input.projectScope),
         }),
       });
 
@@ -112,7 +109,6 @@ async function runTicketTriage(
       missingInfo: triage.missing_info,
       clarifyingQuestions: triage.clarifying_questions,
       workScope: triage.work_scope,
-      likelyOutOfScope: args.input.projectScope ? triage.likely_out_of_scope : null,
       billingAssessment: assessBillability(
         args.input.billingType,
         triage.work_scope,
@@ -142,7 +138,6 @@ export async function POST(request: NextRequest) {
     const clientCategory: TicketCategory | null = null;
     const title = String(formData.get("title") || "").trim();
     const description = String(formData.get("description") || "").trim();
-    const requestedProjectId = formData.get("projectId");
     const files = formData
       .getAll("attachments")
       .filter((entry): entry is File => entry instanceof File && entry.size > 0);
@@ -166,14 +161,6 @@ export async function POST(request: NextRequest) {
     }
 
     const adminSupabase = createAdminSupabaseClient();
-    const { data: orgProjects } = await adminSupabase
-      .from("projects")
-      .select("id, status")
-      .eq("organization_id", context.membership.organization_id);
-    const projectId = resolveTicketProjectId(
-      typeof requestedProjectId === "string" ? requestedProjectId : null,
-      (orgProjects || []) as Array<{ id: string; status: string }>,
-    );
 
     const { data: ticket, error: ticketError } = await adminSupabase
       .from("tickets")
@@ -184,7 +171,6 @@ export async function POST(request: NextRequest) {
         status: "new",
         priority,
         category: clientCategory,
-        project_id: projectId,
         title,
         description,
         last_activity_at: new Date().toISOString(),
@@ -218,13 +204,6 @@ export async function POST(request: NextRequest) {
     // 201 — after() extends the function lifetime past the response, so
     // both still complete on Vercel without fire-and-forget risk.
     after(async () => {
-      const projectScope = projectId
-        ? await loadProjectScope(adminSupabase, projectId).catch((scopeError) => {
-            console.error("Project scope load error:", scopeError);
-            return null;
-          })
-        : null;
-
       const triageOutcome = await runTicketTriage(adminSupabase, {
         ticketId: ticket.id,
         organizationId,
@@ -237,7 +216,6 @@ export async function POST(request: NextRequest) {
           organizationName,
           billingType,
           attachmentNames,
-          projectScope,
         },
       });
 
@@ -261,7 +239,6 @@ export async function POST(request: NextRequest) {
               clarifyingQuestions: triageOutcome.clarifyingQuestions,
               workScope: triageOutcome.workScope,
               billingAssessment: triageOutcome.billingAssessment,
-              likelyOutOfScope: triageOutcome.likelyOutOfScope,
             }
           : undefined,
       }).catch((notificationError) => {

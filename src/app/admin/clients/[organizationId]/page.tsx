@@ -6,13 +6,11 @@ import BillingTypeForm from "@/components/crm/BillingTypeForm";
 import ClientInviteButton from "@/components/crm/ClientInviteButton";
 import OrgNoteDeleteButton from "@/components/crm/OrgNoteDeleteButton";
 import OrgNoteForm from "@/components/crm/OrgNoteForm";
-import { ProgressBar } from "@/components/crm/ProjectProgress";
 import StatusBadge from "@/components/crm/StatusBadge";
 import { activeTicketStatuses, formatDateTime } from "@/lib/crm";
 import { getOrganizationActivity } from "@/lib/crm-activity";
 import { requireAdminUser } from "@/lib/auth";
-import { computeProgress, projectStatusLabels } from "@/lib/projects";
-import type { BillingType, ProjectStatus, TicketStatus } from "@/types/crm";
+import type { BillingType, TicketStatus } from "@/types/crm";
 
 interface ClientDetailPageProps {
   params: Promise<{
@@ -30,8 +28,6 @@ export default async function AdminClientDetailPage({
     { data: organization },
     { data: members },
     { data: onboardingResponses },
-    { data: projects },
-    { data: projectTasks },
     { data: tickets },
     { count: openTicketCount },
     { count: totalTicketCount },
@@ -52,15 +48,6 @@ export default async function AdminClientDetailPage({
       .select("id")
       .eq("organization_id", organizationId)
       .limit(1),
-    supabase
-      .from("projects")
-      .select("id, title, status, target_date, created_at")
-      .eq("organization_id", organizationId)
-      .order("created_at", { ascending: false }),
-    supabase
-      .from("project_tasks")
-      .select("project_id, client_visible, done_at")
-      .eq("organization_id", organizationId),
     supabase
       .from("tickets")
       .select("id, title, status, created_at")
@@ -109,25 +96,6 @@ export default async function AdminClientDetailPage({
     profiles?: { full_name?: string | null; email?: string | null } | null;
   }>;
   const hasArchivedOnboarding = (onboardingResponses || []).length > 0;
-  const clientProjects = (projects || []) as Array<{
-    id: string;
-    title: string;
-    status: ProjectStatus;
-    target_date: string | null;
-  }>;
-  const tasksByProject = new Map<
-    string,
-    Array<{ client_visible: boolean; done_at: string | null }>
-  >();
-  for (const task of (projectTasks || []) as Array<{
-    project_id: string;
-    client_visible: boolean;
-    done_at: string | null;
-  }>) {
-    const list = tasksByProject.get(task.project_id) ?? [];
-    list.push(task);
-    tasksByProject.set(task.project_id, list);
-  }
   const lastActivityAt = activity[0]?.occurredAt;
   const hasActiveMember = organizationMembers.some(
     (member) => member.profiles?.status === "active",
@@ -176,13 +144,10 @@ export default async function AdminClientDetailPage({
           </div>
           <div className="rounded-lg border border-penn-blue bg-rich-black/40 p-4">
             <p className="text-xs font-medium text-text-secondary">
-              Active projects
+              Portal members
             </p>
             <p className="mt-2 text-2xl font-semibold text-white">
-              {
-                clientProjects.filter((project) => project.status === "active")
-                  .length
-              }
+              {organizationMembers.length}
             </p>
             {hasArchivedOnboarding ? (
               <Link
@@ -199,55 +164,6 @@ export default async function AdminClientDetailPage({
       <WorkspaceTabs
         label="Client sections"
         sections={[
-          {
-            id: "projects",
-            label: "Projects",
-            content: (
-              <section className="admin-panel p-6">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="text-xl font-semibold text-white">Projects</h3>
-                  <Link
-                    href={`/admin/clients/${organization.id}/projects/new`}
-                    className="rounded-full border border-penn-blue px-4 py-2 text-sm font-semibold text-text-primary transition hover:border-blue-ncs"
-                  >
-                    + Add project
-                  </Link>
-                </div>
-                {clientProjects.length === 0 ? (
-                  <p className="mt-4 text-sm text-text-secondary">
-                    No projects yet. The client portal shows a welcome message
-                    until one exists.
-                  </p>
-                ) : (
-                  <div className="mt-5 space-y-3">
-                    {clientProjects.map((project) => (
-                      <Link
-                        key={project.id}
-                        href={`/admin/clients/${organization.id}/projects/${project.id}`}
-                        className="block rounded-lg border border-penn-blue bg-rich-black/40 p-4 transition hover:border-blue-ncs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="font-semibold text-white">
-                            {project.title}
-                          </p>
-                          <span className="text-xs font-medium text-text-secondary">
-                            {projectStatusLabels[project.status]}
-                          </span>
-                        </div>
-                        <div className="mt-3">
-                          <ProgressBar
-                            progress={computeProgress(
-                              tasksByProject.get(project.id) ?? [],
-                            )}
-                          />
-                        </div>
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </section>
-            ),
-          },
           {
             id: "people",
             label: "People",

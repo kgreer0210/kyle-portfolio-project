@@ -1,10 +1,7 @@
-import { createHash } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { OpenRequest, WaitingTicket } from "@/lib/dailyActions";
+import type { WaitingTicket } from "@/lib/dailyActions";
 
-export type NotificationDeliveryKind =
-  | "waiting_ticket_nudge"
-  | "project_request_reminder";
+export type NotificationDeliveryKind = "waiting_ticket_nudge";
 
 export interface NotificationDeliveryClaim {
   deliveryId: string;
@@ -22,15 +19,6 @@ export function waitingNudgePeriodKey(ticket: WaitingTicket): string {
     throw new Error("A waiting-ticket nudge requires waiting_since");
   }
   return ticket.waiting_since;
-}
-
-export function requestReminderPeriodKey(items: OpenRequest[]): string {
-  const reminderState = items
-    .map((item) => `${item.id}:${item.last_reminded_at ?? "never"}`)
-    .sort()
-    .join("|");
-
-  return createHash("sha256").update(reminderState).digest("hex");
 }
 
 export async function claimNotificationDelivery(

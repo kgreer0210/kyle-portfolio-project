@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 const inputClass =
   "w-full rounded-2xl border border-penn-blue bg-rich-black px-4 py-3";
 
-/** Contact-only client, for work that has no SOW or project yet. */
+/** Create a client record and, optionally, invite them to the portal. */
 export default function CreateClientForm() {
   const router = useRouter();
   const [organizationName, setOrganizationName] = useState("");

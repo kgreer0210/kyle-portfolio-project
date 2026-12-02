@@ -11,8 +11,7 @@ function isValidEmail(email: string) {
 }
 
 /**
- * Create a client without a project (contact details only). Projects are
- * created separately, usually from a SOW. The organization is inserted before
+ * Create a client (contact details only). The organization is inserted before
  * any invite goes out so a failed insert never leaves an orphan auth user.
  */
 export async function POST(request: NextRequest) {
