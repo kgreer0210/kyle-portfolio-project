@@ -78,7 +78,8 @@ export interface SetTicketStateInput {
   ticketId: string;
   /** Unvalidated; anything but the three Ticket states is rejected. */
   status: unknown;
-  actorId: string;
+  /** Who changed it; null for a change that came from Notion. */
+  actorId: string | null;
 }
 
 export type SetTicketStateResult =
@@ -109,6 +110,16 @@ export type ClientTextResult =
   /** STOP, START, HELP and the like; Twilio handles these itself. */
   | { status: "carrier_keyword" };
 
+/** What one Notion sync run did (no Ticket content). */
+export interface NotionSyncResult {
+  checked: number;
+  /** Tickets set to Done because their task is Done in Notion. */
+  done: number;
+  /** Tasks set back to To do after an earlier attempt failed. */
+  reopened: number;
+  errors: number;
+}
+
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
 function logFailure(what: string) {
@@ -117,8 +128,26 @@ function logFailure(what: string) {
   };
 }
 
+/**
+ * Notion failures are logged without content: only the error's name and any
+ * HTTP status or API code, never a message that could echo Ticket text.
+ */
+function logNotionFailure(what: string) {
+  return (error: unknown) => {
+    const detail: Record<string, unknown> = {
+      name: error instanceof Error ? error.name : typeof error,
+    };
+    if (error && typeof error === "object") {
+      const { status, code } = error as { status?: unknown; code?: unknown };
+      if (typeof status === "number") detail.status = status;
+      if (typeof code === "string") detail.code = code;
+    }
+    console.error(`[ticket-desk] Notion ${what} failed:`, detail);
+  };
+}
+
 export function createTicketDesk(ports: DeskPorts) {
-  const { store, mailer, sms, triage, clock, config } = ports;
+  const { store, mailer, sms, notion, triage, clock, config } = ports;
 
   const nowIso = () => clock.now().toISOString();
 
@@ -209,6 +238,49 @@ export function createTicketDesk(ports: DeskPorts) {
     return true;
   }
 
+  /**
+   * Give a new Ticket its Notion task (ADR-0001). At most one per Ticket;
+   * a Notion failure is logged and never undoes the Ticket.
+   */
+  async function startNotionTask(ticket: DeskTicket, triageSummary: string | null) {
+    try {
+      if (await store.getTicketNotionTask(ticket.id)) return;
+      const clientPageId = await store.getOrganizationNotionClient(ticket.organizationId);
+      const created = await notion.createTask({ ticket, triageSummary, clientPageId });
+      if (!created) return;
+      await store.saveTicketNotionTask({
+        ticketId: ticket.id,
+        organizationId: ticket.organizationId,
+        taskId: created.taskId,
+        status: "To do",
+      });
+    } catch (error) {
+      logNotionFailure("task create")(error);
+    }
+  }
+
+  /**
+   * A Done Ticket was reopened: set its Notion task back to To do. If Notion
+   * fails, the task is marked as possibly still Done so the sync retries
+   * the reopen instead of reading the old Done as a new one.
+   */
+  async function reopenNotionTask(ticketId: string) {
+    try {
+      const task = await store.getTicketNotionTask(ticketId);
+      if (!task) return;
+      try {
+        await notion.setTaskStatus(task.taskId, "To do");
+      } catch (error) {
+        logNotionFailure("task reopen")(error);
+        await store.setTicketNotionTaskStatus(ticketId, "Done");
+        return;
+      }
+      await store.setTicketNotionTaskStatus(ticketId, "To do");
+    } catch (error) {
+      logNotionFailure("task reopen")(error);
+    }
+  }
+
   /** Email a public message to Kyle and the client contacts, never its author. */
   async function announceReply(
     ticket: DeskTicket,
@@ -258,13 +330,16 @@ export function createTicketDesk(ports: DeskPorts) {
     const triaged = summary
       ? { ...ticket, priority: summary.appliedPriority, category: summary.appliedCategory }
       : ticket;
-    await send({
-      kind: "ticket_created",
-      to: config.adminEmails,
-      ticket: triaged,
-      createdByEmail: createdByLabel,
-      triage: summary,
-    });
+    await Promise.all([
+      send({
+        kind: "ticket_created",
+        to: config.adminEmails,
+        ticket: triaged,
+        createdByEmail: createdByLabel,
+        triage: summary,
+      }),
+      startNotionTask(triaged, summary?.summary ?? null),
+    ]);
   }
 
   async function postReply(
@@ -301,6 +376,9 @@ export function createTicketDesk(ports: DeskPorts) {
 
     const reopen = reopensTicket ? statusAfterReply(ticket.status) : null;
     await store.updateTicket(ticket.id, { lastActivityAt: nowIso(), ...(reopen ?? {}) });
+    if (reopen && ticket.status === "done") {
+      await reopenNotionTask(ticket.id);
+    }
 
     if (visibility === "public") {
       await announceReply(ticket, input.author, input.body, !reopensTicket);
@@ -335,6 +413,9 @@ export function createTicketDesk(ports: DeskPorts) {
       });
       const reopen = statusAfterReply(latest.status);
       await store.updateTicket(latest.id, { lastActivityAt: receivedAt, ...(reopen ?? {}) });
+      if (reopen && latest.status === "done") {
+        await reopenNotionTask(latest.id);
+      }
       await send({
         kind: "reply",
         audience: "admin",
@@ -371,7 +452,7 @@ export function createTicketDesk(ports: DeskPorts) {
     };
   }
 
-  return {
+  const desk = {
     /** Look up a Ticket, e.g. so a route can check who may act on it. */
     getTicket(ticketId: string) {
       return store.getTicket(ticketId);
@@ -503,5 +584,61 @@ export function createTicketDesk(ports: DeskPorts) {
 
       return { status: "changed", from: ticket.status, to: next };
     },
+
+    /**
+     * Bring Notion's task Status back to the desk (ADR-0001), run on a
+     * schedule. A task newly Done in Notion sets its Ticket to Done, which
+     * sends the single Done notice. Nothing else syncs from Notion.
+     *
+     * The stored task status is what the desk last saw or set in Notion.
+     * "Done" on an unfinished Ticket means a reopen couldn't set the task
+     * back to To do yet; that is retried here instead of being read as a
+     * fresh Done, so a stale Done never sends a second notice.
+     */
+    async syncNotionTasks(): Promise<NotionSyncResult> {
+      const result: NotionSyncResult = { checked: 0, done: 0, reopened: 0, errors: 0 };
+      let tasks;
+      try {
+        tasks = await store.listNotionTasksForUnfinishedTickets();
+      } catch (error) {
+        logNotionFailure("sync load")(error);
+        return { ...result, errors: 1 };
+      }
+
+      for (const task of tasks) {
+        result.checked += 1;
+        try {
+          const notionDone = (await notion.getTaskStatus(task.taskId)) === "Done";
+
+          if (task.status === "Done") {
+            if (notionDone) {
+              await notion.setTaskStatus(task.taskId, "To do");
+              result.reopened += 1;
+            }
+            await store.setTicketNotionTaskStatus(task.ticketId, "To do", {
+              expectedStatus: "Done",
+            });
+            continue;
+          }
+
+          if (!notionDone) continue;
+          const changed = await desk.setTicketState({
+            ticketId: task.ticketId,
+            status: "done",
+            actorId: null,
+          });
+          await store.setTicketNotionTaskStatus(task.ticketId, "Done", {
+            expectedStatus: "To do",
+          });
+          if (changed.status === "changed") result.done += 1;
+        } catch (error) {
+          result.errors += 1;
+          logNotionFailure("sync")(error);
+        }
+      }
+      return result;
+    },
   };
+
+  return desk;
 }

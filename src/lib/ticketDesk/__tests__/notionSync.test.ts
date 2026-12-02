@@ -1,0 +1,248 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createTestDesk } from "@/lib/ticketDesk/testing";
+
+const client = { id: "user-1", email: "jane@acme.com" };
+
+function setup() {
+  const world = createTestDesk();
+  world.store.addOrganization({
+    id: "org-1",
+    name: "Acme",
+    billingType: "monthly_plan",
+    memberEmails: [client.email],
+    notionClientPageId: "notion-client-acme",
+  });
+  return world;
+}
+
+function portalTicket() {
+  return {
+    organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" as const },
+    author: client,
+    title: "Contact form broken",
+    description: "Submissions aren't arriving.",
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("ticket desk: Notion task for a new Ticket", () => {
+  it("creates one To do task linked to the client's Notion Client, with the triage summary", async () => {
+    const { desk, store, notion } = setup();
+
+    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    await followUp();
+
+    expect([...notion.tasks.values()]).toEqual([
+      {
+        ticketId: ticket.id,
+        title: "Contact form broken",
+        status: "To do",
+        clientPageId: "notion-client-acme",
+        triageSummary: "Client needs the contact form fixed.",
+      },
+    ]);
+    const [taskId] = notion.tasks.keys();
+    expect(store.notionTasks.get(ticket.id)).toEqual({
+      ticketId: ticket.id,
+      taskId,
+      status: "To do",
+    });
+  });
+});
+
+describe("ticket desk: Notion task failures", () => {
+  it("still creates the Ticket and alerts Kyle when Notion errors, logging no content", async () => {
+    const { desk, store, notion, mailer } = setup();
+    notion.failing = true;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    await followUp();
+
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(mailer.sentOf("ticket_created")).toHaveLength(1);
+    expect(store.notionTasks.size).toBe(0);
+    expect(errors).toHaveBeenCalled();
+    const logged = JSON.stringify(errors.mock.calls);
+    expect(logged).not.toContain("Contact form broken");
+    expect(logged).not.toContain("Submissions");
+    expect(logged).not.toContain("Notion is down");
+  });
+
+  it("never creates a second task for the same Ticket", async () => {
+    const { desk, notion } = setup();
+
+    const { followUp } = await desk.createPortalTicket(portalTicket());
+    await followUp();
+    await followUp();
+
+    expect(notion.tasks.size).toBe(1);
+  });
+
+  it("creates the task without a Client relation when the client has no Notion link", async () => {
+    const { desk, store, notion } = setup();
+    store.addOrganization({ id: "org-1", name: "Acme", memberEmails: [client.email] });
+
+    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    await followUp();
+
+    expect(notion.taskFor(ticket.id)).toMatchObject({ clientPageId: null, status: "To do" });
+  });
+});
+
+async function ticketWithTask() {
+  const world = setup();
+  const { ticket, followUp } = await world.desk.createPortalTicket(portalTicket());
+  await followUp();
+  const task = world.notion.taskFor(ticket.id);
+  if (!task) throw new Error("expected a Notion task");
+  return { ...world, ticket, taskId: task.taskId };
+}
+
+describe("ticket desk: Done in Notion", () => {
+  it("sets the Ticket to Done and sends the client one Done notice", async () => {
+    const { desk, store, notion, mailer, clock, ticket, taskId } = await ticketWithTask();
+    notion.setStatusInNotion(taskId, "Done");
+
+    const result = await desk.syncNotionTasks();
+
+    expect(result).toMatchObject({ done: 1, errors: 0 });
+    expect(store.tickets.get(ticket.id)).toMatchObject({
+      status: "done",
+      doneAt: clock.now().toISOString(),
+    });
+    const notices = mailer.sentOf("done");
+    expect(notices).toHaveLength(1);
+    expect(notices[0].to).toEqual([client.email]);
+    expect(store.messagesFor(ticket.id).at(-1)).toMatchObject({
+      visibility: "public",
+      isSystem: true,
+      authorId: null,
+      body: "Status changed from Open to Done.",
+    });
+  });
+
+  it("does nothing while the task isn't Done", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await ticketWithTask();
+    notion.setStatusInNotion(taskId, "Doing");
+
+    await desk.syncNotionTasks();
+
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(mailer.sentOf("done")).toEqual([]);
+  });
+
+  it("sends no second notice for a repeated Done signal", async () => {
+    const { desk, notion, mailer, taskId } = await ticketWithTask();
+    notion.setStatusInNotion(taskId, "Done");
+
+    await desk.syncNotionTasks();
+    await desk.syncNotionTasks();
+
+    expect(mailer.sentOf("done")).toHaveLength(1);
+  });
+
+  it("sends no second notice when Kyle already set the Ticket to Done", async () => {
+    const { desk, notion, mailer, ticket, taskId } = await ticketWithTask();
+    await desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: "admin-1" });
+    notion.setStatusInNotion(taskId, "Done");
+
+    await desk.syncNotionTasks();
+
+    expect(mailer.sentOf("done")).toHaveLength(1);
+  });
+
+  it("keeps checking other tasks when Notion errors, and logs no content", async () => {
+    const { desk, store, notion, mailer, ticket } = await ticketWithTask();
+    notion.failing = true;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await desk.syncNotionTasks();
+
+    expect(result).toMatchObject({ done: 0, errors: 1 });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(mailer.sentOf("done")).toEqual([]);
+    expect(JSON.stringify(errors.mock.calls)).not.toContain("Contact form broken");
+  });
+});
+
+async function doneTicketWithTask() {
+  const world = await ticketWithTask();
+  world.notion.setStatusInNotion(world.taskId, "Done");
+  await world.desk.syncNotionTasks();
+  return world;
+}
+
+function clientReply(ticketId: string) {
+  return { ticketId, author: client, body: "It broke again.", channel: "portal" as const };
+}
+
+describe("ticket desk: client message on a Done Ticket", () => {
+  it("reopens the Ticket and sets the Notion task back to To do", async () => {
+    const { desk, store, notion, ticket, taskId } = await doneTicketWithTask();
+
+    await desk.recordClientReply(clientReply(ticket.id));
+
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+  });
+
+  it("leaves the task alone for a message on an Open Ticket", async () => {
+    const { desk, notion, ticket, taskId } = await ticketWithTask();
+    notion.setStatusInNotion(taskId, "Doing");
+
+    await desk.recordClientReply(clientReply(ticket.id));
+
+    expect(notion.tasks.get(taskId)?.status).toBe("Doing");
+  });
+
+  it("lets a later Done in Notion finish the reopened Ticket again", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await doneTicketWithTask();
+    await desk.recordClientReply(clientReply(ticket.id));
+
+    notion.setStatusInNotion(taskId, "Done");
+    await desk.syncNotionTasks();
+
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(mailer.sentOf("done")).toHaveLength(2);
+  });
+
+  it("still reopens when Notion errors, and a late Done signal sends no second notice", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await doneTicketWithTask();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    notion.failing = true;
+    const reply = await desk.recordClientReply(clientReply(ticket.id));
+    expect(reply.status).toBe("posted");
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
+
+    // Notion is back; the task still says Done from before the reopen.
+    notion.failing = false;
+    const result = await desk.syncNotionTasks();
+
+    expect(result).toMatchObject({ done: 0, reopened: 1 });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(mailer.sentOf("done")).toHaveLength(1);
+  });
+
+  it("after a failed reopen of a Ticket Kyle closed in the admin, a later Done still finishes it", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await ticketWithTask();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: "admin-1" });
+
+    notion.failing = true;
+    await desk.recordClientReply(clientReply(ticket.id));
+    notion.failing = false;
+    await desk.syncNotionTasks(); // task is To do: nothing to retry
+    notion.setStatusInNotion(taskId, "Done");
+    await desk.syncNotionTasks();
+
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(mailer.sentOf("done")).toHaveLength(2);
+  });
+});
