@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   createMemoryRateLimiter,
   createSupabaseRateLimiter,
+  RateLimitStoreError,
   getClientIp,
   hashForBucket,
   ipBucketKey,
@@ -195,16 +196,34 @@ describe("createSupabaseRateLimiter", () => {
     ]);
   });
 
-  it("throws on a database error or a malformed response", async () => {
-    const failing = clientReturning({ data: null, error: { message: "boom" } });
-    await expect(
-      createSupabaseRateLimiter(failing.client).hit([{ key: "a", limit: 1, windowSeconds: 1 }]),
-    ).rejects.toThrow(/boom/);
+  it("throws a code-only error on a database error or a malformed response", async () => {
+    const failing = clientReturning({
+      data: null,
+      error: { message: "boom: key sms-ip:abc123 password=hunter2", code: "PGRST301" } as {
+        message: string;
+      },
+    });
+    const thrown = await createSupabaseRateLimiter(failing.client)
+      .hit([{ key: "a", limit: 1, windowSeconds: 1 }])
+      .catch((error: unknown) => error);
+    expect(thrown).toBeInstanceOf(RateLimitStoreError);
+    expect((thrown as RateLimitStoreError).code).toBe("PGRST301");
+    expect(String((thrown as Error).message)).not.toMatch(/boom|hunter2|sms-ip/);
 
     const short = clientReturning({ data: [], error: null });
     await expect(
       createSupabaseRateLimiter(short.client).hit([{ key: "a", limit: 1, windowSeconds: 1 }]),
-    ).rejects.toThrow(/row count/);
+    ).rejects.toThrow(/row_count/);
+  });
+
+  it("drops a code that isn't a short identifier", async () => {
+    const odd = clientReturning({
+      data: null,
+      error: { message: "x", code: "secret value with spaces" } as { message: string },
+    });
+    await expect(
+      createSupabaseRateLimiter(odd.client).hit([{ key: "a", limit: 1, windowSeconds: 1 }]),
+    ).rejects.toMatchObject({ code: "unknown" });
   });
 });
 

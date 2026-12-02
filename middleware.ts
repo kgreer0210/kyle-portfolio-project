@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient } from "@supabase/ssr";
+import { handleSmsPageRequest } from "./src/lib/smsFormNotice";
 
 const protectedPortalPrefixes = ["/portal"];
 const protectedAdminPrefixes = ["/admin"];
@@ -27,6 +28,12 @@ function getSupabaseCredentials() {
 }
 
 export async function middleware(request: NextRequest) {
+  // /sms needs no auth: only the no-JavaScript form's one-time notice cookie
+  // is read and cleared here (src/lib/smsFormNotice.ts).
+  if (request.nextUrl.pathname === "/sms") {
+    return handleSmsPageRequest(request);
+  }
+
   const response = NextResponse.next({
     request: {
       headers: request.headers,
@@ -101,5 +108,5 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/login", "/portal/:path*", "/admin/:path*"],
+  matcher: ["/login", "/portal/:path*", "/admin/:path*", "/sms"],
 };

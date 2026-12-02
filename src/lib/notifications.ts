@@ -547,3 +547,96 @@ export async function sendChatDigestEmail(
     console.error("Failed to send chat digest email:", error);
   }
 }
+
+/* ------------------------------------------------------------------ */
+/*  SMS opt-in notifications                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * What Kyle's /sms notice may contain: the submitter's name and the
+ * sms_consents row id, nothing else. The mobile number, whether the box was
+ * checked, and the consent wording are SMS opt-in data, which /privacy
+ * promises goes to no third party except the texting provider (Twilio), so
+ * none of it goes to the email provider. Kyle reads the full record in
+ * Supabase by its id.
+ */
+export interface SmsConsentEmailData {
+  name: string;
+  /** The sms_consents row id. */
+  recordId: string;
+}
+
+export function buildSmsConsentEmail(data: SmsConsentEmailData): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const subject = `SMS form: ${data.name}`;
+  const rows: Array<[string, string]> = [
+    ["Name", data.name],
+    ["Record id", data.recordId],
+  ];
+  const footer =
+    "The full record is in Supabase: sms_consents, by this record id. No text message was sent.";
+
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto;">
+      <h2 style="color: #0094c6;">New /sms form submission</h2>
+      <table style="width: 100%; border-collapse: collapse;">
+        ${rows
+          .map(
+            ([label, value]) =>
+              `<tr><td style="padding: 8px; font-weight: bold; vertical-align: top;">${escapeHtml(label)}</td><td style="padding: 8px;">${escapeHtml(value)}</td></tr>`,
+          )
+          .join("")}
+      </table>
+      <p style="margin-top: 24px; color: #666; font-size: 12px;">
+        ${escapeHtml(footer)}
+      </p>
+    </div>
+  `;
+
+  const text = [
+    "New /sms form submission",
+    "",
+    ...rows.map(([label, value]) => `${label}: ${value}`),
+    "",
+    footer,
+  ].join("\n");
+
+  return { subject, html, text };
+}
+
+/** Emails Kyle about an /sms submission. Never throws. */
+export async function sendSmsConsentEmail(
+  data: SmsConsentEmailData,
+): Promise<void> {
+  try {
+    const apiKey = process.env.RESEND_API_KEY;
+    if (!apiKey) {
+      console.error("RESEND_API_KEY not configured, skipping SMS consent email");
+      return;
+    }
+
+    const resend = new Resend(apiKey);
+    const to = process.env.CONTACT_EMAIL || BUSINESS_EMAIL;
+    const { subject, html, text } = buildSmsConsentEmail(data);
+
+    const { error } = await resend.emails.send({
+      from: `KYGR Lead Alerts <${BUSINESS_EMAIL}>`,
+      to,
+      subject,
+      html,
+      text,
+    });
+    // Log only safe identifiers: never the name, number, or a raw error body.
+    if (error) {
+      console.error("[sms-consent] Resend rejected the notification email:", error.name);
+    }
+  } catch (error) {
+    console.error(
+      "[sms-consent] Failed to send notification email:",
+      error instanceof Error ? error.name : "unknown",
+    );
+  }
+}

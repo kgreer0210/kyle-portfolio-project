@@ -96,6 +96,103 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
 `diagnostic-questions.md` keeps its historical filename but now contains the
 visitor-intent response guide. Do not rename it without updating the loader.
 
+### Legal pages and SMS consent (A2P 10DLC)
+
+`/privacy`, `/terms` (SMS program terms at `#sms-terms`), and `/sms` are what
+carriers review for the Customer Care campaign. They render fully on the
+server through `LegalPage` with no reveal motion, and the footer shows
+"© 2026 KYGR Solutions LLC" with links to all three. The legal entity is
+exactly `LEGAL_ENTITY_NAME` ("KYGR Solutions LLC"). The texting line is
+`SMS_BUSINESS_NUMBER` / `SMS_BUSINESS_NUMBER_E164` in `src/data/contact.ts`
+(the Business number, (478) 777-5799). `PHONE_*` is Kyle's call line; don't
+use it for texting.
+
+- The `/sms` consent box starts unchecked and is never required. Its wording
+  lives in `src/data/smsConsent.ts`; change it only with a new
+  `SMS_CONSENT_VERSION`. It and the `/terms` SMS section must describe the
+  same program: customer care texts from Kyle at KYGR Solutions LLC about
+  support requests and project updates. Both the fetch and the no-JavaScript
+  post submit the version shown (a hidden field). `/api/sms-consent` stores
+  the server-owned text for that version (`resolveSmsConsentText`); an
+  unknown or stale version gets a "please reload" answer and stores nothing.
+  The stored page URL is server-owned too (`smsPageUrlFor`: the production
+  `/sms` page, or a preview's own origin + `/sms`), never a submitted value
+  or the Referer. It stores a row, then emails Kyle a notice with only the
+  submitter's name and the `sms_consents` row id (the full record is in
+  Supabase). Never add the mobile number, the box state, the STOP status,
+  the consent version, or the consent wording to that email or anything
+  else sent to Resend: `/privacy` promises SMS opt-in data and consent go to
+  no third party except the texting provider (Twilio), per carrier error
+  30932 guidance. It never sends a text or calls Twilio.
+- Without JavaScript the route answers with a 303 to a plain `/sms` (never a
+  query string) and a one-time cookie, `sms_form_notice` (`Path=/sms`,
+  `Max-Age=60`, `HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS), that holds
+  only a generic notice from `SMS_FORM_NOTICES` (`submitted` or an error
+  kind), never the box state, name, or number. `middleware.ts` reads it on
+  `/sms`, passes it to the page as the `x-sms-form-notice` request header
+  (a client-sent one is dropped), and clears it, so the page shows the
+  notice once (`src/lib/smsFormNotice.ts`). Checked and unchecked posts get
+  the same redirect and the same `SMS_SUBMITTED_MESSAGE`. Don't put the
+  outcome back in the URL: Sentry traces every page load.
+- The fetch path shows a confirmation only for a JSON body whose `status`
+  is `checked` or `unchecked`; any other response gets the generic error.
+- The visitor isn't verified, so the `/sms` response never depends on the
+  number's history. Every checked submission gets the same
+  `SMS_CHECKED_MESSAGE` ("If you ever texted STOP ..., text START ...").
+  The route doesn't look up STOP status; before texting a number, check
+  `sms_is_opted_out` (a checked form never clears a STOP).
+- `/api/sms-consent` order: same-site check (`isAllowedFormOrigin`: Origin,
+  then Sec-Fetch-Site, then Referer, against the request host and
+  kygrsolutions.com), JSON or urlencoded only, the shared rate limiter
+  (`getSharedRateLimiter`, same RPC, HMAC, and /64 IPv6 buckets as chat),
+  then an 8 KB capped body read. Log only error names and codes, never the
+  name, number, or a raw error body. The shared limiter's fallback log uses
+  `safeErrorCode` (`RateLimitStoreError` carries only the provider's code).
+- `public.sms_consents` is the one consent and opt-out record (Kyle's
+  decision, Dec 2 2026). RLS is on with no policies; `service_role` gets
+  only `select` and `insert` (granted explicitly, never update, delete, or
+  truncate), and `anon`/`authenticated` get nothing. Rows are append-only,
+  one per event, with `method`:
+  - `web_form`: an `/sms` submission, checked or not. This is the opt-in
+    proof: name, `phone_e164`, `consent`, the exact `consent_text` and
+    `consent_version`, `occurred_at` (submitted), IP, user agent, page URL
+    (required and non-blank for web form rows; keyword rows may leave it
+    null).
+  - `sms_keyword`: a keyword texted to the Business number. Insert
+    `consent = false` for STOP-type keywords and `consent = true` for
+    START-type keywords, with `keyword` (upper-cased) and `occurred_at`
+    (received). Never update or delete rows to change state. A check
+    constraint enforces the families: STOP, STOPALL, UNSUBSCRIBE, CANCEL,
+    END, QUIT, REVOKE, OPTOUT with `consent = false`; START, YES, UNSTOP
+    with `consent = true`. HELP and anything else is rejected. These match
+    the ticket desk's `CARRIER_KEYWORDS`; change both together.
+- "Opted out now" is `select public.sms_is_opted_out('+1...')` (service role
+  RPC). Only `sms_keyword` rows decide it: the number is opted out when its
+  latest keyword row is a STOP. Once a number texts STOP, only a later START
+  clears it; a checked web form never does (it opts a number in only when
+  there is no outstanding STOP), and an unchecked form never changes
+  anything. Ties on `occurred_at` go to STOP, then the later `created_at`,
+  then `id`. With no keyword rows the number is not opted out. The ticket
+  desk should use this function and these rows instead of a separate
+  opt-out table.
+- Deploy order: apply `supabase/migrations/20261202160000_sms_consents.sql`
+  to the target database **before** deploying the `/sms` form. Without the
+  table every `/sms` submission returns the generic error and stores
+  nothing. Kyle applies it; agents never apply migrations to production.
+- Sentry must never see `/sms` form data. `src/lib/sentryScrub.ts` is wired
+  in `sentry.server.config.ts` (httpIntegration `ignoreRequestBody`,
+  `beforeSend`, `beforeSendSpan`) and `sentry.edge.config.ts` (`beforeSend`,
+  `beforeSendSpan`): the request body is never read, and error events and
+  spans for `/api/sms-consent` and the `/sms` page lose the body, cookies,
+  headers, query, and client IP. Keep those hooks if you change the Sentry configs. The route
+  catches everything it throws and logs only the error name, so nothing
+  reaches `onRequestError` with submitted data in its message.
+- Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use
+  `sg docker -c '...'` if needed) starts a throwaway Postgres 16 with stub
+  Supabase roles, applies the migration, and runs
+  `supabase/tests/sms_consents.test.sql`. Run it after changing the
+  migration. Never point it at a real project.
+
 ### Projects (replaces onboarding)
 
 There is no client questionnaire. An admin creates a client and project (from
