@@ -11,7 +11,7 @@ import type {
   DeskTicket,
   TriageEmailSummary,
 } from "@/lib/ticketDesk/ports";
-import { statusAfterReply } from "@/lib/ticketDesk/rules";
+import { messagesClient, statusAfterReply } from "@/lib/ticketDesk/rules";
 import { planTicketStatusChange } from "@/lib/ticketStatus";
 import {
   assessBillability,
@@ -37,6 +37,15 @@ export interface PortalTicketInput {
   title: string;
   description: string;
   files?: File[];
+}
+
+export interface LoggedTicketInput {
+  organization: { id: string; name: string; billingType: BillingType | null };
+  /** Kyle, who logged it. Not the Ticket's author: a Logged ticket has none. */
+  loggedBy: DeskAuthor;
+  title: string;
+  /** The client's text, as Kyle shared or pasted it. */
+  sharedText: string;
 }
 
 export interface CreatedTicket {
@@ -90,7 +99,7 @@ function logFailure(what: string) {
 }
 
 export function createTicketDesk(ports: DeskPorts) {
-  const { store, mailer, triage, clock, config } = ports;
+  const { store, mailer, notion, triage, clock, config } = ports;
 
   const nowIso = () => clock.now().toISOString();
 
@@ -166,9 +175,28 @@ export function createTicketDesk(ports: DeskPorts) {
     }
   }
 
+  /**
+   * Create the Ticket's Notion task. Failures are logged and never block the
+   * Ticket.
+   *
+   * Seam for Notion sync (#166): this is the one place the desk opens a task.
+   * #166 saves the returned task ID (admin-only) and calls this for every new
+   * Ticket, not only Logged ones.
+   */
+  async function openNotionTask(ticket: DeskTicket, triageSummary: string | null) {
+    try {
+      return await notion.createTask({ ticket, triageSummary });
+    } catch (error) {
+      logFailure("Notion task creation failed")(error);
+      return null;
+    }
+  }
+
   /** Email a public message to Kyle and the client contacts, never its author. */
   async function announceReply(ticket: DeskTicket, author: DeskAuthor, body: string) {
-    const clientEmails = await store.listOrganizationMemberEmails(ticket.organizationId);
+    const clientEmails = messagesClient(ticket.channel)
+      ? await store.listOrganizationMemberEmails(ticket.organizationId)
+      : [];
     const notAuthor = (email: string) => email !== author.email;
     const unique = (emails: string[]) => [...new Set(emails)].filter(notAuthor);
 
@@ -288,6 +316,32 @@ export function createTicketDesk(ports: DeskPorts) {
       return { ticket, followUp };
     },
 
+    /**
+     * Kyle logged a text a client sent to his personal phone. A Logged ticket
+     * is silent: nothing about it ever reaches the client (GLOSSARY.md).
+     */
+    async createLoggedTicket(input: LoggedTicketInput): Promise<CreatedTicket> {
+      const ticket = await store.createTicket({
+        organizationId: input.organization.id,
+        createdBy: null,
+        type: "request",
+        channel: "logged",
+        priority: "normal",
+        category: null,
+        title: input.title,
+        description: input.sharedText,
+        createdAt: nowIso(),
+      });
+
+      const followUp = async () => {
+        const summary = await runTriage(ticket, input.organization.billingType, []);
+        await openNotionTask(ticket, summary?.summary ?? null);
+        // No "ticket_created" alert: Kyle logged it himself.
+      };
+
+      return { ticket, followUp };
+    },
+
     /** A client replied, on the portal or by email. Reopens Waiting or Done Tickets. */
     recordClientReply(input: ReplyInput): Promise<ReplyResult> {
       return postReply(input, "public", true);
@@ -333,7 +387,7 @@ export function createTicketDesk(ports: DeskPorts) {
         })
         .catch(logFailure("status note insert failed"));
 
-      if (plan.notifyClientDone) {
+      if (plan.notifyClientDone && messagesClient(ticket.channel)) {
         const to = await store.listOrganizationMemberEmails(ticket.organizationId);
         await send({ kind: "done", to, ticket: { ...ticket, status: next } });
       }

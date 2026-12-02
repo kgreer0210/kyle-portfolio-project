@@ -33,6 +33,8 @@ const nextConfig: NextConfig = {
     // Ticket triage and the ticket assistant read ticket-triage.md the same way.
     "/api/crm/tickets": ["./src/data/knowledge/**/*.md"],
     "/api/crm/tickets/assist": ["./src/data/knowledge/**/*.md"],
+    // Logged tickets run the same triage after creation.
+    "/api/admin/tickets/logged": ["./src/data/knowledge/**/*.md"],
   },
 };
 

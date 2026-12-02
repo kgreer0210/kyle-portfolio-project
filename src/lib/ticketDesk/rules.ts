@@ -1,4 +1,4 @@
-import type { TicketStatus } from "@/types/crm";
+import type { TicketChannel, TicketStatus } from "@/types/crm";
 
 /**
  * A client message reopens a Waiting-on-client or Done Ticket to Open.
@@ -11,4 +11,15 @@ export function statusAfterReply(
     return { status: "open", doneAt: null };
   }
   return null;
+}
+
+/**
+ * Whether the desk may message the client about a Ticket on this Channel.
+ * A Logged ticket is silent: Kyle keeps that conversation on his personal
+ * phone, so no acknowledgement, Relay alert reply, reply delivery or Done
+ * notice ever reaches the client (GLOSSARY.md, "Logged ticket"). Every
+ * client-facing send, email or text, must check this.
+ */
+export function messagesClient(channel: TicketChannel): boolean {
+  return channel !== "logged";
 }

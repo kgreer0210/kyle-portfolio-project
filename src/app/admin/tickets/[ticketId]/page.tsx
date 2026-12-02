@@ -120,6 +120,13 @@ export default async function AdminTicketDetailPage({
               </div>
             </div>
 
+            {ticket.channel === "logged" ? (
+              <p className="mt-5 rounded-lg border border-penn-blue px-4 py-3 text-sm leading-6 text-text-secondary">
+                Logged ticket: the client never gets a message about it. Public
+                replies show in their portal history but aren&apos;t sent.
+              </p>
+            ) : null}
+
             <div className="mt-6 rounded-lg border border-penn-blue bg-rich-black/40 p-5">
               <p className="whitespace-pre-wrap text-sm leading-7 text-text-primary">
                 {ticket.description}
