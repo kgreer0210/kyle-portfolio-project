@@ -53,6 +53,10 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly contactPhones: FakeContactPhone[];
   /** Claimed inbound texts, with the Ticket each was linked to. */
   readonly inboundTexts: Array<InboundTextClaim & { ticketId: string | null }>;
+  /** Numbers that texted STOP (and not START since), with when. */
+  readonly textOptOuts: Map<string, string>;
+  /** Contact numbers that got their Client setup welcome text, with when. */
+  readonly welcomeTexts: Map<string, string>;
   readonly tickets: Map<string, DeskTicket>;
   readonly messages: DeskMessage[];
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
@@ -70,6 +74,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
   const contactPhones: FakeContactPhone[] = [];
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
+  const textOptOuts = new Map<string, string>();
+  const welcomeTexts = new Map<string, string>();
   const tickets = new Map<string, DeskTicket>();
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
@@ -102,6 +108,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     organizations,
     contactPhones,
     inboundTexts,
+    textOptOuts,
+    welcomeTexts,
     tickets,
     messages,
     attachments,
@@ -240,6 +248,25 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return latest?.fromNumber ?? null;
     },
 
+    async isTextOptedOut(phoneE164) {
+      return textOptOuts.has(phoneE164);
+    },
+
+    async setTextOptOut(phoneE164, optedOut, at) {
+      if (optedOut) textOptOuts.set(phoneE164, at);
+      else textOptOuts.delete(phoneE164);
+    },
+
+    async claimWelcomeText(phoneE164, at) {
+      if (welcomeTexts.has(phoneE164)) return false;
+      welcomeTexts.set(phoneE164, at);
+      return true;
+    },
+
+    async releaseWelcomeText(phoneE164) {
+      welcomeTexts.delete(phoneE164);
+    },
+
     async getOrganizationNotionClient(organizationId) {
       return organizations.get(organizationId)?.notionClientPageId ?? null;
     },
@@ -300,6 +327,8 @@ export interface RecordingSmsGateway extends SmsGateway {
   readonly sent: Array<{ to: string; body: string }>;
   /** Make every send fail, to prove SMS failures never block the desk. */
   failing: boolean;
+  /** Act like the gateway before A2P approval: log, send nothing. */
+  disabled: boolean;
 }
 
 export function createRecordingSmsGateway(): RecordingSmsGateway {
@@ -307,8 +336,10 @@ export function createRecordingSmsGateway(): RecordingSmsGateway {
   const fake: RecordingSmsGateway = {
     sent,
     failing: false,
+    disabled: false,
     async send(message) {
       if (fake.failing) throw new Error("Twilio is down");
+      if (fake.disabled) return { providerMessageId: null };
       sent.push(message);
       return { providerMessageId: `SM${sent.length}` };
     },

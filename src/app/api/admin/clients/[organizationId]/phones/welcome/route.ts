@@ -1,0 +1,63 @@
+import { NextRequest, NextResponse } from "next/server";
+import { requireApiAdminUser } from "@/lib/api-auth";
+import { jsonError, jsonFromAuthError } from "@/lib/api-response";
+import { normalizePhoneNumber } from "@/lib/contactPhones";
+import { createAdminSupabaseClient } from "@/lib/supabase";
+import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
+
+interface RouteParams {
+  params: Promise<{ organizationId: string }>;
+}
+
+const resultMessages = {
+  sent: "Welcome text sent.",
+  opted_out: "Not sent: this number texted STOP. It gets nothing until it texts START.",
+  not_sent: "Not sent: texting is off or Twilio failed. Try again later.",
+} as const;
+
+/** Resend the Client setup welcome text to one of the client's saved numbers. */
+export async function POST(request: NextRequest, { params }: RouteParams) {
+  try {
+    await requireApiAdminUser();
+  } catch (error) {
+    return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
+  }
+
+  const { organizationId } = await params;
+  let body: { phone?: unknown };
+  try {
+    body = (await request.json()) as { phone?: unknown };
+  } catch {
+    return jsonError("Invalid request body.");
+  }
+
+  const phone = typeof body.phone === "string" ? normalizePhoneNumber(body.phone) : null;
+  if (!phone) return jsonError("Choose a saved mobile number.");
+
+  try {
+    const supabase = createAdminSupabaseClient();
+    const { data: saved, error } = await supabase
+      .from("contact_phone_numbers")
+      .select("id")
+      .eq("organization_id", organizationId)
+      .eq("phone_e164", phone)
+      .maybeSingle();
+    if (error) {
+      console.error("Welcome text number lookup error:", error.code);
+      return jsonError("Unable to load the number.", 500);
+    }
+    if (!saved) return jsonError("That number isn't saved to this client.", 404);
+
+    const result = await createProductionTicketDesk().resendWelcomeText(phone);
+    return NextResponse.json({
+      status: result.status,
+      message: resultMessages[result.status],
+    });
+  } catch (error) {
+    console.error(
+      "Welcome text resend error:",
+      error instanceof Error ? error.message : "unknown",
+    );
+    return jsonError("Unable to send the welcome text.", 500);
+  }
+}

@@ -143,6 +143,18 @@ export interface TicketStore {
   releaseInboundText(providerMessageId: string): Promise<void>;
   /** The number that most recently texted about this Ticket, for SMS replies. */
   findTextNumberForTicket(ticketId: string): Promise<string | null>;
+
+  /** Whether the number texted STOP (and not START since). Admin-only data. */
+  isTextOptedOut(phoneE164: string): Promise<boolean>;
+  /** Record STOP (`optedOut: true`) or START (`optedOut: false`) from a number. */
+  setTextOptOut(phoneE164: string, optedOut: boolean, at: string): Promise<void>;
+  /**
+   * Record that a saved contact number got its Client setup welcome text.
+   * Returns false when it already had one, so it is sent once per number.
+   */
+  claimWelcomeText(phoneE164: string, at: string): Promise<boolean>;
+  /** Forget a welcome claim whose text was not sent, so a later save retries. */
+  releaseWelcomeText(phoneE164: string): Promise<void>;
   // Notion sync (#166). Admin-only data: never shown to clients.
 
   /** The organization's Notion Client page ID, if Kyle linked one. */
@@ -205,6 +217,10 @@ export interface Mailer {
 }
 
 export interface SmsGateway {
+  /**
+   * Send a text from the Business number. `providerMessageId` is null when
+   * nothing was sent (the gateway is disabled until A2P approval).
+   */
   send(message: { to: string; body: string }): Promise<{ providerMessageId: string | null }>;
 }
 

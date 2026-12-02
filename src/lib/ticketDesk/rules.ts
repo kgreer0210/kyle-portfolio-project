@@ -50,27 +50,35 @@ export function textBodyWithMedia(body: string, mediaCount: number): string {
   return text ? `${text}\n\n${note}` : note;
 }
 
-// Twilio's default opt-out, opt-in and help keywords. Twilio answers these
-// itself; they are never client requests.
-const CARRIER_KEYWORDS = new Set([
-  "stop",
-  "stopall",
-  "unsubscribe",
-  "cancel",
-  "end",
-  "quit",
-  "revoke",
-  "optout",
-  "start",
-  "yes",
-  "unstop",
-  "help",
-  "info",
-]);
+// Twilio's default opt-out, opt-in and help keywords. They are never client
+// requests: STOP-style words record an opt-out, START-style words clear it,
+// and HELP-style words get a short contact reply.
+export type CarrierKeyword = "stop" | "start" | "help";
+
+const CARRIER_KEYWORDS = new Map<string, CarrierKeyword>(Object.entries({
+  stop: "stop",
+  stopall: "stop",
+  unsubscribe: "stop",
+  cancel: "stop",
+  end: "stop",
+  quit: "stop",
+  revoke: "stop",
+  optout: "stop",
+  start: "start",
+  yes: "start",
+  unstop: "start",
+  help: "help",
+  info: "help",
+} satisfies Record<string, CarrierKeyword>));
+
+/** Which carrier keyword a text is, if it is only one (STOP, START, HELP, ...). */
+export function carrierKeyword(body: string): CarrierKeyword | null {
+  return CARRIER_KEYWORDS.get(body.trim().toLowerCase()) ?? null;
+}
 
 /** Whether a text is only a carrier keyword (STOP, START, HELP, ...). */
 export function isCarrierKeyword(body: string): boolean {
-  return CARRIER_KEYWORDS.has(body.trim().toLowerCase());
+  return carrierKeyword(body) !== null;
 }
 
 /**
