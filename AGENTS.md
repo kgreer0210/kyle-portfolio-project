@@ -127,7 +127,7 @@ organization's list. The admin form saves the whole list through
 Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
-`receiveClientText`, `recordClientReply`, `recordKyleReply`, `setTicketState`,
+`receiveClientText`, `createLoggedTicket`, `recordClientReply`, `recordKyleReply`, `setTicketState`,
 `syncNotionTasks`). Do not add state or email rules to a route. The desk
 depends only on its ports (`ports.ts`: Ticket store, SMS gateway, mailer,
 Notion tasks, triage, clock). Production adapters are in `production.ts` (the
@@ -138,8 +138,10 @@ the fakes, fire an event, and assert outcomes (Ticket state, emails and their
 recipients, triage result), never which port was called. Extend the fakes
 rather than writing new ones.
 
-Every Ticket and Ticket message records its Channel (`portal`, `email`, or
-`text`). Tickets also have a human-facing `number`.
+Every Ticket and Ticket message records its Channel (`portal`, `email`,
+`text`, or `logged`). Tickets also have a human-facing `number`.
+`tickets.created_by` is null for Tickets with no client author (Text and
+Logged).
 
 ### Client texts (Business number)
 
@@ -164,6 +166,18 @@ webhook must be configured with exactly that URL. It then calls the desk's
 - Kyle's public replies on a Text Ticket (admin screen or email) go to the
   number that last texted about it, as an SMS from the Business number,
   instead of a client email.
+
+### Logged tickets
+
+A Logged ticket (Channel `logged`) is one Kyle creates from a text sent to his
+personal phone. It is silent: every client-facing send, email or text, must
+check `messagesClient(channel)` in `src/lib/ticketDesk/rules.ts`, so no
+acknowledgement, reply delivery (email or SMS), or Done notice reaches the
+client, including a Done set from Notion. It is still triaged, gets a Notion
+task through the desk's `startNotionTask` (its task ID is saved like any
+other Ticket's), and shows in the client's portal history. Kyle logs one from
+the admin quick-add screen, `/admin/tickets/new`, opened directly or through
+the Android share sheet (see Admin workspace).
 
 A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
 see GLOSSARY.md). Admin may set any of the three. A public client reply on a
@@ -236,6 +250,13 @@ its persistent sidebar and compact header, and links Overview, Tickets,
 Clients, and Settings. Client profiles use `WorkspaceTabs`, which supports
 keyboard navigation and retains mounted form state when changing tabs. New
 clients are created contact-only at `/admin/clients/new`.
+The admin layout alone links the installable web-app manifest
+(`/admin.webmanifest`, defined in `src/lib/adminManifest.ts`; icons in
+`public/icons/`). Its GET Web Share Target opens the quick-add screen
+`/admin/tickets/new` with the shared text in the query string; the middleware
+keeps the query string through the login redirect. The screen asks
+`/api/admin/tickets/logged/suggest` for an AI client and title
+(`src/lib/loggedTicketSuggestion.ts`), which Kyle can change before confirming.
 Keep admin surface styles scoped under `.admin-workspace` or `.admin-panel`;
 shared portal forms must retain their client behavior. Ticket reply composition
 belongs below the conversation, with secondary editing and AI instructions

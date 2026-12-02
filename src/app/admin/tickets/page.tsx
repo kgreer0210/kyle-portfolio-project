@@ -115,14 +115,22 @@ export default async function AdminTicketsPage({
   return (
     <main className="space-y-6">
       <div className="flex flex-col gap-4">
-        <div>
-          <p className="text-xs font-medium text-blue-ncs">
-            Admin Ticket Queue
-          </p>
-          <h2 className="mt-2 text-3xl font-semibold text-white">Tickets</h2>
-          <p className="mt-3 max-w-3xl text-sm leading-7 text-text-secondary">
-            Search and manage client conversations.
-          </p>
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <p className="text-xs font-medium text-blue-ncs">
+              Admin Ticket Queue
+            </p>
+            <h2 className="mt-2 text-3xl font-semibold text-white">Tickets</h2>
+            <p className="mt-3 max-w-3xl text-sm leading-7 text-text-secondary">
+              Search and manage client conversations.
+            </p>
+          </div>
+          <Link
+            href="/admin/tickets/new"
+            className="self-start rounded-full bg-blue-ncs px-5 py-3 font-semibold text-white transition hover:bg-lapis-lazuli"
+          >
+            Log a ticket
+          </Link>
         </div>
 
         <TicketQueueFilters

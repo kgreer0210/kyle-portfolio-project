@@ -45,8 +45,9 @@ Its to-do lives as a Notion task; the Ticket is the client's record of it.
 _Avoid_: Request, issue
 
 **Channel**:
-How a Ticket or a reply arrived: Text (to the business number), Portal, or
-Email. A text to Kyle's personal phone is not a Channel until Kyle logs it.
+How a Ticket or a reply arrived: Text (to the business number), Portal,
+Email, or Logged. A text to Kyle's personal phone is not a Channel until Kyle
+logs it, which makes a Logged ticket.
 _Avoid_: Source
 
 **Business number**:

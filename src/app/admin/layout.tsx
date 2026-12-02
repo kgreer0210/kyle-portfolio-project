@@ -1,8 +1,13 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import AdminNavigation from "@/components/crm/AdminNavigation";
 import SignOutButton from "@/components/crm/SignOutButton";
+import { adminManifestPath } from "@/lib/adminManifest";
 import { requireAdminUser } from "@/lib/auth";
+
+// Only admin pages link the installable web app (and its share target).
+export const metadata: Metadata = { manifest: adminManifestPath };
 
 export default async function AdminLayout({
   children,

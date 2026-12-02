@@ -1,4 +1,4 @@
-import type { TicketStatus } from "@/types/crm";
+import type { TicketChannel, TicketStatus } from "@/types/crm";
 
 /** How long a client's text keeps joining their latest Ticket. */
 export const TEXT_JOIN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
@@ -71,4 +71,15 @@ const CARRIER_KEYWORDS = new Set([
 /** Whether a text is only a carrier keyword (STOP, START, HELP, ...). */
 export function isCarrierKeyword(body: string): boolean {
   return CARRIER_KEYWORDS.has(body.trim().toLowerCase());
+}
+
+/**
+ * Whether the desk may message the client about a Ticket on this Channel.
+ * A Logged ticket is silent: Kyle keeps that conversation on his personal
+ * phone, so no acknowledgement, Relay alert reply, reply delivery or Done
+ * notice ever reaches the client (GLOSSARY.md, "Logged ticket"). Every
+ * client-facing send, email or text, must check this.
+ */
+export function messagesClient(channel: TicketChannel): boolean {
+  return channel !== "logged";
 }

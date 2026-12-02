@@ -14,6 +14,7 @@ import type {
 } from "@/lib/ticketDesk/ports";
 import {
   isCarrierKeyword,
+  messagesClient,
   statusAfterReply,
   textBodyWithMedia,
   textJoinsTicket,
@@ -44,6 +45,15 @@ export interface PortalTicketInput {
   title: string;
   description: string;
   files?: File[];
+}
+
+export interface LoggedTicketInput {
+  organization: { id: string; name: string; billingType: BillingType | null };
+  /** Kyle, who logged it. Not the Ticket's author: a Logged ticket has none. */
+  loggedBy: DeskAuthor;
+  title: string;
+  /** The client's text, as Kyle shared or pasted it. */
+  sharedText: string;
 }
 
 export interface CreatedTicket {
@@ -288,11 +298,16 @@ export function createTicketDesk(ports: DeskPorts) {
     body: string,
     fromKyle: boolean,
   ) {
+    // A Logged ticket is silent: no reply text or email reaches the client.
+    const toClient = messagesClient(ticket.channel);
     const textedClient =
-      fromKyle && ticket.channel === "text" ? await textReplyToClient(ticket, body) : false;
-    const clientEmails = textedClient
-      ? []
-      : await store.listOrganizationMemberEmails(ticket.organizationId);
+      toClient && fromKyle && ticket.channel === "text"
+        ? await textReplyToClient(ticket, body)
+        : false;
+    const clientEmails =
+      toClient && !textedClient
+        ? await store.listOrganizationMemberEmails(ticket.organizationId)
+        : [];
     const notAuthor = (email: string) => email !== author.email;
     const unique = (emails: string[]) => [...new Set(emails)].filter(notAuthor);
 
@@ -532,6 +547,32 @@ export function createTicketDesk(ports: DeskPorts) {
       }
     },
 
+    /**
+     * Kyle logged a text a client sent to his personal phone. A Logged ticket
+     * is silent: nothing about it ever reaches the client (GLOSSARY.md).
+     */
+    async createLoggedTicket(input: LoggedTicketInput): Promise<CreatedTicket> {
+      const ticket = await store.createTicket({
+        organizationId: input.organization.id,
+        createdBy: null,
+        type: "request",
+        channel: "logged",
+        priority: "normal",
+        category: null,
+        title: input.title,
+        description: input.sharedText,
+        createdAt: nowIso(),
+      });
+
+      const followUp = async () => {
+        const summary = await runTriage(ticket, input.organization.billingType, []);
+        await startNotionTask(ticket, summary?.summary ?? null);
+        // No "ticket_created" alert: Kyle logged it himself.
+      };
+
+      return { ticket, followUp };
+    },
+
     /** A client replied, on the portal or by email. Reopens Waiting or Done Tickets. */
     recordClientReply(input: ReplyInput): Promise<ReplyResult> {
       return postReply(input, "public", true);
@@ -577,7 +618,7 @@ export function createTicketDesk(ports: DeskPorts) {
         })
         .catch(logFailure("status note insert failed"));
 
-      if (plan.notifyClientDone) {
+      if (plan.notifyClientDone && messagesClient(ticket.channel)) {
         const to = await store.listOrganizationMemberEmails(ticket.organizationId);
         await send({ kind: "done", to, ticket: { ...ticket, status: next } });
       }

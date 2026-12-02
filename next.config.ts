@@ -35,6 +35,8 @@ const nextConfig: NextConfig = {
     "/api/crm/tickets/assist": ["./src/data/knowledge/**/*.md"],
     // Text Tickets are triaged from the Twilio inbound-SMS webhook.
     "/api/twilio/sms": ["./src/data/knowledge/**/*.md"],
+    // Logged tickets run the same triage after creation.
+    "/api/admin/tickets/logged": ["./src/data/knowledge/**/*.md"],
   },
 };
 
