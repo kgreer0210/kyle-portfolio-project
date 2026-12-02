@@ -246,3 +246,56 @@ describe("ticket desk: client message on a Done Ticket", () => {
     expect(mailer.sentOf("done")).toHaveLength(2);
   });
 });
+
+describe("ticket desk: Notion tasks for Text Tickets", () => {
+  const janePhone = "+14785550101";
+
+  function textSetup() {
+    const world = setup();
+    world.store.addContactPhone({ organizationId: "org-1", contactName: "Jane Doe", phoneE164: janePhone });
+    return world;
+  }
+
+  let sid = 0;
+  function text(body: string) {
+    sid += 1;
+    return { from: janePhone, body, providerMessageId: `SMnotion${sid}`, mediaCount: 0 };
+  }
+
+  it("creates one To do task for a Ticket opened by text", async () => {
+    const { desk, store, notion } = textSetup();
+
+    const opened = await desk.receiveClientText(text("The contact form is broken again"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    await opened.followUp();
+
+    expect([...notion.tasks.values()]).toEqual([
+      {
+        ticketId: opened.ticket.id,
+        title: "The contact form is broken again",
+        status: "To do",
+        clientPageId: "notion-client-acme",
+        triageSummary: "Client needs the contact form fixed.",
+      },
+    ]);
+    expect(store.notionTasks.get(opened.ticket.id)?.status).toBe("To do");
+  });
+
+  it("sets the task back to To do when a client text reopens a Done Ticket", async () => {
+    const { desk, store, notion } = textSetup();
+    const opened = await desk.receiveClientText(text("The contact form is broken again"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    await opened.followUp();
+    const taskId = notion.taskFor(opened.ticket.id)!.taskId;
+    notion.setStatusInNotion(taskId, "Done");
+    await desk.syncNotionTasks();
+    expect(store.tickets.get(opened.ticket.id)?.status).toBe("done");
+
+    const joined = await desk.receiveClientText(text("It's still broken"));
+
+    expect(joined).toMatchObject({ status: "joined", ticket: { id: opened.ticket.id } });
+    expect(store.tickets.get(opened.ticket.id)?.status).toBe("open");
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(store.notionTasks.get(opened.ticket.id)?.status).toBe("To do");
+  });
+});
