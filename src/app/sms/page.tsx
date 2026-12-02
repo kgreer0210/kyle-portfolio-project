@@ -1,13 +1,16 @@
 import type { Metadata } from "next";
 import LegalPage from "@/components/LegalPage";
 import SmsOptInForm from "@/components/SmsOptInForm";
-import { SMS_FORM_STATUSES } from "@/data/smsConsent";
 import {
   LEGAL_ENTITY_NAME,
   SMS_BUSINESS_NUMBER,
   SMS_BUSINESS_NUMBER_HREF,
 } from "@/data/contact";
-import { firstParam } from "@/lib/searchParams";
+import { headers } from "next/headers";
+import {
+  parseSmsFormNotice,
+  SMS_FORM_NOTICE_HEADER,
+} from "@/lib/smsFormNotice";
 
 export const metadata: Metadata = {
   title: "Text Updates",
@@ -18,14 +21,13 @@ export const metadata: Metadata = {
   },
 };
 
-interface SmsPageProps {
-  searchParams?: Promise<{ status?: string | string[] }>;
-}
-
-export default async function SmsPage({ searchParams }: SmsPageProps) {
-  // Set only after a form post without JavaScript (see /api/sms-consent).
-  const status = firstParam(((await searchParams) ?? {}).status);
-  const initialStatus = SMS_FORM_STATUSES.find((value) => value === status);
+export default async function SmsPage() {
+  // Set only on the first load after a form post without JavaScript: the
+  // route leaves a one-time cookie that middleware.ts turns into this header
+  // and clears (src/lib/smsFormNotice.ts). The URL never carries it.
+  const initialNotice = parseSmsFormNotice(
+    (await headers()).get(SMS_FORM_NOTICE_HEADER),
+  );
 
   return (
     <LegalPage title="Get project updates by text">
@@ -35,7 +37,7 @@ export default async function SmsPage({ searchParams }: SmsPageProps) {
         <a href={SMS_BUSINESS_NUMBER_HREF}>{SMS_BUSINESS_NUMBER}</a> for
         website and app requests. Sign up below; checking the box is optional.
       </p>
-      <SmsOptInForm initialStatus={initialStatus} />
+      <SmsOptInForm initialNotice={initialNotice} />
     </LegalPage>
   );
 }

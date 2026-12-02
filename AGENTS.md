@@ -122,9 +122,19 @@ use it for texting.
   the consent version, or the consent wording to that email or anything
   else sent to Resend: `/privacy` promises SMS opt-in data and consent go to
   no third party except the texting provider (Twilio), per carrier error
-  30932 guidance. It never sends a text or calls Twilio. Without
-  JavaScript the route redirects to `/sms?status=checked|unchecked|...`
-  (`SMS_FORM_STATUSES`).
+  30932 guidance. It never sends a text or calls Twilio.
+- Without JavaScript the route answers with a 303 to a plain `/sms` (never a
+  query string) and a one-time cookie, `sms_form_notice` (`Path=/sms`,
+  `Max-Age=60`, `HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS), that holds
+  only a generic notice from `SMS_FORM_NOTICES` (`submitted` or an error
+  kind), never the box state, name, or number. `middleware.ts` reads it on
+  `/sms`, passes it to the page as the `x-sms-form-notice` request header
+  (a client-sent one is dropped), and clears it, so the page shows the
+  notice once (`src/lib/smsFormNotice.ts`). Checked and unchecked posts get
+  the same redirect and the same `SMS_SUBMITTED_MESSAGE`. Don't put the
+  outcome back in the URL: Sentry traces every page load.
+- The fetch path shows a confirmation only for a JSON body whose `status`
+  is `checked` or `unchecked`; any other response gets the generic error.
 - The visitor isn't verified, so the `/sms` response never depends on the
   number's history. Every checked submission gets the same
   `SMS_CHECKED_MESSAGE` ("If you ever texted STOP ..., text START ...").
@@ -172,8 +182,8 @@ use it for texting.
   in `sentry.server.config.ts` (httpIntegration `ignoreRequestBody`,
   `beforeSend`, `beforeSendSpan`) and `sentry.edge.config.ts` (`beforeSend`,
   `beforeSendSpan`): the request body is never read, and error events and
-  spans for `/api/sms-consent` lose the body, cookies, headers, query, and
-  client IP. Keep those hooks if you change the Sentry configs. The route
+  spans for `/api/sms-consent` and the `/sms` page lose the body, cookies,
+  headers, query, and client IP. Keep those hooks if you change the Sentry configs. The route
   catches everything it throws and logs only the error name, so nothing
   reaches `onRequestError` with submitted data in its message.
 - Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use

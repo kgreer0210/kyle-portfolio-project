@@ -387,10 +387,15 @@ describe("POST /api/sms-consent", () => {
     }
   });
 
-  it("handles a plain form post without JavaScript and redirects back to /sms", async () => {
-    const unchecked = await POST(formRequest({ name: "Pat", phone: "478-555-0123" }));
+  it("handles a plain form post without JavaScript and redirects to a plain /sms", async () => {
+    const NOTICE_COOKIE =
+      "sms_form_notice=submitted; Path=/sms; Max-Age=60; HttpOnly; Secure; SameSite=Lax";
+
+    const unchecked = await POST(formRequest({ name: "Quinn", phone: "478-555-0123" }));
     expect(unchecked.status).toBe(303);
-    expect(unchecked.headers.get("location")).toBe(`${SITE}/sms?status=unchecked`);
+    expect(unchecked.headers.get("location")).toBe(`${SITE}/sms`);
+    expect(unchecked.headers.get("set-cookie")).toBe(NOTICE_COOKIE);
+    expect(unchecked.headers.get("cache-control")).toBe("no-store");
     expect(db.inserts[0].row).toMatchObject({
       consent: false,
       consent_version: SMS_CONSENT_VERSION,
@@ -399,21 +404,56 @@ describe("POST /api/sms-consent", () => {
     });
 
     const checked = await POST(
-      formRequest({ name: "Pat", phone: "478-555-0123", consent: "yes" }),
+      formRequest({ name: "Quinn", phone: "478-555-0123", consent: "yes" }),
     );
-    expect(checked.headers.get("location")).toBe(`${SITE}/sms?status=checked`);
     expect(db.inserts[1].row.consent).toBe(true);
 
-    // A repeat checked post gets the very same redirect; no STOP lookup.
-    const stopped = await POST(
-      formRequest({ name: "Pat", phone: "478-555-0123", consent: "yes" }),
-    );
-    expect(stopped.headers.get("location")).toBe(`${SITE}/sms?status=checked`);
+    // Checked and unchecked posts get byte-for-byte the same redirect: no
+    // query string, and nothing in the URL or cookie about the box, the name,
+    // or the number.
+    for (const response of [unchecked, checked]) {
+      const location = new URL(response.headers.get("location")!);
+      expect(location.search).toBe("");
+      expect(location.hash).toBe("");
+      expect(location.pathname).toBe("/sms");
+      const sent = `${response.headers.get("location")} ${response.headers.get("set-cookie")}`;
+      for (const needle of ["checked", "consent", "yes", "Quinn", "478", "5550123", "status="]) {
+        expect(sent).not.toContain(needle);
+      }
+    }
+    expect(checked.headers.get("location")).toBe(unchecked.headers.get("location"));
+    expect(checked.headers.get("set-cookie")).toBe(unchecked.headers.get("set-cookie"));
 
     const stale = await POST(
       formRequest({ name: "Pat", phone: "478-555-0123", consentVersion: "old" }),
     );
-    expect(stale.headers.get("location")).toBe(`${SITE}/sms?status=stale`);
+    expect(stale.headers.get("location")).toBe(`${SITE}/sms`);
+    expect(stale.headers.get("set-cookie")).toMatch(/^sms_form_notice=stale; /);
+
+    const invalid = await POST(formRequest({ name: "", phone: "nope" }));
+    expect(invalid.headers.get("location")).toBe(`${SITE}/sms`);
+    expect(invalid.headers.get("set-cookie")).toMatch(/^sms_form_notice=invalid; /);
+  });
+
+  it("leaves Secure off the notice cookie on plain-HTTP local dev", async () => {
+    const request = new NextRequest("http://localhost:3000/api/sms-consent", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "http://localhost:3000",
+        "x-real-ip": nextIp(),
+      },
+      body: new URLSearchParams({
+        name: "Pat",
+        phone: "478-555-0123",
+        consentVersion: SMS_CONSENT_VERSION,
+      }).toString(),
+    });
+    const response = await POST(request);
+    expect(response.headers.get("location")).toBe("http://localhost:3000/sms");
+    expect(response.headers.get("set-cookie")).toBe(
+      "sms_form_notice=submitted; Path=/sms; Max-Age=60; HttpOnly; SameSite=Lax",
+    );
   });
 
   it("stores a preview deployment's own /sms URL", async () => {

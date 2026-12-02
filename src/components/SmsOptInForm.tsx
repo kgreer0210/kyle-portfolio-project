@@ -6,8 +6,9 @@ import {
   SMS_CONSENT_STATEMENT,
   SMS_CONSENT_VERSION,
   SMS_STALE_CONSENT_MESSAGE,
+  SMS_SUBMITTED_MESSAGE,
   SMS_UNCHECKED_MESSAGE,
-  type SmsFormStatus,
+  type SmsFormNotice,
 } from "@/data/smsConsent";
 import {
   MAX_NAME_LENGTH,
@@ -15,15 +16,16 @@ import {
   type SmsConsentFieldErrors,
 } from "@/lib/smsConsent";
 
-type DoneStatus = Extract<SmsFormStatus, "checked" | "unchecked">;
-type ErrorStatus = Exclude<SmsFormStatus, DoneStatus>;
+/** The success statuses /api/sms-consent returns in its JSON body. */
+type DoneStatus = "checked" | "unchecked";
+type ErrorNotice = Exclude<SmsFormNotice, "submitted">;
 
 const DONE_MESSAGES: Record<DoneStatus, string> = {
   checked: SMS_CHECKED_MESSAGE,
   unchecked: SMS_UNCHECKED_MESSAGE,
 };
 
-const ERROR_MESSAGES: Record<ErrorStatus, string> = {
+const ERROR_MESSAGES: Record<ErrorNotice, string> = {
   stale: SMS_STALE_CONSENT_MESSAGE,
   invalid: "Please enter your name and a valid US mobile number.",
   "rate-limited": "Too many requests. Please try again in a few minutes.",
@@ -36,7 +38,7 @@ const LABEL_CLASS =
   "block text-text-primary mb-2 font-medium text-sm sm:text-base";
 
 type Result =
-  | { kind: "done"; status: DoneStatus }
+  | { kind: "done"; message: string }
   | { kind: "error"; message: string }
   | null;
 
@@ -46,10 +48,10 @@ function isDoneStatus(status: unknown): status is DoneStatus {
   );
 }
 
-function resultFromStatus(status: SmsFormStatus | undefined): Result {
-  if (!status) return null;
-  if (isDoneStatus(status)) return { kind: "done", status };
-  return { kind: "error", message: ERROR_MESSAGES[status] };
+function resultFromNotice(notice: SmsFormNotice | undefined): Result {
+  if (!notice) return null;
+  if (notice === "submitted") return { kind: "done", message: SMS_SUBMITTED_MESSAGE };
+  return { kind: "error", message: ERROR_MESSAGES[notice] };
 }
 
 function validate(name: string, phone: string): SmsConsentFieldErrors {
@@ -69,12 +71,12 @@ function validate(name: string, phone: string): SmsConsentFieldErrors {
  * was checked. Both paths submit the consent version shown; the server owns
  * the stored page URL.
  * Without JavaScript the form posts to the same route, which redirects back
- * to /sms?status=...
+ * to a plain /sms; the page passes the one-time notice in as initialNotice.
  */
 export default function SmsOptInForm({
-  initialStatus,
+  initialNotice,
 }: {
-  initialStatus?: SmsFormStatus;
+  initialNotice?: SmsFormNotice;
 }) {
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -83,7 +85,7 @@ export default function SmsOptInForm({
   const [errors, setErrors] = useState<SmsConsentFieldErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [result, setResult] = useState<Result>(() =>
-    resultFromStatus(initialStatus),
+    resultFromNotice(initialNotice),
   );
 
   if (result?.kind === "done") {
@@ -92,7 +94,7 @@ export default function SmsOptInForm({
         role="status"
         className="p-5 rounded-lg bg-green-900/30 border border-green-500 text-green-100"
       >
-        <p className="font-semibold">{DONE_MESSAGES[result.status]}</p>
+        <p className="font-semibold">{result.message}</p>
       </div>
     );
   }
@@ -137,10 +139,13 @@ export default function SmsOptInForm({
         return;
       }
 
-      setResult({
-        kind: "done",
-        status: isDoneStatus(data.status) ? data.status : consent ? "checked" : "unchecked",
-      });
+      // Only an explicit success status counts. Any other 2xx body (a proxy
+      // page, an empty object) gets the generic error, never a confirmation.
+      if (!isDoneStatus(data.status)) {
+        setResult({ kind: "error", message: ERROR_MESSAGES.error });
+        return;
+      }
+      setResult({ kind: "done", message: DONE_MESSAGES[data.status] });
     } catch {
       setResult({ kind: "error", message: ERROR_MESSAGES.error });
     } finally {

@@ -14,34 +14,48 @@
  * 3. `scrubSmsConsentSpan` as `beforeSendSpan`, which removes request body,
  *    header, and cookie attributes from spans for this route.
  *
+ * The /sms page itself gets the same treatment: the no-JavaScript post
+ * redirects there with a one-time notice cookie (src/lib/smsFormNotice.ts),
+ * and the page's request carries it as a header. Neither holds personal data,
+ * but cookies, headers, query strings, and IPs for /sms are dropped all the
+ * same, so a stray query parameter can never reach Sentry.
+ *
  * Events and spans for every other route pass through unchanged.
  */
 
 export const SMS_CONSENT_PATH = "/api/sms-consent";
+export const SMS_PAGE_PATH = "/sms";
+
+function normalizedPath(value: unknown): string | null {
+  if (typeof value !== "string" || value === "") return null;
+  try {
+    return new URL(value, "http://localhost").pathname.toLowerCase().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
 
 /** True when a URL or path (absolute or relative, with or without a query) is /api/sms-consent. */
 export function isSmsConsentUrl(value: unknown): boolean {
-  if (typeof value !== "string" || value === "") return false;
-  let pathname: string;
-  try {
-    pathname = new URL(value, "http://localhost").pathname;
-  } catch {
-    return false;
-  }
-  const normalized = pathname.toLowerCase().replace(/\/+$/, "");
-  return normalized === SMS_CONSENT_PATH;
+  return normalizedPath(value) === SMS_CONSENT_PATH;
 }
 
-/** For httpIntegration's `ignoreRequestBody`: never read this route's body. */
+/** True for /api/sms-consent or the /sms page (absolute or relative, any query). */
+export function isSmsFormUrl(value: unknown): boolean {
+  const path = normalizedPath(value);
+  return path === SMS_CONSENT_PATH || path === SMS_PAGE_PATH;
+}
+
+/** For httpIntegration's `ignoreRequestBody`: never read a body sent to /sms or /api/sms-consent. */
 export function ignoreSmsConsentRequestBody(url: string): boolean {
-  return isSmsConsentUrl(url);
+  return isSmsFormUrl(url);
 }
 
-/** "POST /api/sms-consent" style names: true when the path part is this route. */
+/** "POST /api/sms-consent" or "GET /sms" style names: true when the path part is one of these routes. */
 function nameMatches(name: unknown): boolean {
   if (typeof name !== "string") return false;
   const path = name.trim().split(/\s+/).pop();
-  return isSmsConsentUrl(path);
+  return isSmsFormUrl(path);
 }
 
 // Structural subsets of Sentry's ErrorEvent and span JSON, so this module
@@ -62,14 +76,14 @@ type ScrubbableEvent = {
 function isSmsConsentEvent(event: ScrubbableEvent): boolean {
   const nextjs = event.contexts?.nextjs;
   return (
-    isSmsConsentUrl(event.request?.url) ||
+    isSmsFormUrl(event.request?.url) ||
     nameMatches(event.transaction) ||
-    isSmsConsentUrl(nextjs?.request_path) ||
-    isSmsConsentUrl(nextjs?.router_path)
+    isSmsFormUrl(nextjs?.request_path) ||
+    isSmsFormUrl(nextjs?.router_path)
   );
 }
 
-/** `beforeSend`: strip request data from error events for /api/sms-consent. */
+/** `beforeSend`: strip request data from error events for /api/sms-consent and /sms. */
 export function scrubSmsConsentEvent<E extends ScrubbableEvent>(event: E): E {
   if (!isSmsConsentEvent(event)) return event;
 
@@ -117,14 +131,14 @@ const SPAN_URL_KEYS = ["url.full", "url.path", "http.target", "http.url", "http.
 
 function spanIsSmsConsent(span: ScrubbableSpan, fields: Record<string, unknown>): boolean {
   if (nameMatches(span.name) || nameMatches(span.description)) return true;
-  return SPAN_URL_KEYS.some((key) => isSmsConsentUrl(fields[key]));
+  return SPAN_URL_KEYS.some((key) => isSmsFormUrl(fields[key]));
 }
 
 function stripFields(fields: Record<string, unknown>): Record<string, unknown> {
   const kept: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(fields)) {
     if (SENSITIVE_SPAN_KEY.test(key)) continue;
-    kept[key] = key === "url.full" || key === "http.url" ? stripQuery(value) : value;
+    kept[key] = SPAN_URL_KEYS.includes(key) ? stripQuery(value) : value;
   }
   return kept;
 }
@@ -134,7 +148,7 @@ function stripQuery(value: unknown): unknown {
   return value.split(/[?#]/)[0];
 }
 
-/** `beforeSendSpan`: strip request body, header, and cookie attributes from /api/sms-consent spans. */
+/** `beforeSendSpan`: strip request body, header, cookie, query, and IP attributes from /api/sms-consent and /sms spans. */
 export function scrubSmsConsentSpan<S extends ScrubbableSpan>(span: S): S {
   const fields = span.attributes ?? span.data ?? {};
   if (!spanIsSmsConsent(span, fields)) return span;
