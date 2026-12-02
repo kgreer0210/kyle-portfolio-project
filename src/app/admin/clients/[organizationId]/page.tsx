@@ -367,7 +367,8 @@ export default async function AdminClientDetailPage({
                   <p className="mt-2 text-sm leading-6 text-text-secondary">
                     Texts from these numbers match this client. Each number
                     can belong to only one client. The client can see their
-                    own numbers.
+                    own numbers. A newly saved number gets a welcome text
+                    from the Business number.
                   </p>
                   <div className="mt-4">
                     <ContactPhonesForm

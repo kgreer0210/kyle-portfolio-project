@@ -70,14 +70,15 @@ export async function checkContactPhones(
 
 /**
  * Make the organization's saved numbers exactly `numbers`: removed numbers are
- * deleted, kept ones get their contact name updated, new ones are inserted.
+ * deleted, kept ones get their contact name updated, new ones are inserted
+ * (and returned as `added`, for the welcome text).
  * The database unique constraint is the final guard against a race.
  */
 export async function replaceContactPhones(
   supabase: SupabaseClient,
   organizationId: string,
   numbers: ContactPhoneNumber[],
-): Promise<{ ok: true } | { ok: false; error: string; conflict: boolean }> {
+): Promise<{ ok: true; added: string[] } | { ok: false; error: string; conflict: boolean }> {
   const { data: existingRows, error: loadError } = await supabase
     .from("contact_phone_numbers")
     .select("id, organization_id, contact_name, phone_e164")
@@ -129,7 +130,7 @@ export async function replaceContactPhones(
     }
   }
 
-  return { ok: true };
+  return { ok: true, added: inserts.map((row) => row.phone_e164) };
 }
 
 export async function listContactPhones(

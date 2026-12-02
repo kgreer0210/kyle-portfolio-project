@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import {
@@ -8,6 +8,7 @@ import {
   replaceContactPhones,
 } from "@/lib/contactPhoneStore";
 import { createAdminSupabaseClient } from "@/lib/supabase";
+import { welcomeContactNumbers } from "@/lib/ticketDesk/production";
 
 interface RouteParams {
   params: Promise<{ organizationId: string }>;
@@ -15,7 +16,8 @@ interface RouteParams {
 
 /**
  * Replace a client's contact mobile numbers with the submitted list, so one
- * save covers adding, editing and removing numbers.
+ * save covers adding, editing and removing numbers. Newly saved numbers get
+ * the welcome text after the response.
  */
 export async function PUT(request: NextRequest, { params }: RouteParams) {
   try {
@@ -60,6 +62,7 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
 
     const saved = await replaceContactPhones(supabase, organizationId, validation.numbers);
     if (!saved.ok) return jsonError(saved.error, saved.conflict ? 409 : 500);
+    after(() => welcomeContactNumbers(saved.added));
 
     return NextResponse.json({
       contactPhones: await listContactPhones(supabase, organizationId),
