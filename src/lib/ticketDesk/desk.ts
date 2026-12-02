@@ -15,11 +15,15 @@ import type {
   TextContact,
   TicketStore,
   TriageEmailSummary,
+  UnmatchedText,
+  UnmatchedTextOutcome,
 } from "@/lib/ticketDesk/ports";
 import {
   carrierKeyword,
   type CarrierKeyword,
   formatRelayAlert,
+  formatUnmatchedAlert,
+  isIgnoreReply,
   messagesClient,
   newTicketAlertText,
   parseRelayReply,
@@ -145,7 +149,8 @@ export type ClientTextResult =
   | { status: "opened"; ticket: DeskTicket; followUp: () => Promise<void> }
   | { status: "joined"; ticket: DeskTicket; messageId: string }
   | { status: "duplicate" }
-  | { status: "unknown_number" }
+  /** A number not saved to any client: an Unmatched text, not a Ticket. */
+  | { status: "unmatched"; unmatchedText: UnmatchedText }
   /** Kyle's own phone: his texts are Relay replies, never client Tickets. */
   | { status: "personal_number" }
   /** STOP and START set or clear the number's opt-out; HELP gets a contact reply. */
@@ -168,6 +173,8 @@ export type RelayReplyResult =
       /** Triage and the Notion task for the new Ticket; run it after the response. */
       followUp: () => Promise<void>;
     }
+  /** IGNORE answering an "[unknown]" alert: the Unmatched text is dismissed. */
+  | { status: "ignored"; unmatchedTextId: string }
   | { status: "rejected"; reason: RelayReplyRejection }
   /** STOP, START or HELP from Kyle's phone: handled as a keyword, never relayed. */
   | { status: "carrier_keyword"; keyword: CarrierKeyword }
@@ -180,7 +187,34 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
   empty: "Not sent: the reply was empty.",
   nothing_to_split: "Not split: there's no later client text on that ticket to split off.",
   no_admin_profile: "Not sent: no admin profile to post the reply as.",
+  unmatched_text:
+    "Not sent: that alert was a text from an unknown number. Reply IGNORE to dismiss it, or assign it to a client in the admin.",
+  already_assigned: "Not ignored: that text was already assigned to a client.",
 };
+
+export interface AssignUnmatchedTextInput {
+  unmatchedTextId: string;
+  organization: { id: string; name: string; billingType: BillingType | null };
+  /** The contact the number is saved to. */
+  contactName: string;
+}
+
+export type AssignUnmatchedTextResult =
+  | {
+      status: "assigned";
+      ticket: DeskTicket;
+      /** Triage, the Notion task and the welcome text; run it after the response. */
+      followUp: () => Promise<void>;
+    }
+  | { status: "not_found" }
+  | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> }
+  /** The number is saved to another client already. */
+  | { status: "number_taken" };
+
+export type IgnoreUnmatchedTextResult =
+  | { status: "ignored" }
+  | { status: "not_found" }
+  | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> };
 
 /** What one Notion sync run did (no Ticket content). */
 export interface NotionSyncResult {
@@ -601,11 +635,37 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   type RoutedReply =
-    | { status: "rejected"; reason: RelayReplyRejection; ticketId: string | null }
+    | {
+        status: "rejected";
+        reason: RelayReplyRejection;
+        ticketId: string | null;
+        unmatchedTextId?: string;
+      }
     | Exclude<
         RelayReplyResult,
         { status: "rejected" } | { status: "duplicate" } | { status: "carrier_keyword" }
       >;
+
+  /**
+   * Kyle answered an "[unknown]" alert. IGNORE dismisses a pending Unmatched
+   * text; once it is assigned, other replies go to its Ticket (returns null);
+   * anything else is rejected so nothing reaches an unknown number.
+   */
+  async function answerUnmatchedAlert(
+    unmatched: UnmatchedText,
+    text: string,
+  ): Promise<RoutedReply | null> {
+    const unmatchedTextId = unmatched.id;
+    if (isIgnoreReply(text)) {
+      const ignored = await desk.ignoreUnmatchedText(unmatched.id);
+      if (ignored.status === "ignored" || (ignored.status === "already_resolved" && ignored.outcome === "ignored")) {
+        return { status: "ignored", unmatchedTextId };
+      }
+      return { status: "rejected", reason: "already_assigned", ticketId: unmatched.ticketId, unmatchedTextId };
+    }
+    if (unmatched.outcome === "assigned" && unmatched.ticketId) return null;
+    return { status: "rejected", reason: "unmatched_text", ticketId: null, unmatchedTextId };
+  }
 
   /** Split the client's latest text on `from` into its own Text Ticket. */
   async function splitLatestText(
@@ -689,7 +749,17 @@ export function createTicketDesk(ports: DeskPorts) {
     } else {
       const alert = await store.findLatestRelayAlert({ since });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
-      ticket = await store.getTicket(alert.ticketId);
+      let ticketId = alert.ticketId;
+      if (ticketId === null) {
+        const unmatched = alert.unmatchedTextId
+          ? await store.getUnmatchedText(alert.unmatchedTextId)
+          : null;
+        if (!unmatched) return { status: "rejected", reason: "unmatched_text", ticketId: null };
+        const answered = await answerUnmatchedAlert(unmatched, text);
+        if (answered) return answered;
+        ticketId = unmatched.ticketId as string;
+      }
+      ticket = await store.getTicket(ticketId);
       if (!ticket) return { status: "rejected", reason: "unknown_ticket", ticketId: null };
     }
 
@@ -710,6 +780,67 @@ export function createTicketDesk(ports: DeskPorts) {
       return { status: "rejected", reason: "unknown_ticket", ticketId: null };
     }
     return { status: "relayed", ticket, messageId: posted.messageId };
+  }
+
+  /** Text Kyle an "[unknown]" Relay alert and log it. Never throws. */
+  async function relayUnmatchedToKyle(unmatched: UnmatchedText) {
+    const to = config.kylePersonalPhone;
+    if (!to) {
+      console.warn("[ticket-desk] KYLE_PERSONAL_PHONE unset; no Relay alert for an Unmatched text");
+      return;
+    }
+    try {
+      const body = formatUnmatchedAlert(unmatched.fromNumber, unmatched.body);
+      const { providerMessageId } = await sms.send({ to, body });
+      await store.recordRelayAlert({
+        ticketId: null,
+        unmatchedTextId: unmatched.id,
+        messageId: null,
+        body,
+        sentAt: nowIso(),
+        providerMessageId,
+      });
+    } catch (error) {
+      logFailure("Relay alert failed")(error);
+    }
+  }
+
+  /**
+   * A text from a number not saved to any client: record it as a pending
+   * Unmatched text (never a Ticket) and alert Kyle. Nothing is sent back.
+   */
+  async function receiveUnmatchedText(input: ClientTextInput): Promise<ClientTextResult> {
+    const receivedAt = nowIso();
+    const claimed = await store.claimInboundText({
+      providerMessageId: input.providerMessageId,
+      fromNumber: input.from,
+      receivedAt,
+    });
+    if (!claimed) return { status: "duplicate" };
+
+    let unmatchedText: UnmatchedText;
+    try {
+      unmatchedText = await store.recordUnmatchedText({
+        providerMessageId: input.providerMessageId,
+        fromNumber: input.from,
+        body: textBodyWithMedia(input.body, input.mediaCount),
+        receivedAt,
+      });
+    } catch (error) {
+      await store
+        .releaseInboundText(input.providerMessageId)
+        .catch(logFailure("inbound text release failed"));
+      throw error;
+    }
+    await relayUnmatchedToKyle(unmatchedText);
+    return { status: "unmatched", unmatchedText };
+  }
+
+  const unassign = { outcome: "pending", organizationId: null, ticketId: null, resolvedAt: null } as const;
+
+  async function resolvedOutcome(id: string): Promise<Exclude<UnmatchedTextOutcome, "pending">> {
+    const current = await store.getUnmatchedText(id);
+    return current?.outcome === "ignored" ? "ignored" : "assigned";
   }
 
   const desk = {
@@ -759,7 +890,8 @@ export function createTicketDesk(ports: DeskPorts) {
      * A text from a saved client number to the Business number. It joins the
      * client's latest Ticket if that changed in the last 3 days (reopening it
      * if needed); otherwise it opens a Text Ticket and the client gets one
-     * acknowledgement. Unknown numbers are ignored for now.
+     * acknowledgement. A number not saved to any client becomes an
+     * Unmatched text and Kyle gets an "[unknown]" Relay alert.
      */
     async receiveClientText(input: ClientTextInput): Promise<ClientTextResult> {
       if (config.kylePersonalPhone && input.from === config.kylePersonalPhone) {
@@ -768,7 +900,7 @@ export function createTicketDesk(ports: DeskPorts) {
       const keyword = input.mediaCount === 0 ? carrierKeyword(input.body) : null;
       if (keyword) return handleCarrierKeyword(input, keyword);
       const contact = await store.findContactByPhone(input.from);
-      if (!contact) return { status: "unknown_number" };
+      if (!contact) return receiveUnmatchedText(input);
 
       const receivedAt = nowIso();
       const claimed = await store.claimInboundText({
@@ -842,10 +974,24 @@ export function createTicketDesk(ports: DeskPorts) {
             reason: routed.reason,
             ticketId: routed.ticketId,
             messageId: null,
+            ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
           })
           .catch(logFailure("Relay reply log failed"));
         await noticeToKyle(relayRejectionNotices[routed.reason]);
         return { status: "rejected", reason: routed.reason };
+      }
+
+      if (routed.status === "ignored") {
+        await store
+          .finishRelayReply(input.providerMessageId, {
+            outcome: "ignored",
+            reason: null,
+            ticketId: null,
+            messageId: null,
+            unmatchedTextId: routed.unmatchedTextId,
+          })
+          .catch(logFailure("Relay reply log failed"));
+        return routed;
       }
 
       await store
@@ -924,6 +1070,125 @@ export function createTicketDesk(ports: DeskPorts) {
     /** A client replied, on the portal or by email. Reopens Waiting or Done Tickets. */
     recordClientReply(input: ReplyInput): Promise<ReplyResult> {
       return postReply(input, "public", true);
+    },
+
+    /**
+     * Kyle assigned an Unmatched text to a client: the number is saved to a
+     * contact (so the next text matches automatically) and a Text Ticket
+     * opens from it. Other pending texts from the same number join that
+     * Ticket. No acknowledgement or Relay alert: Kyle acted himself.
+     */
+    async assignUnmatchedText(input: AssignUnmatchedTextInput): Promise<AssignUnmatchedTextResult> {
+      const unmatched = await store.getUnmatchedText(input.unmatchedTextId);
+      if (!unmatched) return { status: "not_found" };
+      if (unmatched.outcome !== "pending") {
+        return { status: "already_resolved", outcome: unmatched.outcome };
+      }
+      const phoneE164 = unmatched.fromNumber;
+      const organizationId = input.organization.id;
+      const existing = await store.findContactByPhone(phoneE164);
+      if (existing && existing.organizationId !== organizationId) return { status: "number_taken" };
+
+      const now = nowIso();
+      const assignment = { outcome: "assigned", organizationId, resolvedAt: now } as const;
+      // Claimed first, so a concurrent assign or ignore can't also win.
+      if (!(await store.updateUnmatchedText(unmatched.id, assignment, { expectedOutcome: "pending" }))) {
+        return { status: "already_resolved", outcome: await resolvedOutcome(unmatched.id) };
+      }
+      const claimed: UnmatchedText[] = [unmatched];
+
+      try {
+        if (!existing) {
+          const saved = await store.saveContactPhone({
+            organizationId,
+            contactName: input.contactName,
+            phoneE164,
+          });
+          if (!saved) {
+            await store.updateUnmatchedText(unmatched.id, unassign, { expectedOutcome: "assigned" });
+            return { status: "number_taken" };
+          }
+        }
+
+        for (const other of await store.listPendingUnmatchedTexts(phoneE164)) {
+          if (await store.updateUnmatchedText(other.id, assignment, { expectedOutcome: "pending" })) {
+            claimed.push(other);
+          }
+        }
+        claimed.sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+        const [first, ...rest] = claimed;
+
+        const ticket = await store.createTicket({
+          organizationId,
+          createdBy: null,
+          type: "request",
+          channel: "text",
+          priority: "normal",
+          category: null,
+          title: textTicketTitle(first.body),
+          description: first.body,
+          createdAt: now,
+        });
+        for (const text of rest) {
+          await store.addMessage({
+            ticketId: ticket.id,
+            organizationId,
+            authorId: null,
+            visibility: "public",
+            channel: "text",
+            body: text.body,
+            isSystem: false,
+            createdAt: text.receivedAt,
+          });
+        }
+        for (const text of claimed) {
+          await store.updateUnmatchedText(text.id, { ticketId: ticket.id }, { expectedOutcome: "assigned" });
+          // Kyle's replies on the Ticket text this number.
+          await store
+            .linkInboundText(text.providerMessageId, ticket.id)
+            .catch(logFailure("inbound text link failed"));
+        }
+
+        return {
+          status: "assigned",
+          ticket,
+          followUp: async () => {
+            const summary = await runTriage(ticket, input.organization.billingType, []);
+            await startNotionTask(ticket, summary?.summary ?? null);
+            if (!existing) {
+              await desk
+                .welcomeContactNumber(phoneE164)
+                .catch(logFailure("welcome text failed"));
+            }
+          },
+        };
+      } catch (error) {
+        // Leave them pending so Kyle can try again.
+        for (const text of claimed) {
+          await store
+            .updateUnmatchedText(text.id, unassign, { expectedOutcome: "assigned" })
+            .catch(logFailure("Unmatched text release failed"));
+        }
+        throw error;
+      }
+    },
+
+    /** Kyle ignored an Unmatched text (admin list or IGNORE reply). Nothing else happens. */
+    async ignoreUnmatchedText(unmatchedTextId: string): Promise<IgnoreUnmatchedTextResult> {
+      const unmatched = await store.getUnmatchedText(unmatchedTextId);
+      if (!unmatched) return { status: "not_found" };
+      if (unmatched.outcome !== "pending") {
+        return { status: "already_resolved", outcome: unmatched.outcome };
+      }
+      const ignored = await store.updateUnmatchedText(
+        unmatchedTextId,
+        { outcome: "ignored", resolvedAt: nowIso() },
+        { expectedOutcome: "pending" },
+      );
+      if (!ignored) {
+        return { status: "already_resolved", outcome: await resolvedOutcome(unmatchedTextId) };
+      }
+      return { status: "ignored" };
     },
 
     /** Kyle replied (admin screen or email), publicly or as an internal note. */

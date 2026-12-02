@@ -202,7 +202,59 @@ export interface TicketStore {
   finishRelayReply(providerMessageId: string, outcome: RelayReplyOutcome): Promise<void>;
   /** Forget a claim whose processing failed, so the provider's retry can succeed. */
   releaseRelayReply(providerMessageId: string): Promise<void>;
+
+  // Unmatched texts (#172). Admin-only data: never shown to clients.
+
+  /** Record a text from a number not saved to any client, as pending. */
+  recordUnmatchedText(input: NewUnmatchedText): Promise<UnmatchedText>;
+  getUnmatchedText(id: string): Promise<UnmatchedText | null>;
+  /** Pending Unmatched texts from one number, oldest first. */
+  listPendingUnmatchedTexts(fromNumber: string): Promise<UnmatchedText[]>;
+  /**
+   * Resolve (or, with outcome "pending", reopen) an Unmatched text. Only
+   * applies if its outcome is still `expectedOutcome`; returns whether it did.
+   */
+  updateUnmatchedText(
+    id: string,
+    patch: UnmatchedTextPatch,
+    options: { expectedOutcome: UnmatchedTextOutcome },
+  ): Promise<boolean>;
+  /**
+   * Save a contact's mobile number (E.164). Returns false when the number
+   * is already saved to any client.
+   */
+  saveContactPhone(input: {
+    organizationId: string;
+    contactName: string;
+    phoneE164: string;
+  }): Promise<boolean>;
 }
+
+export type UnmatchedTextOutcome = "pending" | "assigned" | "ignored";
+
+/** A text to the Business number from a number not saved to any client. */
+export interface UnmatchedText {
+  id: string;
+  /** Provider message ID (Twilio MessageSid). Admin-only. */
+  providerMessageId: string;
+  fromNumber: string;
+  body: string;
+  receivedAt: string;
+  outcome: UnmatchedTextOutcome;
+  /** The client it was assigned to, and the Ticket it opened or joined. */
+  organizationId: string | null;
+  ticketId: string | null;
+  resolvedAt: string | null;
+}
+
+export type NewUnmatchedText = Pick<
+  UnmatchedText,
+  "providerMessageId" | "fromNumber" | "body" | "receivedAt"
+>;
+
+export type UnmatchedTextPatch = Partial<
+  Pick<UnmatchedText, "outcome" | "organizationId" | "ticketId" | "resolvedAt">
+>;
 
 /** A Ticket's Notion task and the Status the desk last saw or set on it. */
 export interface TicketNotionTask {
@@ -224,21 +276,32 @@ export type RelayReplyRejection =
   | "unknown_ticket"
   | "empty"
   | "nothing_to_split"
-  | "no_admin_profile";
+  | "no_admin_profile"
+  /** The alert was about an Unmatched text: only IGNORE is accepted. */
+  | "unmatched_text"
+  /** IGNORE for an Unmatched text that was already assigned. */
+  | "already_assigned";
 
 /** The Relay reply log's record of what happened to a reply. */
 export interface RelayReplyOutcome {
-  outcome: "relayed" | "split" | "rejected";
+  outcome: "relayed" | "split" | "ignored" | "rejected";
   reason: RelayReplyRejection | null;
+  /** The Unmatched text it answered, if its alert was "[unknown]". */
+  unmatchedTextId?: string | null;
   /** The Ticket it was routed to, when routing got that far. */
   ticketId: string | null;
   /** Kyle's message posted on the Ticket, if any. */
   messageId: string | null;
 }
 
-/** One Relay alert: a text to Kyle's personal phone about a Ticket event. */
+/**
+ * One Relay alert: a text to Kyle's personal phone about a Ticket event, or
+ * an "[unknown]" alert about an Unmatched text (then `ticketId` is null).
+ */
 export interface RelayAlert {
-  ticketId: string;
+  ticketId: string | null;
+  /** Set only on "[unknown]" alerts. */
+  unmatchedTextId?: string;
   /** The client message it was about; null for a new Ticket. */
   messageId: string | null;
   body: string;

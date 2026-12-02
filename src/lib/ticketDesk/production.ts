@@ -25,6 +25,9 @@ import type {
   TicketPatch,
   TicketStore,
   Triage,
+  UnmatchedText,
+  UnmatchedTextOutcome,
+  UnmatchedTextPatch,
 } from "@/lib/ticketDesk/ports";
 import { triageTicket } from "@/lib/ticketTriage";
 import { createTwilioSmsGateway, getTwilioConfig } from "@/lib/twilio";
@@ -324,6 +327,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async recordRelayAlert(alert) {
       const { error } = await supabase.from("relay_alerts").insert({
         ticket_id: alert.ticketId,
+        unmatched_text_id: alert.unmatchedTextId ?? null,
         message_id: alert.messageId,
         body: alert.body,
         sent_at: alert.sentAt,
@@ -335,7 +339,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
       let query = supabase
         .from("relay_alerts")
-        .select("ticket_id, message_id, body, sent_at, provider_message_id")
+        .select("ticket_id, unmatched_text_id, message_id, body, sent_at, provider_message_id")
         .gte("sent_at", since);
       if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
       const { data, error } = await query
@@ -346,7 +350,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw error;
       if (!data) return null;
       return {
-        ticketId: data.ticket_id as string,
+        ticketId: (data.ticket_id as string | null) ?? null,
+        ...(data.unmatched_text_id ? { unmatchedTextId: data.unmatched_text_id as string } : {}),
         messageId: (data.message_id as string | null) ?? null,
         body: data.body as string,
         sentAt: data.sent_at as string,
@@ -432,6 +437,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           reason: outcome.reason,
           ticket_id: outcome.ticketId,
           message_id: outcome.messageId,
+          unmatched_text_id: outcome.unmatchedTextId ?? null,
         })
         .eq("provider_message_id", providerMessageId);
       if (error) throw error;
@@ -443,6 +449,66 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .delete()
         .eq("provider_message_id", providerMessageId);
       if (error) throw error;
+    },
+
+    async recordUnmatchedText(input) {
+      const { data, error } = await supabase
+        .from("unmatched_texts")
+        .insert({
+          provider_message_id: input.providerMessageId,
+          from_number: input.fromNumber,
+          body: input.body,
+          received_at: input.receivedAt,
+        })
+        .select(unmatchedTextColumns)
+        .single();
+      if (error || !data) throw error || new Error("Unable to record the Unmatched text.");
+      return toUnmatchedText(data);
+    },
+
+    async getUnmatchedText(id) {
+      const { data, error } = await supabase
+        .from("unmatched_texts")
+        .select(unmatchedTextColumns)
+        .eq("id", id)
+        .maybeSingle();
+      if (error) throw error;
+      return data ? toUnmatchedText(data) : null;
+    },
+
+    async listPendingUnmatchedTexts(fromNumber) {
+      const { data, error } = await supabase
+        .from("unmatched_texts")
+        .select(unmatchedTextColumns)
+        .eq("from_number", fromNumber)
+        .eq("outcome", "pending")
+        .order("received_at", { ascending: true });
+      if (error) throw error;
+      return (data ?? []).map(toUnmatchedText);
+    },
+
+    async updateUnmatchedText(id, patch, { expectedOutcome }) {
+      const { data, error } = await supabase
+        .from("unmatched_texts")
+        .update(toUnmatchedTextRow(patch))
+        .eq("id", id)
+        .eq("outcome", expectedOutcome)
+        .select("id")
+        .maybeSingle();
+      if (error) throw error;
+      return Boolean(data);
+    },
+
+    async saveContactPhone(input) {
+      const { error } = await supabase.from("contact_phone_numbers").insert({
+        organization_id: input.organizationId,
+        contact_name: input.contactName,
+        phone_e164: input.phoneE164,
+      });
+      if (!error) return true;
+      // Unique violation: the number is already saved to a client.
+      if (error.code === "23505") return false;
+      throw error;
     },
 
     async setTicketNotionTaskStatus(ticketId, status, options) {
@@ -467,6 +533,32 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data ?? []).map(toTicketNotionTask);
     },
   };
+}
+
+const unmatchedTextColumns =
+  "id, provider_message_id, from_number, body, received_at, outcome, organization_id, ticket_id, resolved_at";
+
+function toUnmatchedText(row: Record<string, unknown>): UnmatchedText {
+  return {
+    id: row.id as string,
+    providerMessageId: row.provider_message_id as string,
+    fromNumber: row.from_number as string,
+    body: row.body as string,
+    receivedAt: row.received_at as string,
+    outcome: row.outcome as UnmatchedTextOutcome,
+    organizationId: (row.organization_id as string | null) ?? null,
+    ticketId: (row.ticket_id as string | null) ?? null,
+    resolvedAt: (row.resolved_at as string | null) ?? null,
+  };
+}
+
+function toUnmatchedTextRow(patch: UnmatchedTextPatch) {
+  const row: Record<string, unknown> = {};
+  if (patch.outcome !== undefined) row.outcome = patch.outcome;
+  if (patch.organizationId !== undefined) row.organization_id = patch.organizationId;
+  if (patch.ticketId !== undefined) row.ticket_id = patch.ticketId;
+  if (patch.resolvedAt !== undefined) row.resolved_at = patch.resolvedAt;
+  return row;
 }
 
 function toTicketNotionTask(row: Record<string, unknown>): TicketNotionTask {

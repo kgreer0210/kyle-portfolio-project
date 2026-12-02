@@ -32,7 +32,7 @@ function sign(rawBody: string, authToken = config.authToken) {
   return createHmac("sha1", authToken).update(data).digest("base64");
 }
 
-function deps(result: ClientTextResult = { status: "unknown_number" }) {
+function deps(result: ClientTextResult = { status: "duplicate" }) {
   const receiveClientText = vi.fn(async () => result);
   const runAfter = vi.fn();
   const receiveRelayReply = vi.fn(async () => ({ status: "duplicate" as const }));
@@ -121,6 +121,27 @@ describe("handleInboundSms", () => {
     expect(world.store.relayReplies).toEqual([
       expect.objectContaining({ providerMessageId: "SMkyle", body: "Sounds good", outcome: "rejected" }),
     ]);
+  });
+
+  it("turns a text from an unknown number into an Unmatched text and alerts Kyle", async () => {
+    const world = createTestDesk({ kylePersonalPhone: config.kylePersonalPhone });
+    const value: InboundSmsDeps = {
+      config,
+      url,
+      receiveClientText: (input) => world.desk.receiveClientText(input),
+      receiveRelayReply: (input) => world.desk.receiveRelayReply(input),
+      runAfter: vi.fn(),
+    };
+    const rawBody = form({ From: "(478) 555-0999", Body: "Do you build websites?" });
+
+    const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
+
+    expect(result).toEqual({ status: 200, outcome: "unmatched" });
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.unmatchedTexts).toEqual([
+      expect.objectContaining({ fromNumber: "+14785550999", body: "Do you build websites?", outcome: "pending" }),
+    ]);
+    expect(world.sms.sent.map((message) => message.to)).toEqual([config.kylePersonalPhone]);
   });
 
   it("runs a split's follow-up after the response", async () => {

@@ -32,6 +32,7 @@ import type {
   Triage,
   TriageAnalysis,
   TriageRequest,
+  UnmatchedText,
 } from "@/lib/ticketDesk/ports";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type { BillingType } from "@/types/crm";
@@ -71,6 +72,8 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
   /** Each Ticket's Notion task, by Ticket ID. */
   readonly notionTasks: Map<string, TicketNotionTask>;
+  /** Unmatched texts (admin-only), oldest first. */
+  readonly unmatchedTexts: UnmatchedText[];
   addOrganization(organization: FakeOrganization): FakeOrganization;
   /** Save a contact's mobile number, as Client setup does. */
   addContactPhone(phone: FakeContactPhone): FakeContactPhone;
@@ -91,7 +94,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
   const notionTasks = new Map<string, TicketNotionTask>();
+  const unmatchedTexts: UnmatchedText[] = [];
   let ticketSeq = 0;
+  let unmatchedSeq = 0;
   let messageSeq = 0;
 
   function organizationName(organizationId: string) {
@@ -128,6 +133,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     messages,
     attachments,
     notionTasks,
+    unmatchedTexts,
 
     addOrganization(organization) {
       organizations.set(organization.id, organization);
@@ -371,6 +377,50 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async releaseRelayReply(providerMessageId) {
       const index = relayReplies.findIndex((reply) => reply.providerMessageId === providerMessageId);
       if (index >= 0) relayReplies.splice(index, 1);
+    },
+
+    async recordUnmatchedText(input) {
+      // Mirrors the unique provider message ID.
+      if (unmatchedTexts.some((entry) => entry.providerMessageId === input.providerMessageId)) {
+        throw new Error("Unmatched text already recorded");
+      }
+      unmatchedSeq += 1;
+      const entry: UnmatchedText = {
+        id: `unmatched-${unmatchedSeq}`,
+        ...input,
+        outcome: "pending",
+        organizationId: null,
+        ticketId: null,
+        resolvedAt: null,
+      };
+      unmatchedTexts.push(entry);
+      return { ...entry };
+    },
+
+    async getUnmatchedText(id) {
+      const entry = unmatchedTexts.find((text) => text.id === id);
+      return entry ? { ...entry } : null;
+    },
+
+    async listPendingUnmatchedTexts(fromNumber) {
+      return unmatchedTexts
+        .filter((entry) => entry.fromNumber === fromNumber && entry.outcome === "pending")
+        .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
+        .map((entry) => ({ ...entry }));
+    },
+
+    async updateUnmatchedText(id, patch, { expectedOutcome }) {
+      const entry = unmatchedTexts.find((text) => text.id === id);
+      if (!entry || entry.outcome !== expectedOutcome) return false;
+      Object.assign(entry, patch);
+      return true;
+    },
+
+    async saveContactPhone(phone) {
+      // Mirrors the global unique number.
+      if (contactPhones.some((entry) => entry.phoneE164 === phone.phoneE164)) return false;
+      contactPhones.push({ ...phone });
+      return true;
     },
   };
 }

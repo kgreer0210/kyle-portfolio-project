@@ -37,6 +37,8 @@ const nextConfig: NextConfig = {
     "/api/twilio/sms": ["./src/data/knowledge/**/*.md"],
     // Logged tickets run the same triage after creation.
     "/api/admin/tickets/logged": ["./src/data/knowledge/**/*.md"],
+    // Assigning an Unmatched text opens a Ticket and triages it.
+    "/api/admin/unmatched-texts/*/assign": ["./src/data/knowledge/**/*.md"],
   },
 };
 

@@ -129,7 +129,8 @@ owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
 `receiveClientText`, `receiveRelayReply`, `createLoggedTicket`,
 `recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
-`sendText`, `welcomeContactNumber`, `resendWelcomeText`). Do not add state or
+`sendText`, `welcomeContactNumber`, `resendWelcomeText`, `assignUnmatchedText`,
+`ignoreUnmatchedText`). Do not add state or
 email rules to a route. The desk depends only on its ports (`ports.ts`: Ticket
 store, SMS gateway, mailer, Notion tasks, triage, clock). Production adapters
 are in `production.ts` (the SMS gateway is Twilio, `src/lib/twilio.ts`, and
@@ -156,8 +157,9 @@ webhook must be configured with exactly that URL. It then calls the desk's
 `receiveClientText`, or `receiveRelayReply` for texts from
 `KYLE_PERSONAL_PHONE` (which never become client Tickets):
 
-- The sender is matched to a client by `contact_phone_numbers`. Texts from
-  unknown numbers are logged and ignored for now. Carrier keywords (STOP,
+- The sender is matched to a client by `contact_phone_numbers`. A text from
+  a number not saved to any client becomes an Unmatched text, never a Ticket
+  (see "Unmatched texts" below). Carrier keywords (STOP,
   START, HELP, ...) never create or join Tickets; see "Texting opt-out" below.
 - Each Twilio `MessageSid` is claimed in `inbound_texts` (service-role only,
   never client-readable) before the desk acts, so a retried webhook does
@@ -201,6 +203,35 @@ Kyle's text back to the Business number is a Relay reply:
   alert, so it can't be answered).
 - A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
   a keyword (opt-out, opt-in, help reply), never relayed to a client.
+- If the latest alert is an "[unknown]" alert, IGNORE dismisses that
+  Unmatched text (outcome `ignored`); any other reply is rejected
+  (`unmatched_text`) so nothing reaches an unknown number, unless Kyle has
+  already assigned it, in which case the reply goes to its Ticket.
+
+### Unmatched texts
+
+A text to the Business number from a number not saved to any client is an
+Unmatched text (GLOSSARY.md), recorded in `unmatched_texts` with sender,
+body, time received, Twilio `MessageSid` and outcome (`pending`, `assigned`,
+`ignored`). It is admin-only: RLS lets admins read it, only the service role
+writes, and no portal or client code may touch it
+(`src/app/__tests__/unmatchedTextsAdminOnly.test.ts`). Nothing is texted back
+to the sender.
+
+- Each new one sends Kyle an "[unknown]" Relay alert
+  (`[unknown] +14785550999: …`, `formatUnmatchedAlert` in `rules.ts`), logged
+  in `relay_alerts` with `unmatched_text_id` instead of `ticket_id`.
+- Kyle assigns it to a client from `/admin/tickets/unmatched`
+  (`POST /api/admin/unmatched-texts/[id]/assign`, with the contact name):
+  the desk saves the number to `contact_phone_numbers` (refused if another
+  client has it), opens a Text Ticket from the text (other pending texts from
+  the same number join that Ticket), links the inbound texts so replies go
+  back by SMS, and after the response runs triage, the Notion task and the
+  welcome text. No acknowledgement or Relay alert: Kyle acted himself. The
+  next text from that number matches the client automatically.
+- Ignoring one (the admin list's Ignore button,
+  `POST /api/admin/unmatched-texts/[id]/ignore`, or an IGNORE Relay reply)
+  only marks it `ignored`; nothing else happens.
 
 Email replies and the admin Ticket page remain as backup reply paths.
 

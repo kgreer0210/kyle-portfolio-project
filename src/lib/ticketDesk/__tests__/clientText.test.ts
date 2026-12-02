@@ -174,14 +174,15 @@ describe("ticket desk: client text to the Business number", () => {
     expect(sms.sent).toHaveLength(1);
   });
 
-  it("ignores texts from numbers not saved to any client", async () => {
+  it("never opens a Ticket for a number not saved to any client", async () => {
     const { desk, store, sms } = setup();
 
     const result = await desk.receiveClientText(text("Hi, is this Kyle?", { from: "+14785550999" }));
 
-    expect(result).toEqual({ status: "unknown_number" });
+    // It becomes an Unmatched text instead (see unmatchedText.test.ts).
+    expect(result).toMatchObject({ status: "unmatched" });
     expect(store.tickets.size).toBe(0);
-    expect(sms.sent).toEqual([]);
+    expect(sms.sent.filter((message) => message.to === "+14785550999")).toEqual([]);
   });
 
   it("triages a Text Ticket and alerts Kyle, as for a Portal Ticket", async () => {
