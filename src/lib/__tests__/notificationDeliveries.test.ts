@@ -4,24 +4,10 @@ import {
   markNotificationDeliveryFailed,
   markNotificationDeliverySent,
   requestReminderPeriodKey,
-  waitingNudgePeriodKey,
 } from "@/lib/notificationDeliveries";
-import type { OpenRequest, WaitingTicket } from "@/lib/dailyActions";
+import type { OpenRequest } from "@/lib/dailyActions";
 
 describe("notification delivery periods", () => {
-  it("keys a nudge to the current waiting period", () => {
-    const ticket = {
-      id: "ticket-1",
-      organization_id: "org-1",
-      title: "Need approval",
-      status: "waiting_on_client",
-      waiting_since: "2026-09-18T12:00:00.000Z",
-      nudged_at: null,
-    } satisfies WaitingTicket;
-
-    expect(waitingNudgePeriodKey(ticket)).toBe(ticket.waiting_since);
-  });
-
   it("produces the same reminder period regardless of query order", () => {
     const items = [
       {
@@ -85,9 +71,9 @@ describe("notification delivery claim fencing", () => {
     >[0];
 
     const claim = await claimNotificationDelivery(supabase, {
-      kind: "waiting_ticket_nudge",
-      resourceId: "ticket-1",
-      periodKey: "2026-09-18T12:00:00.000Z",
+      kind: "project_request_reminder",
+      resourceId: "org-1",
+      periodKey: "reminder-period",
       now: "2026-09-21T12:00:00.000Z",
     });
 

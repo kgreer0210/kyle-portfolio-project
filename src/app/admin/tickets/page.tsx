@@ -10,18 +10,10 @@ import {
 } from "@/lib/crm";
 import { requireAdminUser } from "@/lib/auth";
 import { firstParam } from "@/lib/searchParams";
+import { isTicketStatus } from "@/lib/ticketStatus";
 import type { TicketCategory, TicketPriority, TicketStatus } from "@/types/crm";
 
 const pageSize = 20;
-
-const allStatuses: TicketStatus[] = [
-  "new",
-  "open",
-  "waiting_on_client",
-  "in_progress",
-  "resolved",
-  "closed",
-];
 
 interface AdminTicketsPageProps {
   searchParams?: Promise<{
@@ -46,9 +38,7 @@ export default async function AdminTicketsPage({
   const view = firstParam(resolvedSearchParams?.view) === "all" ? "all" : "active";
   const q = firstParam(resolvedSearchParams?.q).trim();
   const statusParam = firstParam(resolvedSearchParams?.status);
-  const statusFilter = allStatuses.includes(statusParam as TicketStatus)
-    ? (statusParam as TicketStatus)
-    : "";
+  const statusFilter = isTicketStatus(statusParam) ? statusParam : "";
   const priorityParam = firstParam(resolvedSearchParams?.priority);
   const priorityFilter =
     priorityParam && isTicketPriority(priorityParam) ? priorityParam : "";
