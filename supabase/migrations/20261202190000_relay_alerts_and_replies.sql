@@ -8,15 +8,18 @@
 -- 2. relay_replies logs every text from Kyle's personal phone to the
 --    Business number, by provider message ID (so a retried webhook posts
 --    once), with what became of it: relayed, split (`#new`) or rejected,
---    and why.
+--    and why. A row is written only together with its outcome, never as a
+--    bare claim: an interrupted request leaves nothing, so the retry does
+--    the work instead of finding a claim with no outcome.
 -- 3. Only an alert Twilio accepted can be answered. A row with no
 --    provider_message_id (texting off, or the gateway disabled before A2P
 --    approval) was never delivered, so reply routing and the 7-day guard
 --    ignore it; the indexes below cover only routable alerts.
--- 4. desk_post_relay_reply and desk_split_text do a Relay reply's writes in
---    one transaction with its relay_replies row, so a retried webhook never
---    posts or splits twice: once a reply has posted (message_id) or split
---    (outcome), the desk keeps its claim even if a later step fails.
+-- 4. desk_post_relay_reply and desk_split_text insert a Relay reply's
+--    relay_replies row (its claim) in one transaction with the message or
+--    split it caused, so a retried webhook never posts or splits twice and
+--    an interrupted one leaves nothing behind. A rejected or ignored reply
+--    is a single insert of its row with that outcome.
 --
 -- Both are admin-only data (notes/decisions 4): admins may read them; only
 -- the service role (the ticket desk) writes. Clients never see either.
@@ -44,8 +47,8 @@ create table if not exists public.relay_replies (
   provider_message_id text not null,
   body text not null,
   received_at timestamptz not null default timezone('utc', now()),
-  -- Null while the desk is still handling it.
-  outcome text check (outcome in ('relayed', 'split', 'rejected')),
+  -- Written with the row: there is never a claim without an outcome.
+  outcome text not null check (outcome in ('relayed', 'split', 'rejected')),
   reason text check (
     reason in ('no_recent_alert', 'unknown_ticket', 'empty', 'nothing_to_split', 'no_admin_profile')
   ),
@@ -84,12 +87,15 @@ create policy "Admins can read relay replies"
   to authenticated
   using (public.is_admin());
 
--- Kyle's Relay reply, posted on a Ticket: his public message, the Ticket's
--- last activity, and the relay_replies row (message_id, and outcome
--- 'relayed' unless a split already set it), in one transaction. Returns
--- null when this Relay reply already posted a message.
+-- Kyle's Relay reply, posted on a Ticket, in one transaction: its
+-- relay_replies row (the claim, outcome 'relayed'), his public message, the
+-- row's message_id, and the Ticket's last activity. Returns null, writing
+-- nothing, when this provider message ID is already recorded (a retried
+-- webhook, or a reply already rejected, ignored or split).
 create or replace function public.desk_post_relay_reply(
   p_provider_message_id text,
+  p_reply_text text,
+  p_received_at timestamptz,
   p_ticket_id uuid,
   p_author_id uuid,
   p_body text,
@@ -102,23 +108,23 @@ set search_path = ''
 as $$
 declare
   v_organization_id uuid;
+  v_claim_id uuid;
   v_message_id uuid;
 begin
-  perform 1
-  from public.relay_replies r
-  where r.provider_message_id = p_provider_message_id
-    and r.message_id is null
-  for update;
-  if not found then
-    return null;
-  end if;
-
   select t.organization_id into v_organization_id
   from public.tickets t
   where t.id = p_ticket_id
   for update;
   if not found then
     raise exception 'ticket not found' using errcode = 'P0002';
+  end if;
+
+  insert into public.relay_replies (provider_message_id, body, received_at, outcome, ticket_id)
+  values (p_provider_message_id, p_reply_text, p_received_at, 'relayed', p_ticket_id)
+  on conflict (provider_message_id) do nothing
+  returning id into v_claim_id;
+  if v_claim_id is null then
+    return null;
   end if;
 
   insert into public.ticket_messages
@@ -128,10 +134,8 @@ begin
   returning id into v_message_id;
 
   update public.relay_replies r
-  set message_id = v_message_id,
-      ticket_id = coalesce(r.ticket_id, p_ticket_id),
-      outcome = coalesce(r.outcome, 'relayed')
-  where r.provider_message_id = p_provider_message_id;
+  set message_id = v_message_id
+  where r.id = v_claim_id;
 
   update public.tickets t
   set last_activity_at = p_at
@@ -143,20 +147,26 @@ $$;
 
 -- `#new`: move one client text that joined p_from_ticket_id (by its direct
 -- inbound_texts.message_id link) onto a new Text Ticket, in one
--- transaction with the Relay reply's outcome. The text's message and its
--- inbound link move, and the link is marked as the new Ticket's opener
--- (opens_ticket); both Tickets get an internal note. Returns no row when
--- the Relay reply was already handled, the text is no longer on that
--- Ticket, or it opened that Ticket, so a retry or another `#new` (on
--- either Ticket) can't split it again.
+-- transaction with the Relay reply's row (its claim, outcome 'split') and,
+-- when Kyle wrote text after `#new` (p_reply_body), his public message on
+-- the new Ticket. The text's message and its inbound link move, and the
+-- link is marked as the new Ticket's opener (opens_ticket); both Tickets
+-- get an internal note. Returns no row, writing nothing, when the Relay
+-- reply is already recorded, the text is no longer on that Ticket, or it
+-- opened that Ticket, so a retry or another `#new` (on either Ticket)
+-- can't split it again.
 create or replace function public.desk_split_text(
   p_relay_provider_message_id text,
+  p_reply_text text,
+  p_received_at timestamptz,
   p_message_id uuid,
   p_from_ticket_id uuid,
   p_title text,
+  p_author_id uuid,
+  p_reply_body text,
   p_at timestamptz
 )
-returns table (ticket_id uuid, ticket_number bigint)
+returns table (ticket_id uuid, ticket_number bigint, reply_message_id uuid)
 language plpgsql
 security invoker
 set search_path = ''
@@ -166,17 +176,13 @@ declare
   v_from_number bigint;
   v_organization_id uuid;
   v_body text;
+  v_claim_id uuid;
   v_ticket_id uuid;
   v_ticket_number bigint;
+  v_reply_message_id uuid;
 begin
-  perform 1
-  from public.relay_replies r
-  where r.provider_message_id = p_relay_provider_message_id
-    and r.outcome is null
-    and r.message_id is null
-  for update;
-  if not found then
-    return;
+  if p_reply_body is not null and p_author_id is null then
+    raise exception 'a split reply needs an author' using errcode = '22004';
   end if;
 
   select t.number into v_from_number
@@ -206,6 +212,15 @@ begin
     return;
   end if;
 
+  -- The claim, last of the checks: nothing is written unless it is new.
+  insert into public.relay_replies (provider_message_id, body, received_at, outcome)
+  values (p_relay_provider_message_id, p_reply_text, p_received_at, 'split')
+  on conflict (provider_message_id) do nothing
+  returning id into v_claim_id;
+  if v_claim_id is null then
+    return;
+  end if;
+
   insert into public.tickets
     (organization_id, created_by, type, channel, status, priority, category, title, description, last_activity_at)
   values
@@ -230,20 +245,30 @@ begin
     (v_ticket_id, v_organization_id, null, 'internal', 'text',
       format('Split from #%s.', v_from_number), true, p_at);
 
-  update public.relay_replies r
-  set outcome = 'split',
-      ticket_id = v_ticket_id
-  where r.provider_message_id = p_relay_provider_message_id;
+  if p_reply_body is not null then
+    insert into public.ticket_messages
+      (ticket_id, organization_id, author_id, visibility, channel, body, is_system, created_at)
+    values
+      (v_ticket_id, v_organization_id, p_author_id, 'public', 'text', p_reply_body, false, p_at)
+    returning id into v_reply_message_id;
+  end if;
 
-  return query select v_ticket_id, v_ticket_number;
+  update public.relay_replies r
+  set ticket_id = v_ticket_id,
+      message_id = v_reply_message_id
+  where r.id = v_claim_id;
+
+  return query select v_ticket_id, v_ticket_number, v_reply_message_id;
 end;
 $$;
 
-revoke execute on function public.desk_post_relay_reply(text, uuid, uuid, text, timestamptz)
+revoke execute on function public.desk_post_relay_reply(text, text, timestamptz, uuid, uuid, text, timestamptz)
   from public, anon, authenticated;
-grant execute on function public.desk_post_relay_reply(text, uuid, uuid, text, timestamptz)
+grant execute on function public.desk_post_relay_reply(text, text, timestamptz, uuid, uuid, text, timestamptz)
   to service_role;
-revoke execute on function public.desk_split_text(text, uuid, uuid, text, timestamptz)
-  from public, anon, authenticated;
-grant execute on function public.desk_split_text(text, uuid, uuid, text, timestamptz)
-  to service_role;
+revoke execute on function public.desk_split_text(
+  text, text, timestamptz, uuid, uuid, text, uuid, text, timestamptz
+) from public, anon, authenticated;
+grant execute on function public.desk_split_text(
+  text, text, timestamptz, uuid, uuid, text, uuid, text, timestamptz
+) to service_role;

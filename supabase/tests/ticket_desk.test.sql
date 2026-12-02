@@ -66,30 +66,59 @@ begin
     'failed append: claim rolled back';
 end $$;
 
--- 2. Kyle's Relay reply posts once per MessageSid.
-insert into public.relay_replies (provider_message_id, body) values ('SMkyle1', 'on it');
+-- 2. Kyle's Relay reply: its log row (the claim) and message commit
+--    together, once per MessageSid; a failure leaves no row behind.
 do $$
 declare
   v_first uuid;
   v_second uuid;
 begin
   v_first := public.desk_post_relay_reply(
-    'SMkyle1', '00000000-0000-0000-0000-0000000000f1'::uuid,
+    'SMkyle1', 'on it', '2026-12-02 10:05Z', '00000000-0000-0000-0000-0000000000f1'::uuid,
     '00000000-0000-0000-0000-0000000000a1', 'on it', '2026-12-02 10:05Z');
   assert v_first is not null, 'relay post: expected a message';
+  assert (select outcome from public.relay_replies where provider_message_id = 'SMkyle1') = 'relayed',
+    'relay post: outcome relayed';
+  assert (select message_id from public.relay_replies where provider_message_id = 'SMkyle1') = v_first,
+    'relay post: row links the message';
   v_second := public.desk_post_relay_reply(
-    'SMkyle1', '00000000-0000-0000-0000-0000000000f1'::uuid,
+    'SMkyle1', 'on it', '2026-12-02 10:06Z', '00000000-0000-0000-0000-0000000000f1'::uuid,
     '00000000-0000-0000-0000-0000000000a1', 'on it', '2026-12-02 10:06Z');
   assert v_second is null, 'relay post retry: expected nothing posted';
   assert (select count(*) from public.ticket_messages where body = 'on it') = 1,
     'relay post retry: expected one message';
-  assert (select outcome from public.relay_replies where provider_message_id = 'SMkyle1') = 'relayed',
-    'relay post: outcome relayed';
+
+  -- An interrupted post (here: an unknown Ticket) leaves no claim.
+  begin
+    perform public.desk_post_relay_reply(
+      'SMkyle9', 'lost?', '2026-12-02 10:07Z', gen_random_uuid(),
+      '00000000-0000-0000-0000-0000000000a1', 'lost?', '2026-12-02 10:07Z');
+    assert false, 'relay post to unknown ticket: expected an error';
+  exception when no_data_found then
+    null;
+  end;
+  assert not exists (select 1 from public.relay_replies where provider_message_id = 'SMkyle9'),
+    'failed relay post: no claim left behind';
+
+  -- A reply already logged as rejected never posts.
+  insert into public.relay_replies (provider_message_id, body, outcome, reason)
+  values ('SMkyle8', 'x', 'rejected', 'empty');
+  assert public.desk_post_relay_reply(
+    'SMkyle8', 'x', '2026-12-02 10:08Z', '00000000-0000-0000-0000-0000000000f1'::uuid,
+    '00000000-0000-0000-0000-0000000000a1', 'x', '2026-12-02 10:08Z') is null,
+    'relay post of a rejected reply: nothing posted';
+
+  -- There is no bare claim: every row carries its outcome.
+  begin
+    insert into public.relay_replies (provider_message_id, body) values ('SMkyle7', 'x');
+    assert false, 'relay reply without an outcome: expected an error';
+  exception when not_null_violation then
+    null;
+  end;
 end $$;
 
--- 3. `#new` moves the joined text's message onto a new Ticket, once.
-insert into public.relay_replies (provider_message_id, body) values ('SMkyle2', '#new');
-insert into public.relay_replies (provider_message_id, body) values ('SMkyle3', '#new');
+-- 3. `#new` moves the joined text's message onto a new Ticket, with Kyle's
+--    reply there and the log row, once.
 do $$
 declare
   v_message uuid;
@@ -97,10 +126,28 @@ declare
   v_count int;
 begin
   select message_id into v_message from public.inbound_texts where provider_message_id = 'SMjoin1';
+
+  -- An interrupted split (a reply with no author) writes nothing.
+  begin
+    perform public.desk_split_text(
+      'SMkyle2', '#new on it', '2026-12-02 10:09Z', v_message,
+      '00000000-0000-0000-0000-0000000000f1'::uuid, 'x', null, 'on it', '2026-12-02 10:09Z');
+    assert false, 'split reply without an author: expected an error';
+  exception when null_value_not_allowed then
+    null;
+  end;
+  assert not exists (select 1 from public.relay_replies where provider_message_id = 'SMkyle2'),
+    'failed split: no claim left behind';
+  assert (select count(*) from public.tickets) = 1, 'failed split: no new Ticket';
+
   select * into r from public.desk_split_text(
-    'SMkyle2', v_message, '00000000-0000-0000-0000-0000000000f1'::uuid,
-    'the one on the home page', '2026-12-02 10:10Z');
+    'SMkyle2', '#new got it', '2026-12-02 10:10Z', v_message,
+    '00000000-0000-0000-0000-0000000000f1'::uuid, 'the one on the home page',
+    '00000000-0000-0000-0000-0000000000a1', 'got it', '2026-12-02 10:10Z');
   assert r.ticket_id is not null, 'split: expected a new Ticket';
+  assert r.reply_message_id is not null, 'split: Kyle''s reply posted';
+  assert (select ticket_id from public.ticket_messages where id = r.reply_message_id) = r.ticket_id,
+    'split: the reply is on the new Ticket';
   assert (select ticket_id from public.ticket_messages where id = v_message) = r.ticket_id,
     'split: the client message moves';
   assert (select ticket_id from public.inbound_texts where provider_message_id = 'SMjoin1') = r.ticket_id,
@@ -108,6 +155,8 @@ begin
   assert (select channel from public.tickets where id = r.ticket_id) = 'text', 'split: Text Ticket';
   assert (select outcome from public.relay_replies where provider_message_id = 'SMkyle2') = 'split',
     'split: outcome recorded with the split';
+  assert (select message_id from public.relay_replies where provider_message_id = 'SMkyle2') = r.reply_message_id,
+    'split: row links the reply';
   assert exists (
     select 1 from public.ticket_messages
     where ticket_id = '00000000-0000-0000-0000-0000000000f1'::uuid
@@ -116,11 +165,15 @@ begin
 
   -- The same reply again, or a second #new for the same text, splits nothing.
   select count(*) into v_count from public.desk_split_text(
-    'SMkyle2', v_message, '00000000-0000-0000-0000-0000000000f1'::uuid, 'x', '2026-12-02 10:11Z');
+    'SMkyle2', '#new', '2026-12-02 10:11Z', v_message,
+    '00000000-0000-0000-0000-0000000000f1'::uuid, 'x', null, null, '2026-12-02 10:11Z');
   assert v_count = 0, 'split retry: expected nothing';
   select count(*) into v_count from public.desk_split_text(
-    'SMkyle3', v_message, '00000000-0000-0000-0000-0000000000f1'::uuid, 'x', '2026-12-02 10:12Z');
+    'SMkyle3', '#new', '2026-12-02 10:12Z', v_message,
+    '00000000-0000-0000-0000-0000000000f1'::uuid, 'x', null, null, '2026-12-02 10:12Z');
   assert v_count = 0, 'second split of the same text: expected nothing';
+  assert not exists (select 1 from public.relay_replies where provider_message_id = 'SMkyle3'),
+    'second split: no claim written';
   assert (select count(*) from public.tickets) = 2, 'split: exactly one new Ticket';
 end $$;
 
@@ -177,8 +230,7 @@ begin
 end $$;
 
 -- 3b. The split-off text opened its new Ticket: `#new` against that Ticket
---     finds nothing to move.
-insert into public.relay_replies (provider_message_id, body) values ('SMkyle4', '#new');
+--     finds nothing to move, and logs nothing.
 do $$
 declare
   v_message uuid;
@@ -191,10 +243,10 @@ begin
   assert (select opens_ticket from public.inbound_texts where provider_message_id = 'SMjoin1'),
     'split: the moved text opens its new Ticket';
   select count(*) into v_count from public.desk_split_text(
-    'SMkyle4', v_message, v_ticket, 'x', '2026-12-02 10:13Z');
+    'SMkyle4', '#new', '2026-12-02 10:13Z', v_message, v_ticket, 'x', null, null, '2026-12-02 10:13Z');
   assert v_count = 0, 'split of a split-off text from its new Ticket: expected nothing';
-  assert (select outcome from public.relay_replies where provider_message_id = 'SMkyle4') is null,
-    'split of a split-off text: reply not marked split';
+  assert not exists (select 1 from public.relay_replies where provider_message_id = 'SMkyle4'),
+    'split of a split-off text: no claim written';
   assert (select count(*) from public.tickets) = v_tickets, 'split again: no new Ticket';
 end $$;
 
@@ -319,6 +371,70 @@ begin
   assert v_count = 0, 'reply to a missing Ticket: no row';
 end $$;
 
+-- 10. The Notion sync's Done: the Ticket, its note and the task's Done
+--     marker in one call, fenced on the revision the sync read.
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f1'::uuid;
+  v_revision timestamptz;
+  r record;
+  v_count int;
+begin
+  update public.tickets set status = 'open', done_at = null where id = v_ticket;
+  insert into public.ticket_notion_tasks (ticket_id, organization_id, notion_task_id, notion_status)
+  values (v_ticket, '00000000-0000-0000-0000-00000000c001', 'notion-task-1', 'To do');
+  select updated_at into v_revision from public.tickets where id = v_ticket;
+
+  -- A stale revision (the Ticket changed since the read) does nothing.
+  select count(*) into v_count from public.desk_complete_ticket_from_notion(
+    v_ticket, v_revision - interval '1 second', '2026-12-02 12:00Z', 'Status changed from Open to Done.');
+  assert v_count = 0, 'notion done, stale revision: no row';
+  assert (select status from public.tickets where id = v_ticket) = 'open', 'notion done, stale: still open';
+  assert (select notion_status from public.ticket_notion_tasks where ticket_id = v_ticket) = 'To do',
+    'notion done, stale: marker unchanged';
+
+  select * into r from public.desk_complete_ticket_from_notion(
+    v_ticket, v_revision, '2026-12-02 12:00Z', 'Status changed from Open to Done.');
+  assert r.previous_status = 'open', 'notion done: previous status';
+  assert (select status from public.tickets where id = v_ticket) = 'done', 'notion done: Ticket is Done';
+  assert (select done_at from public.tickets where id = v_ticket) = '2026-12-02 12:00Z',
+    'notion done: done_at';
+  assert (select notion_status from public.ticket_notion_tasks where ticket_id = v_ticket) = 'Done',
+    'notion done: task marker written with the Done';
+  assert exists (
+    select 1 from public.ticket_messages
+    where ticket_id = v_ticket and is_system and visibility = 'public'
+      and body = 'Status changed from Open to Done.'
+  ), 'notion done: status note';
+
+  -- Kept for the next blocks: each runs in its own transaction, so the
+  -- reply below gets a new updated_at.
+  perform set_config('desk_test.revision', v_revision::text, false);
+end $$;
+
+-- A client reply after the Done (its own transaction) reopens it...
+do $$
+begin
+  perform public.desk_post_ticket_reply(
+    '00000000-0000-0000-0000-0000000000f1'::uuid, null, 'public', 'portal', 'one more thing', null,
+    '2026-12-02 12:01Z', true);
+  assert (select status from public.tickets where id = '00000000-0000-0000-0000-0000000000f1'::uuid) = 'open',
+    'reply after Done: reopened';
+end $$;
+
+-- ...and the same fence can't finish it again.
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f1'::uuid;
+  v_count int;
+begin
+  select count(*) into v_count from public.desk_complete_ticket_from_notion(
+    v_ticket, current_setting('desk_test.revision')::timestamptz, '2026-12-02 12:02Z',
+    'Status changed from Open to Done.');
+  assert v_count = 0, 'notion done replayed after a reopen: no row';
+  assert (select status from public.tickets where id = v_ticket) = 'open', 'replayed Done: still open';
+end $$;
+
 reset role;
 
 -- 5. Grants: the signed-in role reads phones and Notion links (RLS picks
@@ -341,14 +457,23 @@ begin
     'public.desk_append_client_text(text, text, timestamptz, uuid, text)', 'execute'),
     'authenticated cannot append client texts';
   assert not has_function_privilege('authenticated',
-    'public.desk_split_text(text, uuid, uuid, text, timestamptz)', 'execute'),
+    'public.desk_split_text(text, text, timestamptz, uuid, uuid, text, uuid, text, timestamptz)', 'execute'),
     'authenticated cannot split';
   assert not has_function_privilege('anon',
     'public.desk_assign_unmatched_texts(uuid, uuid, text, jsonb, timestamptz)', 'execute'),
     'anon cannot assign';
   assert has_function_privilege('service_role',
-    'public.desk_post_relay_reply(text, uuid, uuid, text, timestamptz)', 'execute'),
+    'public.desk_post_relay_reply(text, text, timestamptz, uuid, uuid, text, timestamptz)', 'execute'),
     'service_role can post relay replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_post_relay_reply(text, text, timestamptz, uuid, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot post relay replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_complete_ticket_from_notion(uuid, timestamptz, timestamptz, text)', 'execute'),
+    'authenticated cannot complete tickets from Notion';
+  assert has_function_privilege('service_role',
+    'public.desk_complete_ticket_from_notion(uuid, timestamptz, timestamptz, text)', 'execute'),
+    'service_role can complete tickets from Notion';
   assert not has_function_privilege('authenticated',
     'public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text)', 'execute'),
     'authenticated cannot open text tickets';

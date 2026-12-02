@@ -3,6 +3,7 @@ import path from "node:path";
 import { generateText, Output } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
+import { errorSummary } from "@/lib/safeError";
 import {
   billingTypeLabels,
   isTicketCategory,
@@ -109,7 +110,7 @@ export function readTriageGuidelines(): string {
       "utf8",
     );
   } catch (error) {
-    console.error("Failed to read ticket-triage.md:", error);
+    console.error("[ticket-triage] read guidelines failed:", errorSummary(error));
     return "";
   }
 }
@@ -321,7 +322,13 @@ export async function triageTicket(
       !isTicketPriority(output.suggested_priority) ||
       !isTicketCategory(output.suggested_category)
     ) {
-      console.error("Ticket triage returned invalid enum values:", output);
+      // Content-free: the output holds the client's words. Log which fields
+      // were invalid, never their values.
+      const invalidFields = [
+        isTicketPriority(output.suggested_priority) ? null : "suggested_priority",
+        isTicketCategory(output.suggested_category) ? null : "suggested_category",
+      ].filter((field): field is string => field !== null);
+      console.error("[ticket-triage] invalid enum values:", { fields: invalidFields });
       return null;
     }
 
@@ -340,7 +347,8 @@ export async function triageTicket(
         .map((question) => question.slice(0, 300)),
     };
   } catch (error) {
-    console.error("Ticket triage failed:", error);
+    // A provider error can echo the prompt; log only its summary.
+    console.error("[ticket-triage] triage failed:", errorSummary(error));
     return null;
   }
 }

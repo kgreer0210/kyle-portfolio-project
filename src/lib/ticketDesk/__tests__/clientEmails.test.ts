@@ -1,0 +1,123 @@
+import { describe, expect, it } from "vitest";
+import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
+
+const janePhone = "+14785550101";
+const kyle = { id: "admin-1", email: testAdminEmail };
+
+/** A client created contact-only: a primary contact email, no portal invite. */
+function setup(primaryContactEmail = "jane@acme.com", memberEmails: string[] = []) {
+  const world = createTestDesk();
+  world.store.addOrganization({
+    id: "org-1",
+    name: "Acme",
+    billingType: "monthly_plan",
+    memberEmails,
+    primaryContactEmail,
+  });
+  world.store.addContactPhone({ organizationId: "org-1", contactName: "Jane Doe", phoneE164: janePhone });
+  return world;
+}
+
+async function textTicket(world: ReturnType<typeof setup>) {
+  const opened = await world.desk.receiveClientText({
+    from: janePhone,
+    body: "can you swap the hero image?",
+    providerMessageId: "SMin1",
+    mediaCount: 0,
+  });
+  if (opened.status !== "opened") throw new Error(opened.status);
+  await opened.followUp();
+  return opened.ticket;
+}
+
+function clientTexts(world: ReturnType<typeof setup>) {
+  return world.sms.sent.filter((message) => message.to !== testKylePhone);
+}
+
+describe("ticket desk: email fallback for a client with no portal members", () => {
+  it("emails Kyle's reply to the primary contact when the text is suppressed", async () => {
+    const world = setup();
+    const ticket = await textTicket(world);
+    await world.store.recordTextKeywordConsent({
+      phoneE164: janePhone,
+      consent: false,
+      keyword: "STOP",
+      occurredAt: "2026-12-02T15:30:00.000Z",
+    });
+
+    await world.desk.recordKyleReply({
+      ticketId: ticket.id,
+      author: kyle,
+      body: "Swapped it",
+      channel: "portal",
+      visibility: "public",
+    });
+
+    expect(world.mailer.sentOf("reply")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"], body: "Swapped it" }),
+    ]);
+  });
+
+  it("emails Kyle's Relay reply to the primary contact when the text fails", async () => {
+    const world = setup();
+    await textTicket(world);
+    world.sms.failing = true;
+
+    const result = await world.desk.receiveRelayReply({ body: "On it", providerMessageId: "SMkyle1" });
+
+    expect(result).toMatchObject({ status: "relayed" });
+    expect(world.mailer.sentOf("reply")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"], body: "On it" }),
+    ]);
+  });
+
+  it("emails the Done notice to the primary contact when the text isn't sent", async () => {
+    const world = setup();
+    const ticket = await textTicket(world);
+    world.sms.disabled = true;
+
+    await world.desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: kyle.id });
+
+    expect(clientTexts(world)).toHaveLength(1); // only the acknowledgement
+    expect(world.mailer.sentOf("done")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"] }),
+    ]);
+  });
+
+  it("emails the Done notice for a Portal Ticket to members and the primary contact, once each", async () => {
+    const world = setup("Jane@Acme.com", ["jane@acme.com", "bob@acme.com"]);
+    const ticket = world.store.seedTicket({ organizationId: "org-1", channel: "portal" });
+
+    await world.desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: kyle.id });
+
+    expect(world.mailer.sentOf("done")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com", "bob@acme.com"] }),
+    ]);
+  });
+
+  it("never emails a reply back to its author, whatever the case of the address", async () => {
+    const world = setup("Kyle@KYGRSolutions.com", ["jane@acme.com"]);
+    const ticket = world.store.seedTicket({ organizationId: "org-1", channel: "portal" });
+
+    await world.desk.recordKyleReply({
+      ticketId: ticket.id,
+      author: kyle,
+      body: "On it",
+      channel: "portal",
+      visibility: "public",
+    });
+
+    expect(world.mailer.sentOf("reply")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"] }),
+    ]);
+  });
+
+  it("sends nothing to a client with no primary contact email and no members", async () => {
+    const world = setup("");
+    const ticket = world.store.seedTicket({ organizationId: "org-1", channel: "portal" });
+
+    await world.desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: kyle.id });
+
+    expect(world.mailer.sent).toEqual([]);
+  });
+});

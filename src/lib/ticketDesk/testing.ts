@@ -7,6 +7,7 @@
  * Later tickets extend these fakes (contacts and numbers, Relay alert log,
  * Notion links) rather than writing their own.
  */
+import { dedupeEmails } from "@/lib/emailAddresses";
 import { createTicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   AttachFilesInput,
@@ -44,6 +45,8 @@ export interface FakeOrganization {
   name: string;
   billingType?: BillingType | null;
   memberEmails?: string[];
+  /** Client setup's primary contact email; a client need not be invited. */
+  primaryContactEmail?: string | null;
   /** The organization's Notion Client page ID (admin-only). */
   notionClientPageId?: string | null;
 }
@@ -74,8 +77,9 @@ export interface InMemoryTicketStore extends TicketStore {
   >;
   /**
    * Make the next text intake (opening a Ticket, a keyword, an Unmatched
-   * text) fail after its claim is written, as an interrupted transaction
-   * would: the whole write rolls back and the call throws.
+   * text, or a Relay reply's log row) fail after its claim is written, as
+   * an interrupted transaction would: the whole write rolls back and the
+   * call throws.
    */
   interruptNextIntake: boolean;
   /** Seed a keyword row in `sms_consents`, as an earlier STOP or START would. */
@@ -158,6 +162,27 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     }
     inboundTexts.push({ ...claim, ticketId: null, messageId: null, opensTicket });
     return true;
+  }
+
+  /**
+   * Log a Relay reply inside a fake transaction: false when its provider
+   * message ID is already logged; with `interruptNextIntake`, nothing is
+   * written and the call throws. Returns the new log row.
+   */
+  function claimRelayInTransaction(
+    claim: RelayReplyClaim,
+    outcome: Partial<RelayReplyOutcome>,
+  ): InMemoryTicketStore["relayReplies"][number] | null {
+    if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+      return null;
+    }
+    if (store.interruptNextIntake) {
+      store.interruptNextIntake = false;
+      throw new Error("Relay reply interrupted");
+    }
+    const row = { ...claim, ...outcome };
+    relayReplies.push(row);
+    return row;
   }
 
   function organizationName(organizationId: string) {
@@ -295,8 +320,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return true;
     },
 
-    async listOrganizationMemberEmails(organizationId) {
-      return [...(organizations.get(organizationId)?.memberEmails ?? [])];
+    async listClientEmails(organizationId) {
+      const organization = organizations.get(organizationId);
+      return dedupeEmails([
+        ...(organization?.memberEmails ?? []),
+        ...(organization?.primaryContactEmail ? [organization.primaryContactEmail] : []),
+      ]);
     },
 
     async findContactByPhone(phoneE164): Promise<TextContact | null> {
@@ -441,6 +470,26 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return true;
     },
 
+    async completeTicketFromNotion({ ticketId, expectedRevision, at, note }) {
+      // One transaction, like desk_complete_ticket_from_notion.
+      const ticket = tickets.get(ticketId);
+      if (!ticket || ticket.revision !== expectedRevision || ticket.status === "done") return null;
+      patchTicket(ticketId, { status: "done", doneAt: at, lastActivityAt: at });
+      insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId: null,
+        visibility: "public",
+        channel: ticket.channel,
+        body: note,
+        isSystem: true,
+        createdAt: at,
+      });
+      const task = notionTasks.get(ticketId);
+      if (task) notionTasks.set(ticketId, { ...task, status: "Done" });
+      return { previousStatus: ticket.status };
+    },
+
     async listNotionTasksForUnfinishedTickets() {
       return [...notionTasks.values()]
         .filter((task) => tickets.get(task.ticketId)?.status !== "done")
@@ -486,16 +535,16 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return { messageId: message.id, body: message.body, fromNumber: latest.fromNumber };
     },
 
-    async splitText({ relayProviderMessageId, messageId, fromTicketId, title, at }) {
+    async splitText({ claim, messageId, fromTicketId, title, reply, at }) {
       // One transaction, like desk_split_text: all or nothing.
-      const reply = relayReplies.find((entry) => entry.providerMessageId === relayProviderMessageId);
-      if (!reply || reply.outcome || reply.messageId) return null;
       const from = tickets.get(fromTicketId);
       const inbound = inboundTexts.find(
         (entry) => entry.messageId === messageId && entry.ticketId === fromTicketId && !entry.opensTicket,
       );
       const message = messages.find((entry) => entry.id === messageId && entry.ticketId === fromTicketId);
       if (!from || !inbound || !message) return null;
+      const row = claimRelayInTransaction(claim, { outcome: "split", reason: null });
+      if (!row) return null;
 
       const ticket = insertTicket({
         organizationId: from.organizationId,
@@ -524,16 +573,28 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         });
       note(from.id, `Split into #${ticket.number}.`);
       note(ticket.id, `Split from #${from.number}.`);
-      Object.assign(reply, { outcome: "split", ticketId: ticket.id });
-      return { ticketId: ticket.id };
+      const replyMessage = reply
+        ? insertMessage({
+            ticketId: ticket.id,
+            organizationId: from.organizationId,
+            authorId: reply.authorId,
+            visibility: "public",
+            channel: "text",
+            body: reply.body,
+            isSystem: false,
+            createdAt: at,
+          })
+        : null;
+      Object.assign(row, { ticketId: ticket.id, messageId: replyMessage?.id ?? null });
+      return { ticketId: ticket.id, replyMessageId: replyMessage?.id ?? null };
     },
 
-    async postRelayReplyMessage({ providerMessageId, ticketId, authorId, body, at }) {
+    async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
       // One transaction, like desk_post_relay_reply.
-      const reply = relayReplies.find((entry) => entry.providerMessageId === providerMessageId);
-      if (!reply || reply.messageId) return null;
       const ticket = tickets.get(ticketId);
       if (!ticket) throw new Error(`No ticket ${ticketId}`);
+      const row = claimRelayInTransaction(claim, { outcome: "relayed", reason: null, ticketId });
+      if (!row) return null;
       const message = insertMessage({
         ticketId,
         organizationId: ticket.organizationId,
@@ -544,34 +605,13 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         isSystem: false,
         createdAt: at,
       });
-      Object.assign(reply, {
-        messageId: message.id,
-        ticketId: reply.ticketId ?? ticketId,
-        outcome: reply.outcome ?? "relayed",
-      });
+      row.messageId = message.id;
       patchTicket(ticketId, { lastActivityAt: at });
       return message.id;
     },
 
-    async claimRelayReply(claim) {
-      if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return false;
-      }
-      relayReplies.push({ ...claim });
-      return true;
-    },
-
-    async finishRelayReply(providerMessageId, outcome) {
-      const entry = relayReplies.find((reply) => reply.providerMessageId === providerMessageId);
-      if (entry) Object.assign(entry, outcome);
-    },
-
-    async releaseRelayReply(providerMessageId) {
-      // A reply that already posted or split keeps its claim.
-      const index = relayReplies.findIndex(
-        (reply) => reply.providerMessageId === providerMessageId && !reply.outcome && !reply.messageId,
-      );
-      if (index >= 0) relayReplies.splice(index, 1);
+    async recordRelayReply(claim, outcome) {
+      return claimRelayInTransaction(claim, outcome) !== null;
     },
 
     async recordUnmatchedText(input) {

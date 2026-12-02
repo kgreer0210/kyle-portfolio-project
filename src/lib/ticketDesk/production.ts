@@ -5,7 +5,7 @@
  */
 import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import {
-  listOrganizationMemberEmails,
+  listClientContactEmails,
   sendTicketDoneEmail,
   sendTicketReplyEmail,
 } from "@/lib/crm-notifications";
@@ -211,8 +211,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return Boolean(data);
     },
 
-    listOrganizationMemberEmails(organizationId) {
-      return listOrganizationMemberEmails(organizationId);
+    listClientEmails(organizationId) {
+      return listClientContactEmails(organizationId);
     },
 
     async findContactByPhone(phoneE164): Promise<TextContact | null> {
@@ -455,22 +455,28 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return { messageId: message.id, body: message.body, fromNumber: data.from_number as string };
     },
 
-    async splitText({ relayProviderMessageId, messageId, fromTicketId, title, at }) {
+    async splitText({ claim, messageId, fromTicketId, title, reply, at }) {
       const { data, error } = await supabase.rpc("desk_split_text", {
-        p_relay_provider_message_id: relayProviderMessageId,
+        p_relay_provider_message_id: claim.providerMessageId,
+        p_reply_text: claim.body,
+        p_received_at: claim.receivedAt,
         p_message_id: messageId,
         p_from_ticket_id: fromTicketId,
         p_title: title,
+        p_author_id: reply?.authorId ?? null,
+        p_reply_body: reply?.body ?? null,
         p_at: at,
       });
       if (error) throw safeOperationError("split text", error);
-      const row = ((data ?? []) as Array<{ ticket_id: string }>)[0];
-      return row ? { ticketId: row.ticket_id } : null;
+      const row = ((data ?? []) as Array<{ ticket_id: string; reply_message_id: string | null }>)[0];
+      return row ? { ticketId: row.ticket_id, replyMessageId: row.reply_message_id ?? null } : null;
     },
 
-    async postRelayReplyMessage({ providerMessageId, ticketId, authorId, body, at }) {
+    async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
       const { data, error } = await supabase.rpc("desk_post_relay_reply", {
-        p_provider_message_id: providerMessageId,
+        p_provider_message_id: claim.providerMessageId,
+        p_reply_text: claim.body,
+        p_received_at: claim.receivedAt,
         p_ticket_id: ticketId,
         p_author_id: authorId,
         p_body: body,
@@ -480,41 +486,22 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data as string | null) ?? null;
     },
 
-    async claimRelayReply(claim) {
+    async recordRelayReply(claim, outcome) {
+      // The claim and its outcome in one insert: never a bare claim.
       const { error } = await supabase.from("relay_replies").insert({
         provider_message_id: claim.providerMessageId,
         body: claim.body,
         received_at: claim.receivedAt,
+        outcome: outcome.outcome,
+        reason: outcome.reason,
+        ticket_id: outcome.ticketId,
+        message_id: outcome.messageId,
+        unmatched_text_id: outcome.unmatchedTextId ?? null,
       });
       if (!error) return true;
       // Unique violation on provider_message_id: a retried webhook.
       if (error.code === "23505") return false;
-      throw safeOperationError("claimRelayReply", error);
-    },
-
-    async finishRelayReply(providerMessageId, outcome) {
-      const { error } = await supabase
-        .from("relay_replies")
-        .update({
-          outcome: outcome.outcome,
-          reason: outcome.reason,
-          ticket_id: outcome.ticketId,
-          message_id: outcome.messageId,
-          unmatched_text_id: outcome.unmatchedTextId ?? null,
-        })
-        .eq("provider_message_id", providerMessageId);
-      if (error) throw safeOperationError("finishRelayReply", error);
-    },
-
-    async releaseRelayReply(providerMessageId) {
-      // A reply that already posted or split keeps its claim.
-      const { error } = await supabase
-        .from("relay_replies")
-        .delete()
-        .eq("provider_message_id", providerMessageId)
-        .is("outcome", null)
-        .is("message_id", null);
-      if (error) throw safeOperationError("releaseRelayReply", error);
+      throw safeOperationError("record relay reply", error);
     },
 
     async recordUnmatchedText(input) {
@@ -607,6 +594,18 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       const { data, error } = await query.select("ticket_id").maybeSingle();
       if (error) throw safeOperationError("setTicketNotionTaskStatus", error);
       return Boolean(data);
+    },
+
+    async completeTicketFromNotion({ ticketId, expectedRevision, at, note }) {
+      const { data, error } = await supabase.rpc("desk_complete_ticket_from_notion", {
+        p_ticket_id: ticketId,
+        p_expected_revision: expectedRevision,
+        p_at: at,
+        p_note: note,
+      });
+      if (error) throw safeOperationError("complete ticket from notion", error);
+      const row = ((data ?? []) as Array<{ previous_status: TicketStatus }>)[0];
+      return row ? { previousStatus: row.previous_status } : null;
     },
 
     async listNotionTasksForUnfinishedTickets() {

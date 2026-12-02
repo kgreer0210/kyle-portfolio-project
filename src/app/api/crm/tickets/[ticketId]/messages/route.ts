@@ -62,23 +62,36 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     const author = { id: context.user.id, email: context.profile.email };
 
-    if (isAdmin) {
-      await desk.recordKyleReply({
-        ticketId: ticket.id,
-        author,
-        body,
-        visibility: requestedVisibility === "internal" ? "internal" : "public",
-        channel: "portal",
-        files,
-      });
-    } else {
-      await desk.recordClientReply({
-        ticketId: ticket.id,
-        author,
-        body,
-        channel: "portal",
-        files,
-      });
+    const reply = {
+      ticketId: ticket.id,
+      author,
+      body,
+      channel: "portal" as const,
+      files,
+    };
+    const result = isAdmin
+      ? await desk.recordKyleReply({
+          ...reply,
+          visibility: requestedVisibility === "internal" ? "internal" : "public",
+        })
+      : await desk.recordClientReply(reply);
+
+    if (result.status === "invalid_attachments") {
+      return jsonError(result.error);
+    }
+    if (result.status === "not_found") {
+      return jsonError("Ticket not found.", 404);
+    }
+    if (result.status === "posted" && result.attachmentsFailed) {
+      // The reply itself was saved and sent; only the files are missing.
+      return NextResponse.json(
+        {
+          ok: true,
+          attachmentError:
+            "Your reply was sent, but the attachments didn't upload. Please attach them again in a new reply.",
+        },
+        { status: 201 },
+      );
     }
 
     return NextResponse.json({ ok: true }, { status: 201 });

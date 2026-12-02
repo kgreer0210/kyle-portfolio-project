@@ -6,6 +6,7 @@ const world = vi.hoisted(() => ({
   membership: { organization_id: "org-1" } as { organization_id: string } | null,
   tickets: new Map<string, { id: string; organizationId: string }>(),
   replies: [] as string[],
+  result: { status: "posted", messageId: "m1", attachmentsFailed: false } as Record<string, unknown>,
 }));
 
 vi.mock("@/lib/api-auth", () => ({
@@ -23,11 +24,11 @@ vi.mock("@/lib/ticketDesk/production", () => ({
     getTicket: async (id: string) => world.tickets.get(id) ?? null,
     recordClientReply: async ({ ticketId }: { ticketId: string }) => {
       world.replies.push(ticketId);
-      return { status: "posted", messageId: "m1" };
+      return world.result;
     },
     recordKyleReply: async ({ ticketId }: { ticketId: string }) => {
       world.replies.push(ticketId);
-      return { status: "posted", messageId: "m1" };
+      return world.result;
     },
   }),
 }));
@@ -52,6 +53,7 @@ describe("portal ticket replies", () => {
     world.role = "client";
     world.membership = { organization_id: "org-1" };
     world.replies.length = 0;
+    world.result = { status: "posted", messageId: "m1", attachmentsFailed: false };
     world.tickets.clear();
     world.tickets.set(OWN, { id: OWN, organizationId: "org-1" });
     world.tickets.set(OTHER, { id: OTHER, organizationId: "org-2" });
@@ -85,5 +87,19 @@ describe("portal ticket replies", () => {
     world.role = "admin";
     world.membership = null;
     expect((await reply(OTHER)).status).toBe(201);
+  });
+
+  it("says the reply was sent when only its attachments failed", async () => {
+    world.result = { status: "posted", messageId: "m1", attachmentsFailed: true };
+    const response = await reply(OWN);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ ok: true, attachmentError: expect.stringMatching(/reply was sent/) });
+  });
+
+  it("refuses attachments the desk rejected before saving anything", async () => {
+    world.result = { status: "invalid_attachments", error: "You can attach up to 5 files." };
+    const response = await reply(OWN);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "You can attach up to 5 files." });
   });
 });

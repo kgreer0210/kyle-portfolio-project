@@ -138,3 +138,62 @@ revoke execute on function public.desk_post_ticket_reply(
 grant execute on function public.desk_post_ticket_reply(
   uuid, uuid, public.ticket_message_visibility, public.ticket_channel, text, text, timestamptz, boolean
 ) to service_role;
+
+-- The Notion sync found a Ticket's task Done: set the Ticket to Done, add
+-- its status note, and record the task as Done (ticket_notion_tasks), in one
+-- transaction fenced on the Ticket's updated_at as the sync read it. A
+-- Ticket that changed since (a client reply, say) is left alone: no row.
+-- Because the task marker commits with the Done, a client reply that lands
+-- after it (while the Done notice is still going out) reopens the Ticket
+-- and sets the marker back to 'To do', and nothing from this run can
+-- overwrite that. Returns the Ticket's state before the Done.
+create or replace function public.desk_complete_ticket_from_notion(
+  p_ticket_id uuid,
+  p_expected_revision timestamptz,
+  p_at timestamptz,
+  p_note text
+)
+returns table (previous_status public.ticket_status)
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+#variable_conflict use_column
+declare
+  v_status public.ticket_status;
+  v_organization_id uuid;
+  v_channel public.ticket_channel;
+begin
+  select t.status, t.organization_id, t.channel
+  into v_status, v_organization_id, v_channel
+  from public.tickets t
+  where t.id = p_ticket_id
+    and t.updated_at = p_expected_revision
+  for update;
+  if not found or v_status = 'done' then
+    return;
+  end if;
+
+  update public.tickets t
+  set status = 'done',
+      done_at = p_at,
+      last_activity_at = p_at
+  where t.id = p_ticket_id;
+
+  insert into public.ticket_messages
+    (ticket_id, organization_id, author_id, visibility, channel, body, is_system, created_at)
+  values
+    (p_ticket_id, v_organization_id, null, 'public', v_channel, p_note, true, p_at);
+
+  update public.ticket_notion_tasks n
+  set notion_status = 'Done'
+  where n.ticket_id = p_ticket_id;
+
+  return query select v_status;
+end;
+$$;
+
+revoke execute on function public.desk_complete_ticket_from_notion(uuid, timestamptz, timestamptz, text)
+  from public, anon, authenticated;
+grant execute on function public.desk_complete_ticket_from_notion(uuid, timestamptz, timestamptz, text)
+  to service_role;

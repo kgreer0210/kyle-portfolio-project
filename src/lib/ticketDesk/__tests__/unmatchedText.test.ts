@@ -305,6 +305,26 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.sms.sent).toHaveLength(textsBefore);
   });
 
+  it("logs IGNORE once when the log write is interrupted and the webhook replayed", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "Buy cheap followers");
+    const reply = kyleText("IGNORE");
+
+    world.store.interruptNextIntake = true;
+    await expect(world.desk.receiveRelayReply(reply)).rejects.toThrow();
+    expect(world.store.relayReplies).toEqual([]);
+
+    const retry = await world.desk.receiveRelayReply(reply);
+    const again = await world.desk.receiveRelayReply(reply);
+
+    expect(retry).toEqual({ status: "ignored", unmatchedTextId: unmatched.id });
+    expect(again).toEqual({ status: "duplicate" });
+    expect(world.store.unmatchedTexts[0].outcome).toBe("ignored");
+    expect(world.store.relayReplies).toEqual([
+      expect.objectContaining({ outcome: "ignored", unmatchedTextId: unmatched.id }),
+    ]);
+  });
+
   it("rejects any other reply to an [unknown] alert, so nothing reaches the stranger", async () => {
     const world = setup();
     await receiveUnmatched(world, "Is this Kyle?");

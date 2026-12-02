@@ -4,7 +4,7 @@
  * input and hand the event here. It depends only on its ports, so tests
  * drive it with the in-memory fakes in `testing.ts`.
  */
-import { ticketStatusLabels } from "@/lib/crm";
+import { ticketStatusLabels, validateAttachmentSelection } from "@/lib/crm";
 import {
   LEGAL_CONTACT_EMAIL,
   LEGAL_ENTITY_NAME,
@@ -14,6 +14,7 @@ import type {
   DeskEmail,
   DeskPorts,
   DeskTicket,
+  RelayReplyClaim,
   RelayReplyRejection,
   SmsGateway,
   TextContact,
@@ -99,9 +100,19 @@ export interface KyleReplyInput extends ReplyInput {
 }
 
 export type ReplyResult =
-  | { status: "posted"; messageId: string }
+  | {
+      status: "posted";
+      messageId: string;
+      /**
+       * The reply was saved and its follow-up ran, but uploading its
+       * attachments failed. The failure is logged without content.
+       */
+      attachmentsFailed: boolean;
+    }
   | { status: "duplicate"; messageId: string }
-  | { status: "not_found" };
+  | { status: "not_found" }
+  /** The attachments break the per-reply limits; nothing was saved. */
+  | { status: "invalid_attachments"; error: string };
 
 export interface SetTicketStateInput {
   ticketId: string;
@@ -561,8 +572,9 @@ export function createTicketDesk(ports: DeskPorts) {
   /** Email a public message to the client contacts, never its author. */
   async function emailClientContacts(ticket: DeskTicket, author: DeskAuthor, body: string) {
     if (!messagesClient(ticket.channel)) return;
-    const clientEmails = await store.listOrganizationMemberEmails(ticket.organizationId);
-    const to = [...new Set(clientEmails)].filter((email) => email !== author.email);
+    const clientEmails = await store.listClientEmails(ticket.organizationId);
+    const authorEmail = author.email.trim().toLowerCase();
+    const to = clientEmails.filter((email) => email.trim().toLowerCase() !== authorEmail);
     await send({ kind: "reply", to, ticket, authorEmail: author.email, body });
   }
 
@@ -595,6 +607,12 @@ export function createTicketDesk(ports: DeskPorts) {
     const ticket = await store.getTicket(input.ticketId);
     if (!ticket) return { status: "not_found" };
 
+    // Checked before anything commits: a reply is never saved with files
+    // that were always going to be refused.
+    const files = input.files ?? [];
+    const attachmentError = validateAttachmentSelection(files);
+    if (attachmentError) return { status: "invalid_attachments", error: attachmentError };
+
     // The message, last activity and any reopen commit together, with the
     // reopen decided from the Ticket's state at write time: a Done the
     // Notion sync committed after the read above still reopens.
@@ -612,15 +630,24 @@ export function createTicketDesk(ports: DeskPorts) {
     const message = { id: posted.messageId };
     if (posted.duplicate) return { status: "duplicate", messageId: message.id };
 
-    if (input.files && input.files.length > 0) {
-      await store.attachFiles({
-        ticketId: ticket.id,
-        organizationId: ticket.organizationId,
-        uploadedBy: input.author.id,
-        visibility,
-        files: input.files,
-        messageId: message.id,
-      });
+    // The reply is committed: a failed upload must not skip the reopen's
+    // Notion reset, Kyle's Relay alert or delivery. It is logged and
+    // reported for the attachments alone.
+    let attachmentsFailed = false;
+    if (files.length > 0) {
+      try {
+        await store.attachFiles({
+          ticketId: ticket.id,
+          organizationId: ticket.organizationId,
+          uploadedBy: input.author.id,
+          visibility,
+          files,
+          messageId: message.id,
+        });
+      } catch (error) {
+        attachmentsFailed = true;
+        logFailure("reply attachments upload failed")(error);
+      }
     }
 
     if (posted.reopened && posted.previousStatus === "done") {
@@ -638,7 +665,7 @@ export function createTicketDesk(ports: DeskPorts) {
       }
     }
 
-    return { status: "posted", messageId: message.id };
+    return { status: "posted", messageId: message.id, attachmentsFailed };
   }
 
   /**
@@ -735,18 +762,18 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * Post Kyle's Relay reply on a Ticket and deliver it. The post commits
    * with the reply's log row (`postRelayReplyMessage`), so a retried webhook
-   * never posts twice; delivery after that is logged on failure, never
-   * thrown, because the reply is already saved. Returns null if this reply
-   * already posted.
+   * never posts twice and an interrupted one leaves nothing; delivery after
+   * that is logged on failure, never thrown, because the reply is already
+   * saved. Returns null if this reply was already logged.
    */
   async function postRelayReply(
     ticket: DeskTicket,
     author: DeskAuthor,
     body: string,
-    providerMessageId: string,
+    claim: RelayReplyClaim,
   ): Promise<string | null> {
     const messageId = await store.postRelayReplyMessage({
-      providerMessageId,
+      claim,
       ticketId: ticket.id,
       authorId: author.id,
       body,
@@ -759,48 +786,43 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * `#new`: split the latest Business-number text that joined `from` (any
-   * Channel) into its own Text Ticket. The split commits with the reply's
-   * log row, so it happens once. The new Ticket's triage runs after the
-   * response and before Kyle's alert about it, so the alert carries its
-   * flags.
+   * Channel) into its own Text Ticket. The split, Kyle's reply on the new
+   * Ticket (if he wrote one) and the reply's log row commit together, so it
+   * happens once and an interrupted request leaves nothing. Delivery after
+   * that is logged on failure, never thrown. The new Ticket's triage runs
+   * after the response and before Kyle's alert about it, so the alert
+   * carries its flags.
    */
   async function splitLatestText(
     from: DeskTicket,
     author: DeskAuthor,
     body: string,
-    providerMessageId: string,
+    claim: RelayReplyClaim,
   ): Promise<RoutedReply> {
     const latest = await store.findLatestJoinedText(from.id);
     if (!latest) return { status: "rejected", reason: "nothing_to_split", ticketId: from.id };
 
     const split = await store.splitText({
-      relayProviderMessageId: providerMessageId,
+      claim,
       messageId: latest.messageId,
       fromTicketId: from.id,
       title: textTicketTitle(latest.body),
+      reply: body ? { authorId: author.id, body } : null,
       at: nowIso(),
     });
     if (!split) return { status: "rejected", reason: "nothing_to_split", ticketId: from.id };
     const ticket = await store.getTicket(split.ticketId);
     if (!ticket) throw new Error("Split Ticket not found after commit.");
 
-    let messageId: string | null = null;
-    if (body) {
-      // The split is committed: a failed reply is logged, never retried as a
-      // second split.
-      messageId = await postRelayReply(ticket, author, body, providerMessageId).catch(
-        (error: unknown) => {
-          logFailure("Relay reply after split failed")(error);
-          return null;
-        },
-      );
+    if (split.replyMessageId) {
+      await deliverKyleReply(ticket, author, body).catch(logFailure("Relay reply delivery failed"));
     }
 
     return {
       status: "split",
       ticket,
       from,
-      messageId,
+      messageId: split.replyMessageId,
       followUp: async () => {
         const contact = await store.findContactByPhone(latest.fromNumber).catch(() => null);
         const billingType =
@@ -812,7 +834,8 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /** Route one of Kyle's texts to a Ticket and deliver it (ADR-0002). */
-  async function routeRelayReply(text: string, providerMessageId: string): Promise<RoutedReply> {
+  async function routeRelayReply(claim: RelayReplyClaim): Promise<RoutedReply> {
+    const text = claim.body;
     const route = parseRelayReply(text);
     const since = new Date(clock.now().getTime() - RELAY_REPLY_WINDOW_MS).toISOString();
 
@@ -845,9 +868,9 @@ export function createTicketDesk(ports: DeskPorts) {
     const author = await store.findAdminAuthor();
     if (!author) return { status: "rejected", reason: "no_admin_profile", ticketId: ticket.id };
 
-    if (route.kind === "new") return splitLatestText(ticket, author, route.body, providerMessageId);
+    if (route.kind === "new") return splitLatestText(ticket, author, route.body, claim);
 
-    const messageId = await postRelayReply(ticket, author, route.body, providerMessageId);
+    const messageId = await postRelayReply(ticket, author, route.body, claim);
     if (!messageId) return { status: "duplicate" };
     return { status: "relayed", ticket, messageId };
   }
@@ -895,6 +918,24 @@ export function createTicketDesk(ports: DeskPorts) {
     if (!unmatchedText) return { status: "duplicate" };
     await relayUnmatchedToKyle(unmatchedText);
     return { status: "unmatched", unmatchedText };
+  }
+
+  function statusNote(from: TicketStatus, to: TicketStatus): string {
+    return `Status changed from ${ticketStatusLabels[from]} to ${ticketStatusLabels[to]}.`;
+  }
+
+  /**
+   * The single Done notice: a text for a Text Ticket (emailed when the text
+   * can't be sent), otherwise an email to the client contacts. A Logged
+   * ticket is silent.
+   */
+  async function notifyClientDone(ticket: DeskTicket) {
+    if (!messagesClient(ticket.channel)) return;
+    const texted =
+      ticket.channel === "text" && (await textReplyToClient(ticket, doneText(ticket.number)));
+    if (texted) return;
+    const to = await store.listClientEmails(ticket.organizationId);
+    await send({ kind: "done", to, ticket: { ...ticket, status: "done" } });
   }
 
   async function resolvedOutcome(id: string): Promise<Exclude<UnmatchedTextOutcome, "pending">> {
@@ -993,63 +1034,45 @@ export function createTicketDesk(ports: DeskPorts) {
         return handled.status === "carrier_keyword" ? handled : { status: "duplicate" };
       }
 
-      const claimed = await store.claimRelayReply({
+      // Routing only reads (an IGNORE's dismissal is idempotent). The log
+      // row is written only together with the outcome: with the message or
+      // split it caused, or as one insert for a rejected or ignored reply.
+      // So an interrupted request leaves no claim behind and the provider's
+      // retry does the work, while a retry after a commit finds the row.
+      const claim: RelayReplyClaim = {
         providerMessageId: input.providerMessageId,
         body: input.body,
         receivedAt: nowIso(),
-      });
-      if (!claimed) return { status: "duplicate" };
-
-      let routed: RoutedReply;
-      try {
-        routed = await routeRelayReply(input.body, input.providerMessageId);
-      } catch (error) {
-        // Let the provider's retry try again rather than lose the reply. A
-        // reply that already posted or split keeps its claim (see the port).
-        await store
-          .releaseRelayReply(input.providerMessageId)
-          .catch(logFailure("Relay reply release failed"));
-        throw error;
-      }
+      };
+      const routed = await routeRelayReply(claim);
 
       if (routed.status === "duplicate") return routed;
 
       if (routed.status === "rejected") {
+        const recorded = await store.recordRelayReply(claim, {
+          outcome: "rejected",
+          reason: routed.reason,
+          ticketId: routed.ticketId,
+          messageId: null,
+          ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
+        });
+        if (!recorded) return { status: "duplicate" };
         console.warn(`[ticket-desk] Relay reply rejected: ${routed.reason}`);
-        await store
-          .finishRelayReply(input.providerMessageId, {
-            outcome: "rejected",
-            reason: routed.reason,
-            ticketId: routed.ticketId,
-            messageId: null,
-            ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
-          })
-          .catch(logFailure("Relay reply log failed"));
         await noticeToKyle(relayRejectionNotices[routed.reason]);
         return { status: "rejected", reason: routed.reason };
       }
 
       if (routed.status === "ignored") {
-        await store
-          .finishRelayReply(input.providerMessageId, {
-            outcome: "ignored",
-            reason: null,
-            ticketId: null,
-            messageId: null,
-            unmatchedTextId: routed.unmatchedTextId,
-          })
-          .catch(logFailure("Relay reply log failed"));
-        return routed;
+        const recorded = await store.recordRelayReply(claim, {
+          outcome: "ignored",
+          reason: null,
+          ticketId: null,
+          messageId: null,
+          unmatchedTextId: routed.unmatchedTextId,
+        });
+        return recorded ? routed : { status: "duplicate" };
       }
 
-      await store
-        .finishRelayReply(input.providerMessageId, {
-          outcome: routed.status,
-          reason: null,
-          ticketId: routed.ticket.id,
-          messageId: routed.messageId,
-        })
-        .catch(logFailure("Relay reply log failed"));
       return routed;
     },
 
@@ -1224,21 +1247,12 @@ export function createTicketDesk(ports: DeskPorts) {
           visibility: "public",
           channel: ticket.channel,
           isSystem: true,
-          body: `Status changed from ${ticketStatusLabels[ticket.status]} to ${ticketStatusLabels[next]}.`,
+          body: statusNote(ticket.status, next),
           createdAt: now,
         })
         .catch(logFailure("status note insert failed"));
 
-      if (plan.notifyClientDone && messagesClient(ticket.channel)) {
-        // A Text Ticket's Done notice is a text, like Kyle's replies; it is
-        // emailed only when the text can't be sent.
-        const texted =
-          ticket.channel === "text" && (await textReplyToClient(ticket, doneText(ticket.number)));
-        if (!texted) {
-          const to = await store.listOrganizationMemberEmails(ticket.organizationId);
-          await send({ kind: "done", to, ticket: { ...ticket, status: next } });
-        }
-      }
+      if (plan.notifyClientDone) await notifyClientDone(ticket);
 
       return { status: "changed", from: ticket.status, to: next };
     },
@@ -1283,17 +1297,22 @@ export function createTicketDesk(ports: DeskPorts) {
           // Fenced on the revision read with the task: a Ticket that changed
           // since (reopened by a client message, say) is left alone, and the
           // next run sees its current state.
-          const changed = await desk.setTicketState({
-            ticketId: task.ticketId,
-            status: "done",
-            actorId: null,
+          const ticket = await store.getTicket(task.ticketId);
+          if (!ticket || ticket.revision !== task.ticketRevision || ticket.status === "done") {
+            continue;
+          }
+          // The Done, its note and the task's Done marker commit together, so
+          // a client reply after this point reopens the Ticket and resets the
+          // marker, and nothing later in this run can overwrite that.
+          const completed = await store.completeTicketFromNotion({
+            ticketId: ticket.id,
             expectedRevision: task.ticketRevision,
+            at: nowIso(),
+            note: statusNote(ticket.status, "done"),
           });
-          if (changed.status === "conflict") continue;
-          await store.setTicketNotionTaskStatus(task.ticketId, "Done", {
-            expectedStatus: "To do",
-          });
-          if (changed.status === "changed") result.done += 1;
+          if (!completed) continue;
+          result.done += 1;
+          await notifyClientDone(ticket);
         } catch (error) {
           result.errors += 1;
           logNotionFailure("sync")(error);

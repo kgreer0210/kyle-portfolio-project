@@ -4,6 +4,7 @@ import { createAdminSupabaseClient } from "@/lib/supabase";
 import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
+import { dedupeEmails } from "@/lib/emailAddresses";
 import { errorSummary } from "@/lib/safeError";
 
 /**
@@ -210,10 +211,30 @@ export async function sendTicketReplyEmail(args: {
   });
 }
 
-/** Client contacts' email addresses for an organization. */
-export async function listOrganizationMemberEmails(organizationId: string) {
-  return getOrganizationMemberEmails(organizationId);
+/**
+ * Everyone a client email goes to: the organization's portal members and
+ * its primary contact email from Client setup (a client created without a
+ * portal invite has only that). Deduplicated case-insensitively.
+ */
+export async function listClientContactEmails(organizationId: string) {
+  const supabase = createAdminSupabaseClient();
+  const [members, { data: organization, error }] = await Promise.all([
+    getOrganizationMemberEmails(organizationId),
+    supabase
+      .from("organizations")
+      .select("primary_contact_email")
+      .eq("id", organizationId)
+      .maybeSingle(),
+  ]);
+  if (error) {
+    console.error("[crm-notifications] primary contact lookup failed:", errorSummary(error));
+  }
+  const primary = String(
+    (organization as { primary_contact_email?: string | null } | null)?.primary_contact_email ?? "",
+  ).trim();
+  return dedupeEmails([...members, ...(primary ? [primary] : [])]);
 }
+
 
 /**
  * The one status email a client gets: their Ticket is Done. Other status

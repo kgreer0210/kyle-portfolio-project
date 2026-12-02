@@ -166,8 +166,12 @@ export interface TicketStore {
     patch: TicketPatch,
     options?: { expectedStatus?: TicketStatus; expectedRevision?: string },
   ): Promise<boolean>;
-  /** Email addresses of everyone in the client organization. */
-  listOrganizationMemberEmails(organizationId: string): Promise<string[]>;
+  /**
+   * Who client emails go to: the organization's portal members plus its
+   * primary contact email (a client never invited to the portal has only
+   * that), deduplicated ignoring case.
+   */
+  listClientEmails(organizationId: string): Promise<string[]>;
 
   /** The client contact a mobile number (E.164) is saved to, if any. */
   findContactByPhone(phoneE164: string): Promise<TextContact | null>;
@@ -247,6 +251,20 @@ export interface TicketStore {
     options?: { expectedStatus?: NotionTaskStatus },
   ): Promise<boolean>;
   /**
+   * The Notion sync's Done, in one transaction fenced on `expectedRevision`
+   * (the Ticket's revision read with its task): set the Ticket to Done, add
+   * the public status note, and record the task as Done. Returns the state
+   * before, or null, writing nothing, when the Ticket changed since (a
+   * client reopened it, say) or is already Done. The task marker commits
+   * with the Done so that a reopen landing after it can't be overwritten.
+   */
+  completeTicketFromNotion(input: {
+    ticketId: string;
+    expectedRevision: string;
+    at: string;
+    note: string;
+  }): Promise<{ previousStatus: TicketStatus } | null>;
+  /**
    * Notion tasks whose Ticket isn't Done: the ones the sync watches, each
    * with the Ticket's revision when it was read.
    */
@@ -276,46 +294,43 @@ export interface TicketStore {
     ticketId: string,
   ): Promise<{ messageId: string; body: string; fromNumber: string } | null>;
   /**
-   * `#new`, in one transaction with the Relay reply's log row: open a Text
-   * Ticket from the joined text, move its message and inbound link onto it
-   * (marking the text as that Ticket's opener), note the split on both
-   * Tickets, and record the reply as split. Returns null, writing nothing,
-   * when the reply was already handled or the text is no longer a joined
-   * text on that Ticket.
+   * `#new`, in one transaction with the Relay reply's log row (its claim,
+   * outcome `split`): open a Text Ticket from the joined text, move its
+   * message and inbound link onto it (marking the text as that Ticket's
+   * opener), note the split on both Tickets, and post Kyle's `reply` there
+   * if he wrote one. Returns null, writing nothing, when the reply is
+   * already logged or the text is no longer a joined text on that Ticket.
    */
   splitText(input: {
-    relayProviderMessageId: string;
+    claim: RelayReplyClaim;
     messageId: string;
     fromTicketId: string;
     title: string;
+    reply: { authorId: string; body: string } | null;
     at: string;
-  }): Promise<{ ticketId: string } | null>;
-  /**
-   * Log a Relay reply by its provider message ID before acting on it.
-   * Returns false when it was already logged, so a retried webhook is ignored.
-   */
-  claimRelayReply(claim: RelayReplyClaim): Promise<boolean>;
+  }): Promise<{ ticketId: string; replyMessageId: string | null } | null>;
   /**
    * Post Kyle's Relay reply on a Ticket, in one transaction with its log
-   * row: his public message (Channel `text`), the Ticket's last activity,
-   * and the row's `messageId` (outcome `relayed` unless it split). Returns
-   * null when this reply already posted a message.
+   * row (its claim, outcome `relayed`): his public message (Channel
+   * `text`), the row's `messageId`, and the Ticket's last activity. Returns
+   * null, writing nothing, when the reply is already logged.
    */
   postRelayReplyMessage(input: {
-    providerMessageId: string;
+    claim: RelayReplyClaim;
     ticketId: string;
     authorId: string;
     body: string;
     at: string;
   }): Promise<string | null>;
-  /** Record what became of a claimed Relay reply. */
-  finishRelayReply(providerMessageId: string, outcome: RelayReplyOutcome): Promise<void>;
   /**
-   * Forget a claim whose processing failed, so the provider's retry can
-   * succeed. A reply that already posted or split keeps its claim, so a
-   * retry can't do it again.
+   * Log a Relay reply that posted nothing (rejected or ignored): its claim
+   * and outcome in one write, never a bare claim. Returns false, writing
+   * nothing, when the reply is already logged (a retried webhook).
    */
-  releaseRelayReply(providerMessageId: string): Promise<void>;
+  recordRelayReply(
+    claim: RelayReplyClaim,
+    outcome: RelayReplyOutcome & { outcome: "rejected" | "ignored" },
+  ): Promise<boolean>;
 
   // Unmatched texts (#172). Admin-only data: never shown to clients.
 

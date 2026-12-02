@@ -152,6 +152,64 @@ describe("ticket desk: Done in Notion", () => {
     expect(store.notionTasks.get(ticket.id)?.status).toBe("To do");
   });
 
+  it("keeps a client's reopen that lands after the Done but before the notice goes out", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await ticketWithTask();
+    notion.setStatusInNotion(taskId, "Done");
+    // The Done commits; while its notice is being sent, the client replies.
+    const sendMail = mailer.send.bind(mailer);
+    let replied = false;
+    mailer.send = async (email) => {
+      if (email.kind === "done" && !replied) {
+        replied = true;
+        await desk.recordClientReply({
+          ticketId: ticket.id,
+          author: client,
+          body: "Actually, one more thing",
+          channel: "portal",
+        });
+      }
+      await sendMail(email);
+    };
+
+    const result = await desk.syncNotionTasks();
+
+    expect(replied).toBe(true);
+    expect(result).toMatchObject({ done: 1, errors: 0 });
+    expect(mailer.sentOf("done")).toHaveLength(1);
+    // The reopen stands, in the desk and in Notion.
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(store.notionTasks.get(ticket.id)?.status).toBe("To do");
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+
+    // The next run leaves the reopened Ticket alone...
+    await desk.syncNotionTasks();
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+
+    // ...and Kyle's real completion later finishes it, not reset to To do.
+    notion.setStatusInNotion(taskId, "Done");
+    const later = await desk.syncNotionTasks();
+    expect(later).toMatchObject({ done: 1, reopened: 0 });
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
+    expect(mailer.sentOf("done")).toHaveLength(2);
+  });
+
+  it("records the task as Done in the same write as the Ticket's Done", async () => {
+    const { desk, store, notion, ticket, taskId } = await ticketWithTask();
+    notion.setStatusInNotion(taskId, "Done");
+    // Every step after the Done fails: the marker is already written.
+    store.listClientEmails = async () => {
+      throw new Error("database went away");
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await desk.syncNotionTasks();
+
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(store.notionTasks.get(ticket.id)?.status).toBe("Done");
+  });
+
   it("does nothing while the task isn't Done", async () => {
     const { desk, store, notion, mailer, ticket, taskId } = await ticketWithTask();
     notion.setStatusInNotion(taskId, "Doing");

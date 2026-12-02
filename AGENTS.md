@@ -220,6 +220,13 @@ recipients, texts sent, Relay alert log, triage result), never which port
 was called. Extend the fakes
 rather than writing new ones.
 
+A portal or email reply's attachments are checked against the per-reply
+limits (`validateAttachmentSelection`) before anything commits. If the
+upload fails after the reply commits, the reply's follow-up (Notion reopen,
+Relay alert, delivery) still runs; the failure is logged without content
+and the reply route answers `201` with an `attachmentError` for the files
+alone.
+
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
 `text`, or `logged`). Tickets also have a human-facing `number`.
 `tickets.created_by` is null for Tickets with no client author (Text and
@@ -267,6 +274,10 @@ webhook must be configured with exactly that URL. It then calls the desk's
   email instead. The Done notice does the same (`doneText`). A failed
   lookup of the number or its owner counts as not sent: the client is
   emailed, never skipped.
+- Client emails (replies, Done notices, and these fallbacks) go to the
+  organization's portal members plus its primary contact email from Client
+  setup, deduplicated ignoring case (`listClientEmails`), so a client
+  created without a portal invite still gets them.
 
 ### Relay alerts and Relay replies (ADR-0002)
 
@@ -297,8 +308,8 @@ Kyle's text back to the Business number is a Relay reply:
   marked as the new Ticket's opener (`opens_ticket`) so no later `#new`
   moves it again; only texts that join afterwards can be split. Both
   Tickets get an internal note, and it replies there if text follows. The
-  split and the reply's log row commit together (`desk_split_text`), so it
-  happens once. The new Ticket is triaged after the response, then Kyle's
+  split, Kyle's reply on the new Ticket and the reply's log row commit
+  together (`desk_split_text`), so it happens once. The new Ticket is triaged after the response, then Kyle's
   alert with its number and triage flags goes out, then its Notion task.
 - It is accepted only if it answers an alert from the last 7 days (for `#12`,
   an alert about Ticket 12). This guards against caller-ID spoofing. Never
@@ -309,10 +320,14 @@ Kyle's text back to the Business number is a Relay reply:
   (opted out, texting off, gateway disabled, Twilio error) it is emailed
   instead.
 - Every reply is logged in `relay_replies` by Twilio `MessageSid` (so a
-  retried webhook posts once) with its outcome: relayed, split, or rejected
-  plus the reason. Kyle's message and the row's `message_id` commit together
-  (`desk_post_relay_reply`); once a reply has posted or split, a later
-  failure keeps its claim, and delivery failures are logged, not retried. A rejected reply also texts Kyle a short notice (not an
+  retried webhook posts once) with its outcome: relayed, split, ignored, or
+  rejected plus the reason. The row is the claim and is only ever written
+  with its outcome, never as a bare claim: with Kyle's message
+  (`desk_post_relay_reply`), with the split (`desk_split_text`), or as one
+  insert for a rejected or ignored reply. Routing before that only reads
+  (IGNORE's dismissal is idempotent). So an interrupted request leaves
+  nothing and the retry does the work; a retry after the commit finds the
+  row. Delivery failures after the commit are logged, not retried. A rejected reply also texts Kyle a short notice (not an
   alert, so it can't be answered).
 - A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
   a keyword (consent row; Twilio sends the reply), never relayed to a
@@ -461,7 +476,12 @@ Done comes back by polling, not a webhook: `GET /api/cron/notion-sync`
 `src/lib/cronAuth.ts`) runs the desk's `syncNotionTasks`, which sets a Ticket
 whose task is Done to Done and sends the single Done notice. The Done is
 fenced on the Ticket's `updated_at` read with the task: a Ticket that
-changed since (reopened by a client message, say) is left for the next run. The schedule is
+changed since (reopened by a client message, say) is left for the next run.
+The Done, its status note and the task's Done marker
+(`ticket_notion_tasks.notion_status`) commit together
+(`desk_complete_ticket_from_notion`) before the notice goes out, so a
+client reply while the notice is sending reopens the Ticket and resets the
+marker, and nothing later in the run overwrites that. The schedule is
 daily because Vercel Hobby only allows daily crons; on Pro, change it to e.g.
 `*/15 * * * *`. A portal, email or admin reply is one transaction
 (`desk_post_ticket_reply`: the message, last activity, and the reopen
