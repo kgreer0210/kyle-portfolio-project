@@ -74,12 +74,7 @@ export async function handleInboundSms(
     mediaCount: Number.isFinite(mediaCount) ? Math.min(Math.max(mediaCount, 0), MAX_MEDIA) : 0,
   });
 
-  if (result.status === "opened") {
-    deps.runAfter(result.followUp);
-  } else if (result.status === "unknown_number") {
-    // Unmatched texts get their own handling later; logged only for now.
-    console.info(`[twilio] text from an unknown number ignored (${providerMessageId})`);
-  }
+  if (result.status === "opened") deps.runAfter(result.followUp);
 
   return { status: 200, outcome: result.status };
 }

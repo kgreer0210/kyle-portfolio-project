@@ -129,12 +129,7 @@ export function formatRelayAlert(
   text: string,
   flags: string[] = [],
 ): string {
-  const oneLine = text.replace(/\s+/g, " ").trim();
-  const excerpt =
-    oneLine.length <= RELAY_EXCERPT_MAX
-      ? oneLine
-      : `${oneLine.slice(0, RELAY_EXCERPT_MAX - 1).trimEnd()}…`;
-  const alert = `[#${ticket.number} ${ticket.organizationName}] ${excerpt}`;
+  const alert = `[#${ticket.number} ${ticket.organizationName}] ${relayExcerpt(text)}`;
   return flags.length > 0 ? `${alert}\n${flags.join(" · ")}` : alert;
 }
 
@@ -171,4 +166,21 @@ export function parseRelayReply(text: string): RelayReplyRoute {
     };
   }
   return { kind: "latest", body: trimmed };
+}
+
+function relayExcerpt(text: string): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length <= RELAY_EXCERPT_MAX
+    ? oneLine
+    : `${oneLine.slice(0, RELAY_EXCERPT_MAX - 1).trimEnd()}…`;
+}
+
+/** An "[unknown]" Relay alert about an Unmatched text. */
+export function formatUnmatchedAlert(fromNumber: string, text: string): string {
+  return `[unknown] ${fromNumber}: ${relayExcerpt(text)}\nReply IGNORE to dismiss, or assign it in the admin.`;
+}
+
+/** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */
+export function isIgnoreReply(text: string): boolean {
+  return /^ignore[.!]?$/i.test(text.trim());
 }

@@ -73,10 +73,15 @@ export default async function AdminTicketsPage({
     query = query.ilike("title", `%${escapeIlikePattern(q)}%`);
   }
 
-  const [{ data, count }, { data: organizationsData }] = await Promise.all([
-    query,
-    supabase.from("organizations").select("id, name").order("name"),
-  ]);
+  const [{ data, count }, { data: organizationsData }, { count: unmatchedCount }] =
+    await Promise.all([
+      query,
+      supabase.from("organizations").select("id, name").order("name"),
+      supabase
+        .from("unmatched_texts")
+        .select("id", { count: "exact", head: true })
+        .eq("outcome", "pending"),
+    ]);
 
   const tickets = (data || []) as Array<{
     id: string;
@@ -125,12 +130,20 @@ export default async function AdminTicketsPage({
               Search and manage client conversations.
             </p>
           </div>
-          <Link
-            href="/admin/tickets/new"
-            className="self-start rounded-full bg-blue-ncs px-5 py-3 font-semibold text-white transition hover:bg-lapis-lazuli"
-          >
-            Log a ticket
-          </Link>
+          <div className="flex flex-wrap gap-3 self-start">
+            <Link
+              href="/admin/tickets/unmatched"
+              className="rounded-full border border-penn-blue px-5 py-3 font-medium text-text-secondary transition hover:border-blue-ncs hover:text-white"
+            >
+              Unmatched texts{unmatchedCount ? ` (${unmatchedCount})` : ""}
+            </Link>
+            <Link
+              href="/admin/tickets/new"
+              className="rounded-full bg-blue-ncs px-5 py-3 font-semibold text-white transition hover:bg-lapis-lazuli"
+            >
+              Log a ticket
+            </Link>
+          </div>
         </div>
 
         <TicketQueueFilters
