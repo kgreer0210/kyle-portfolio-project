@@ -46,8 +46,11 @@ export default function LoggedTicketForm({ clients, initialText }: LoggedTicketF
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Fields Kyle has changed himself; a late suggestion never overwrites them.
   const editedRef = useRef({ client: false, title: false });
+  // Bumped on every text edit; a suggestion for an older text is dropped.
+  const textRevisionRef = useRef(0);
 
-  const applySuggestion = useCallback((suggestion: Suggestion | null) => {
+  const applySuggestion = useCallback((revision: number, suggestion: Suggestion | null) => {
+    if (revision !== textRevisionRef.current) return;
     if (!suggestion) {
       setSuggestState("failed");
       return;
@@ -65,8 +68,9 @@ export default function LoggedTicketForm({ clients, initialText }: LoggedTicketF
     // A share opens the page with text: suggest straight away.
     if (!initialText.trim()) return;
     let current = true;
+    const revision = textRevisionRef.current;
     requestSuggestion(initialText).then((suggestion) => {
-      if (current) applySuggestion(suggestion);
+      if (current) applySuggestion(revision, suggestion);
     });
     return () => {
       current = false;
@@ -76,7 +80,15 @@ export default function LoggedTicketForm({ clients, initialText }: LoggedTicketF
   function suggest() {
     if (!text.trim()) return;
     setSuggestState("suggesting");
-    void requestSuggestion(text).then(applySuggestion);
+    const revision = textRevisionRef.current;
+    void requestSuggestion(text).then((suggestion) => applySuggestion(revision, suggestion));
+  }
+
+  function changeText(next: string) {
+    textRevisionRef.current += 1;
+    setText(next);
+    // A pending suggestion is for the old text: let Kyle ask again.
+    setSuggestState((state) => (state === "suggesting" ? "idle" : state));
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -119,7 +131,7 @@ export default function LoggedTicketForm({ clients, initialText }: LoggedTicketF
         <textarea
           id="logged-text"
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => changeText(event.target.value)}
           required
           maxLength={5000}
           rows={6}

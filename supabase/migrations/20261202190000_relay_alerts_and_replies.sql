@@ -55,6 +55,10 @@ revoke all on table public.relay_alerts from anon, authenticated;
 revoke all on table public.relay_replies from anon, authenticated;
 grant select on table public.relay_alerts to authenticated;
 grant select on table public.relay_replies to authenticated;
+-- The desk writes both tables through the service-role client. Grant it
+-- explicitly: new tables don't get default grants on every project.
+grant select, insert, update, delete on table public.relay_alerts to service_role;
+grant select, insert, update, delete on table public.relay_replies to service_role;
 
 drop policy if exists "Admins can read relay alerts" on public.relay_alerts;
 create policy "Admins can read relay alerts"

@@ -50,6 +50,8 @@ export interface FakeContactPhone {
   organizationId: string;
   contactName: string;
   phoneE164: string;
+  /** Client setup's texting switch for the number; on unless set false. */
+  textingEnabled?: boolean;
 }
 
 export interface InMemoryTicketStore extends TicketStore {
@@ -270,6 +272,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async isTextOptedOut(phoneE164) {
       return textOptOuts.has(phoneE164);
+    },
+
+    async isTextingDisabled(phoneE164) {
+      return contactPhones.some(
+        (entry) => entry.phoneE164 === phoneE164 && entry.textingEnabled === false,
+      );
     },
 
     async setTextOptOut(phoneE164, optedOut, at) {

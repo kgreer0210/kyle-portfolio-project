@@ -74,7 +74,7 @@ export default async function AdminClientDetailPage({
       .order("created_at", { ascending: false }),
     supabase
       .from("contact_phone_numbers")
-      .select("contact_name, phone_e164")
+      .select("contact_name, phone_e164, texting_enabled")
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: true }),
     // Admin-only (RLS): clients can never read this table.
@@ -111,8 +111,16 @@ export default async function AdminClientDetailPage({
     profiles?: { full_name?: string | null; email?: string | null } | null;
   }>;
   const contactPhones = (
-    (phoneRows || []) as Array<{ contact_name: string; phone_e164: string }>
-  ).map((row) => ({ contactName: row.contact_name, phoneE164: row.phone_e164 }));
+    (phoneRows || []) as Array<{
+      contact_name: string;
+      phone_e164: string;
+      texting_enabled: boolean | null;
+    }>
+  ).map((row) => ({
+    contactName: row.contact_name,
+    phoneE164: row.phone_e164,
+    textingEnabled: row.texting_enabled !== false,
+  }));
   const hasArchivedOnboarding = (onboardingResponses || []).length > 0;
   const lastActivityAt = activity[0]?.occurredAt;
   const hasActiveMember = organizationMembers.some(

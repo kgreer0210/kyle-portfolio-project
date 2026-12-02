@@ -88,8 +88,9 @@ function maskNumber(phone: string) {
 }
 
 /**
- * The desk's SMS gateway. Sends through the Messaging Service on the
- * Business number when live; otherwise logs and sends nothing.
+ * The desk's SMS gateway. Sends through the Messaging Service from the
+ * Business number (which must be in its Sender Pool) when live; otherwise,
+ * or when any of those settings is missing, logs and sends nothing.
  */
 export function createTwilioSmsGateway(
   config: TwilioConfig | null,
@@ -98,7 +99,10 @@ export function createTwilioSmsGateway(
   return {
     async send({ to, body }) {
       const live =
-        config?.smsMode === "live" && config.accountSid && config.messagingServiceSid
+        config?.smsMode === "live" &&
+        config.accountSid &&
+        config.messagingServiceSid &&
+        config.businessNumber
           ? config
           : null;
       if (!live) {
@@ -121,6 +125,8 @@ export function createTwilioSmsGateway(
           },
           body: new URLSearchParams({
             MessagingServiceSid: live.messagingServiceSid!,
+            // Pin the sender: without From, Twilio may pick another pool number.
+            From: live.businessNumber!,
             To: to,
             Body: body,
           }),

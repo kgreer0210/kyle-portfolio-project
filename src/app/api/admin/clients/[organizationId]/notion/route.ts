@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { isRowId, parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { parseNotionPageId } from "@/lib/notionTasks";
 import { createAdminSupabaseClient } from "@/lib/supabase";
+
+// An empty string clears the link.
+const bodySchema = z.object({ notionClientUrl: z.string() });
 
 interface RouteParams {
   params: Promise<{ organizationId: string }>;
@@ -20,15 +25,9 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
   }
 
   const { organizationId } = await params;
-  let body: { notionClientUrl?: unknown };
-  try {
-    body = (await request.json()) as { notionClientUrl?: unknown };
-  } catch {
-    return jsonError("Invalid request body.");
-  }
-  if (typeof body.notionClientUrl !== "string") {
-    return jsonError("Send the Notion Client link.");
-  }
+  if (!isRowId(organizationId)) return jsonError("Client not found.");
+  const body = await parseJsonBody(request, bodySchema);
+  if (!body) return jsonError("Send the Notion Client link.");
 
   const input = body.notionClientUrl.trim();
   const pageId = input ? parseNotionPageId(input) : null;

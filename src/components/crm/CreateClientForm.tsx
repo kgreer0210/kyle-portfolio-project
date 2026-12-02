@@ -2,7 +2,11 @@
 
 import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
-import ContactPhoneFields, { type ContactPhoneRow } from "@/components/crm/ContactPhoneFields";
+import ContactPhoneFields, {
+  contactPhoneEntries,
+  type ContactPhoneFieldError,
+  type ContactPhoneRow,
+} from "@/components/crm/ContactPhoneFields";
 
 const inputClass =
   "w-full rounded-2xl border border-penn-blue bg-rich-black px-4 py-3";
@@ -20,12 +24,14 @@ export default function CreateClientForm() {
   const [notes, setNotes] = useState("");
   const [phoneRows, setPhoneRows] = useState<ContactPhoneRow[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
+  const [phoneErrors, setPhoneErrors] = useState<ContactPhoneFieldError[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setIsSubmitting(true);
     setErrors([]);
+    setPhoneErrors([]);
 
     try {
       const response = await fetch("/api/admin/clients", {
@@ -39,18 +45,20 @@ export default function CreateClientForm() {
           primaryContactEmail,
           websiteUrl,
           notes,
-          contactPhones: phoneRows.map(({ contactName, phone }) => ({ contactName, phone })),
+          contactPhones: contactPhoneEntries(phoneRows),
         }),
       });
 
       const payload = (await response.json()) as {
         error?: string;
         errors?: string[];
+        fieldErrors?: ContactPhoneFieldError[];
         organizationId?: string;
       };
 
       if (!payload.organizationId) {
         setErrors(payload.errors?.length ? payload.errors : [payload.error || "Unable to create client."]);
+        setPhoneErrors(payload.fieldErrors ?? []);
         setIsSubmitting(false);
         return;
       }
@@ -152,6 +160,8 @@ export default function CreateClientForm() {
           rows={phoneRows}
           onChange={setPhoneRows}
           defaultContactName={primaryContactName}
+          disabled={isSubmitting}
+          fieldErrors={phoneErrors}
         />
       </fieldset>
 

@@ -183,3 +183,45 @@ describe("ticket desk: Client setup welcome text", () => {
     expect(sms.sent).toEqual([{ to: janePhone, body: WELCOME_TEXT }]);
   });
 });
+
+describe("ticket desk: a number saved with texting turned off", () => {
+  function setupTextingOff() {
+    const world = setup();
+    world.store.addContactPhone({
+      organizationId: "org-1",
+      contactName: "Bob Doe",
+      phoneE164: "+14785550102",
+      textingEnabled: false,
+    });
+    return world;
+  }
+
+  it("gets no welcome text, and it isn't counted as sent", async () => {
+    const { desk, store, sms } = setupTextingOff();
+
+    expect(await desk.welcomeContactNumber("+14785550102")).toEqual({ status: "texting_off" });
+    expect(await desk.resendWelcomeText("+14785550102")).toEqual({ status: "texting_off" });
+
+    expect(sms.sent).toEqual([]);
+    expect(store.welcomeTexts.has("+14785550102")).toBe(false);
+  });
+
+  it("gets Kyle's replies by email instead of text, and no acknowledgement", async () => {
+    const { desk, sms, mailer } = setupTextingOff();
+    const opened = await desk.receiveClientText(text("The form is broken", "+14785550102"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+
+    await desk.recordKyleReply({
+      ticketId: opened.ticket.id,
+      author: kyle,
+      body: "Fixed.",
+      channel: "portal",
+      visibility: "public",
+    });
+
+    expect(sms.sent.filter((m) => m.to === "+14785550102")).toEqual([]);
+    expect(mailer.sentOf("reply")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"], body: "Fixed." }),
+    ]);
+  });
+});

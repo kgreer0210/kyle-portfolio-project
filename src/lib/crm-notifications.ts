@@ -214,17 +214,22 @@ export async function sendTicketDoneEmail(args: {
 }) {
   if (args.to.length === 0) return;
   const portalUrl = getPortalTicketUrl(args.ticketId);
+  const replyTo = getTicketReplyTo(args.ticketId);
+  // Only promise an email reply reopens the Ticket when one can reach it.
+  const reopen = replyTo
+    ? "Something not right? Reply to this email and the ticket reopens."
+    : "Something not right? Reply on the ticket in the portal and it reopens.";
 
   await sendEmail({
     to: args.to,
-    replyTo: getTicketReplyTo(args.ticketId),
+    replyTo,
     subject: toEmailSubject(`Done: ${args.title}`),
     html: `
       <p>Your ticket <strong>${escapeHtml(args.title)}</strong> is done.</p>
-      <p>Something not right? Reply to this email and the ticket reopens.</p>
+      <p>${reopen}</p>
       ${ticketCallToActionHtml(portalUrl, "View ticket")}
     `,
-    text: `Your ticket "${args.title}" is done. Something not right? Reply to this email and the ticket reopens.\n\n${ticketCallToActionText(portalUrl, "View ticket")}`,
+    text: `Your ticket "${args.title}" is done. ${reopen}\n\n${ticketCallToActionText(portalUrl, "View ticket")}`,
   });
 }
 

@@ -29,7 +29,10 @@ describe("Unmatched texts are admin-only", () => {
     expect(sql).toMatch(/alter table public\.unmatched_texts enable row level security;/);
     expect(sql).toMatch(/revoke all on table public\.unmatched_texts from anon, authenticated;/);
 
-    const grants = sql.match(/grant [^;]* on table public\.unmatched_texts to [^;]*;/g) ?? [];
+    // The server-side service role may write; clients get only the admin read.
+    const grants = (sql.match(/grant [^;]* on table public\.unmatched_texts to [^;]*;/g) ?? []).filter(
+      (grant) => !/ to service_role;$/.test(grant),
+    );
     expect(grants).toEqual(["grant select on table public.unmatched_texts to authenticated;"]);
 
     const policies = [...sql.matchAll(/create policy [^;]*?on public\.unmatched_texts[^;]*;/g)].map(

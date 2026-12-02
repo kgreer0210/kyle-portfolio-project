@@ -57,7 +57,8 @@ _Avoid_: AI line, Twilio number
 
 **Unmatched text**:
 A text to the Business number from a number not saved to any client. It is
-not a Ticket until Kyle assigns it to a client or ignores it.
+not a Ticket: assigning it to a client opens a Ticket from it, and ignoring it
+only marks it ignored, so it never becomes one.
 _Avoid_: Triage (that means the AI analysis of a new Ticket), lead (until assigned as one)
 
 **Ticket state**:

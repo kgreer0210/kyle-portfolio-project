@@ -372,3 +372,62 @@ describe("ticket desk: carrier keywords from Kyle's phone", () => {
     expect(world.store.textOptOuts.has(testKylePhone)).toBe(true);
   });
 });
+
+describe("ticket desk: alerts follow the incoming message", () => {
+  it("alerts Kyle when a Business-number text joins a Logged ticket", async () => {
+    const world = setup();
+    const { ticket, followUp } = await world.desk.createLoggedTicket({
+      organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
+      loggedBy: kyle,
+      title: "Swap the hero image",
+      sharedText: "can you swap the hero image?",
+    });
+    await followUp();
+
+    const joined = await world.desk.receiveClientText({
+      from: janePhone,
+      body: "also the footer",
+      providerMessageId: "SMin1",
+      mediaCount: 0,
+    });
+
+    expect(joined).toMatchObject({ status: "joined", ticket: { id: ticket.id } });
+    expect(alertsToKyle(world.sms)).toEqual([`[#${ticket.number} Acme] also the footer`]);
+    expect(world.store.relayAlerts).toHaveLength(1);
+  });
+
+  it("logs no alert when Kyle's phone has opted out, so no reply can follow one", async () => {
+    const world = setup();
+    await world.store.setTextOptOut(testKylePhone, true, world.clock.now().toISOString());
+
+    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    await world.desk.receiveClientText({
+      from: "+14785550199",
+      body: "who is this?",
+      providerMessageId: "SMin2",
+      mediaCount: 0,
+    });
+
+    expect(alertsToKyle(world.sms)).toEqual([]);
+    expect(world.store.relayAlerts).toEqual([]);
+    expect(ticket.number).toBeGreaterThan(0);
+  });
+});
+
+describe("ticket desk: Kyle's reply when the text can't be sent", () => {
+  it.each([
+    ["disabled", (world: ReturnType<typeof setup>) => (world.sms.disabled = true)],
+    ["failing", (world: ReturnType<typeof setup>) => (world.sms.failing = true)],
+  ])("emails the client instead when the gateway is %s", async (_name, breakGateway) => {
+    const world = setup();
+    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    breakGateway(world);
+
+    const result = await world.desk.receiveRelayReply(kyleText("On it"));
+
+    expect(result).toMatchObject({ status: "relayed", ticket: { id: ticket.id } });
+    expect(world.mailer.sentOf("reply")).toEqual([
+      expect.objectContaining({ to: [client.email], body: "On it" }),
+    ]);
+  });
+});

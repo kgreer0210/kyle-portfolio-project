@@ -1,4 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { isRowId, parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { createAdminSupabaseClient } from "@/lib/supabase";
@@ -14,6 +16,11 @@ interface RouteParams {
 
 const CONTACT_NAME_MAX = 200;
 
+const bodySchema = z.object({
+  organizationId: z.string().trim(),
+  contactName: z.string().trim(),
+});
+
 /**
  * Kyle assigned an Unmatched text to a client: the desk saves the number to
  * a contact and opens a Text Ticket from the text.
@@ -26,13 +33,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   }
 
   const { unmatchedTextId } = await params;
-  const body = (await request.json().catch(() => null)) as {
-    organizationId?: unknown;
-    contactName?: unknown;
-  } | null;
-  const organizationId = typeof body?.organizationId === "string" ? body.organizationId.trim() : "";
-  const contactName = typeof body?.contactName === "string" ? body.contactName.trim() : "";
-  if (!organizationId) return jsonError("Choose a client.");
+  if (!isRowId(unmatchedTextId)) return jsonError("That text no longer exists.");
+  const body = await parseJsonBody(request, bodySchema);
+  if (!body) return jsonError("Invalid request body.");
+  if (!isRowId(body.organizationId)) return jsonError("Choose a client.");
+  const { organizationId, contactName } = body;
   if (!contactName || contactName.length > CONTACT_NAME_MAX) {
     return jsonError("Enter the contact's name (up to 200 characters).");
   }
