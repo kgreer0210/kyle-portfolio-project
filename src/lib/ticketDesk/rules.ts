@@ -73,6 +73,17 @@ export function isCarrierKeyword(body: string): boolean {
   return CARRIER_KEYWORDS.has(body.trim().toLowerCase());
 }
 
+/**
+ * Whether the desk may message the client about a Ticket on this Channel.
+ * A Logged ticket is silent: Kyle keeps that conversation on his personal
+ * phone, so no acknowledgement, Relay alert reply, reply delivery or Done
+ * notice ever reaches the client (GLOSSARY.md, "Logged ticket"). Every
+ * client-facing send, email or text, must check this.
+ */
+export function messagesClient(channel: TicketChannel): boolean {
+  return channel !== "logged";
+}
+
 /** A Relay reply is accepted only if it answers an alert this recent (ADR-0002). */
 export const RELAY_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -81,7 +92,7 @@ export const RELAY_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
  * tickets never alert: Kyle logged them himself from his personal phone.
  */
 export function sendsRelayAlert(channel: TicketChannel): boolean {
-  return (channel as string) !== "logged";
+  return channel !== "logged";
 }
 
 /** Triage flags as shown in a new Ticket's first Relay alert. */

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { createTestDesk, testAdminEmail, testKylePhone, triageResult } from "@/lib/ticketDesk/testing";
-import type { TicketChannel } from "@/types/crm";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const janePhone = "+14785550101";
@@ -20,6 +19,12 @@ function setup() {
 
 function alertsToKyle(sms: { sent: Array<{ to: string; body: string }> }) {
   return sms.sent.filter((message) => message.to === testKylePhone).map((message) => message.body);
+}
+
+let replySid = 0;
+function kyleText(body: string) {
+  replySid += 1;
+  return { body, providerMessageId: `SMkyle${replySid}` };
 }
 
 describe("ticket desk: Relay alerts", () => {
@@ -102,16 +107,18 @@ describe("ticket desk: Relay alerts", () => {
     ]);
   });
 
-  it("never alerts about a Logged ticket", async () => {
+  it("never alerts about a Logged ticket, on creation or on a client message", async () => {
     const { desk, store, sms } = setup();
-    const logged = store.seedTicket({
-      organizationId: "org-1",
-      channel: "logged" as TicketChannel,
-      lastActivityAt: "2026-12-02T14:00:00.000Z",
+    const { ticket, followUp } = await desk.createLoggedTicket({
+      organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
+      loggedBy: kyle,
+      title: "Swap the hero image",
+      sharedText: "can you swap the hero image?",
     });
+    await followUp();
 
     await desk.recordClientReply({
-      ticketId: logged.id,
+      ticketId: ticket.id,
       author: client,
       body: "A portal reply on a Logged ticket",
       channel: "portal",
@@ -119,6 +126,11 @@ describe("ticket desk: Relay alerts", () => {
 
     expect(sms.sent).toEqual([]);
     expect(store.relayAlerts).toEqual([]);
+    // So no Relay reply can ever reach it.
+    expect(await desk.receiveRelayReply(kyleText(`#${ticket.number} hi`))).toEqual({
+      status: "rejected",
+      reason: "no_recent_alert",
+    });
   });
 
   it("sends no alert when Kyle's phone isn't configured, and Kyle's own replies never alert him", async () => {
@@ -150,11 +162,6 @@ function thread(world: ReturnType<typeof setup>, ticketId: string) {
   return world.store.messagesFor(ticketId).filter((message) => message.visibility === "public");
 }
 
-let replySid = 0;
-function kyleText(body: string) {
-  replySid += 1;
-  return { body, providerMessageId: `SMkyle${replySid}` };
-}
 
 async function textTicket(world: ReturnType<typeof setup>, body: string, sid: string) {
   const result = await world.desk.receiveClientText({
@@ -184,7 +191,8 @@ describe("ticket desk: Kyle's Relay replies", () => {
     const world = setup();
     const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
 
-    const result = await world.desk.receiveRelayReply(kyleText("Sure, done by Friday"));
+    const reply = kyleText("Sure, done by Friday");
+    const result = await world.desk.receiveRelayReply(reply);
 
     expect(result).toMatchObject({ status: "relayed", ticket: { id: ticket.id } });
     expect(world.sms.sent.filter((m) => m.to === janePhone).map((m) => m.body)).toContain(
@@ -202,7 +210,7 @@ describe("ticket desk: Kyle's Relay replies", () => {
     expect(world.mailer.sent).toEqual([]);
     expect(world.store.relayReplies).toEqual([
       expect.objectContaining({
-        providerMessageId: "SMkyle1",
+        providerMessageId: reply.providerMessageId,
         outcome: "relayed",
         reason: null,
         ticketId: ticket.id,

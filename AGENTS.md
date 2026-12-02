@@ -127,20 +127,23 @@ organization's list. The admin form saves the whole list through
 Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
-`receiveClientText`, `receiveRelayReply`, `recordClientReply`, `recordKyleReply`,
-`setTicketState`). Do not add state or
+`receiveClientText`, `receiveRelayReply`, `createLoggedTicket`, `recordClientReply`,
+`recordKyleReply`, `setTicketState`, `syncNotionTasks`). Do not add state or
 email rules to a route. The desk depends only on its ports (`ports.ts`: Ticket
 store, SMS gateway, mailer, Notion tasks, triage, clock). Production adapters
-are in `production.ts` (Notion tasks are a no-op for now; the SMS gateway is
-Twilio, `src/lib/twilio.ts`, and only logs unless `SMS_GATEWAY_MODE=live`);
+are in `production.ts` (the SMS gateway is Twilio, `src/lib/twilio.ts`, and
+only logs unless `SMS_GATEWAY_MODE=live`; Notion tasks use
+`src/lib/notionTasks.ts`);
 in-memory fakes in `testing.ts` are the shared test fixtures. Desk tests seed
 the fakes, fire an event, and assert outcomes (Ticket state, emails and their
 recipients, texts sent, Relay alert log, triage result), never which port
 was called. Extend the fakes
 rather than writing new ones.
 
-Every Ticket and Ticket message records its Channel (`portal`, `email`, or
-`text`). Tickets also have a human-facing `number`.
+Every Ticket and Ticket message records its Channel (`portal`, `email`,
+`text`, or `logged`). Tickets also have a human-facing `number`.
+`tickets.created_by` is null for Tickets with no client author (Text and
+Logged).
 
 ### Client texts (Business number)
 
@@ -198,6 +201,18 @@ Kyle's text back to the Business number is a Relay reply:
 
 Email replies and the admin Ticket page remain as backup reply paths.
 
+### Logged tickets
+
+A Logged ticket (Channel `logged`) is one Kyle creates from a text sent to his
+personal phone. It is silent: every client-facing send, email or text, must
+check `messagesClient(channel)` in `src/lib/ticketDesk/rules.ts`, so no
+acknowledgement, reply delivery (email or SMS), or Done notice reaches the
+client, including a Done set from Notion. It is still triaged, gets a Notion
+task through the desk's `startNotionTask` (its task ID is saved like any
+other Ticket's), and shows in the client's portal history. Kyle logs one from
+the admin quick-add screen, `/admin/tickets/new`, opened directly or through
+the Android share sheet (see Admin workspace).
+
 A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
 see GLOSSARY.md). Admin may set any of the three. A public client reply on a
 Waiting-on-client or Done Ticket reopens it to Open (`statusAfterReply` in
@@ -210,6 +225,33 @@ Next's `after()`). AI may add an internal-only analysis note, raise priority,
 infer category, and add flags to Kyle's first Relay alert. A triage failure must not block
 ticket creation. Never return internal notes to a client. The editable rubric
 is `src/data/knowledge/ticket-triage.md`.
+
+#### Notion sync
+
+Per ADR-0001, each new Ticket gets one task in the KYGR Solutions HQ Tasks
+database (`src/lib/notionTasks.ts`, plain `fetch`): Name is the Ticket title,
+Status (a select) is To do, Client relates to the organization's Notion Client
+page, and Notes holds the triage summary and the admin Ticket link. The desk
+creates it in `announceNewTicket`, the shared follow-up every new Ticket runs
+(Portal and Text); any new Ticket entry point must use it too. A client
+message on a Done Ticket (a portal or email reply, or a text that reopens it)
+sets the task back to To do. Nothing else syncs.
+
+Done comes back by polling, not a webhook: `GET /api/cron/notion-sync`
+(Vercel Cron in `vercel.json`, `Authorization: Bearer $CRON_SECRET`, checked by
+`src/lib/cronAuth.ts`) runs the desk's `syncNotionTasks`, which sets a Ticket
+whose task is Done to Done and sends the single Done notice. The schedule is
+daily because Vercel Hobby only allows daily crons; on Pro, change it to e.g.
+`*/15 * * * *`. `ticket_notion_tasks.notion_status` records what the desk last
+saw or set, so a repeated or stale Done never sends a second notice.
+
+The Notion Client link (`organization_notion_links`, set on the admin client
+page through `PUT /api/admin/clients/[organizationId]/notion`) and Ticket task
+IDs (`ticket_notion_tasks`) are admin-only tables with no member RLS policy;
+never move them onto client-readable rows. A Notion failure never blocks a
+Ticket or its emails, and is logged without content (status and error code
+only). With `NOTION_API_TOKEN` or `NOTION_TASKS_DATABASE_ID` unset, Notion sync
+is off.
 
 ### Authentication and passkeys
 
@@ -242,6 +284,13 @@ its persistent sidebar and compact header, and links Overview, Tickets,
 Clients, and Settings. Client profiles use `WorkspaceTabs`, which supports
 keyboard navigation and retains mounted form state when changing tabs. New
 clients are created contact-only at `/admin/clients/new`.
+The admin layout alone links the installable web-app manifest
+(`/admin.webmanifest`, defined in `src/lib/adminManifest.ts`; icons in
+`public/icons/`). Its GET Web Share Target opens the quick-add screen
+`/admin/tickets/new` with the shared text in the query string; the middleware
+keeps the query string through the login redirect. The screen asks
+`/api/admin/tickets/logged/suggest` for an AI client and title
+(`src/lib/loggedTicketSuggestion.ts`), which Kyle can change before confirming.
 Keep admin surface styles scoped under `.admin-workspace` or `.admin-panel`;
 shared portal forms must retain their client behavior. Ticket reply composition
 belongs below the conversation, with secondary editing and AI instructions
@@ -312,6 +361,7 @@ Public / non-secret:
 - `WEBAUTHN_RP_ID`
 - `WEBAUTHN_RP_NAME`
 - `NEXT_PUBLIC_GA_MEASUREMENT_ID` (GA4; tag omitted when unset)
+- `NOTION_TASKS_DATABASE_ID` (server-only; the HQ Tasks database ID)
 
 Chat abuse protection (add values in the secret store). A missing site key,
 secret, or hostname list bypasses Turnstile with a diagnostic log. A missing
@@ -334,6 +384,9 @@ Secret:
 - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_MESSAGING_SERVICE_SID`
 - `TWILIO_BUSINESS_NUMBER`, `KYLE_PERSONAL_PHONE` (E.164; server-only, never
   `NEXT_PUBLIC_`, and not `PHONE_E164` from `src/data/contact.ts`)
+- `NOTION_API_TOKEN` (Notion internal integration token, shared with the HQ
+  Tasks database; server-only)
+- `CRON_SECRET` (bearer secret for `/api/cron/*`; Vercel Cron sends it)
 
 Names checked against `process.env` reads:
 
@@ -354,6 +407,9 @@ Names checked against `process.env` reads:
   `TWILIO_AUTH_TOKEN` the inbound webhook answers 503. `SMS_GATEWAY_MODE`
   (non-secret) is `disabled` by default, which logs texts instead of sending
   them; set it to `live` only after A2P 10DLC approval.
+- Notion sync reads `NOTION_API_TOKEN` (secret) and `NOTION_TASKS_DATABASE_ID`
+  (non-secret: the HQ Tasks database ID) in `src/lib/notionTasks.ts`. Both are
+  optional; sync is off until both are set.
 - Sentry is not configured through environment variables.
 
 There is no `typecheck` script. CI and cloud agents typecheck with

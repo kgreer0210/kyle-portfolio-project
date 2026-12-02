@@ -1,15 +1,15 @@
 /**
  * Production adapters for the ticket desk's ports: Supabase (service role),
- * Resend, Twilio (SMS, disabled by default), the OpenRouter triage, and the
- * system clock. Notion tasks are a no-op until their ticket lands.
- * Server-only: never import this from client components.
+ * Resend, Twilio (SMS, disabled by default), Notion, the OpenRouter triage,
+ * and the system clock. Server-only: never import this from client components.
  */
-import { getAdminNotificationEmails } from "@/lib/crm";
+import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import {
   listOrganizationMemberEmails,
   sendTicketDoneEmail,
   sendTicketReplyEmail,
 } from "@/lib/crm-notifications";
+import { createNotionTasks, getNotionConfig } from "@/lib/notionTasks";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { createTicketDesk } from "@/lib/ticketDesk/desk";
@@ -18,9 +18,10 @@ import type {
   DeskMessage,
   DeskTicket,
   Mailer,
-  NotionTasks,
+  NotionTaskStatus,
   RelayAlert,
   TextContact,
+  TicketNotionTask,
   TicketPatch,
   TicketStore,
   Triage,
@@ -253,6 +254,36 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data?.from_number as string | undefined) ?? null;
     },
 
+    async getOrganizationNotionClient(organizationId) {
+      const { data, error } = await supabase
+        .from("organization_notion_links")
+        .select("notion_client_page_id")
+        .eq("organization_id", organizationId)
+        .maybeSingle();
+      if (error) throw error;
+      return (data?.notion_client_page_id as string | undefined) ?? null;
+    },
+
+    async getTicketNotionTask(ticketId) {
+      const { data, error } = await supabase
+        .from("ticket_notion_tasks")
+        .select("ticket_id, notion_task_id, notion_status")
+        .eq("ticket_id", ticketId)
+        .maybeSingle();
+      if (error) throw error;
+      return data ? toTicketNotionTask(data) : null;
+    },
+
+    async saveTicketNotionTask(input) {
+      const { error } = await supabase.from("ticket_notion_tasks").insert({
+        ticket_id: input.ticketId,
+        organization_id: input.organizationId,
+        notion_task_id: input.taskId,
+        notion_status: input.status,
+      });
+      if (error) throw error;
+    },
+
     async recordRelayAlert(alert) {
       const { error } = await supabase.from("relay_alerts").insert({
         ticket_id: alert.ticketId,
@@ -376,6 +407,36 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .eq("provider_message_id", providerMessageId);
       if (error) throw error;
     },
+
+    async setTicketNotionTaskStatus(ticketId, status, options) {
+      let query = supabase
+        .from("ticket_notion_tasks")
+        .update({ notion_status: status })
+        .eq("ticket_id", ticketId);
+      if (options?.expectedStatus) {
+        query = query.eq("notion_status", options.expectedStatus);
+      }
+      const { data, error } = await query.select("ticket_id").maybeSingle();
+      if (error) throw error;
+      return Boolean(data);
+    },
+
+    async listNotionTasksForUnfinishedTickets() {
+      const { data, error } = await supabase
+        .from("ticket_notion_tasks")
+        .select("ticket_id, notion_task_id, notion_status, tickets!inner(status)")
+        .neq("tickets.status", "done");
+      if (error) throw error;
+      return (data ?? []).map(toTicketNotionTask);
+    },
+  };
+}
+
+function toTicketNotionTask(row: Record<string, unknown>): TicketNotionTask {
+  return {
+    ticketId: row.ticket_id as string,
+    taskId: row.notion_task_id as string,
+    status: row.notion_status as NotionTaskStatus,
   };
 }
 
@@ -393,14 +454,6 @@ export const resendMailer: Mailer = {
     }
     await sendTicketDoneEmail({ to: email.to, ticketId: ticket.id, title: ticket.title });
   },
-};
-
-/** Notion sync isn't wired yet. */
-export const noopNotionTasks: NotionTasks = {
-  async createTask() {
-    return null;
-  },
-  async setTaskStatus() {},
 };
 
 /** The OpenRouter triage. No scope is known since Projects were retired. */
@@ -433,7 +486,7 @@ export function createProductionTicketDesk() {
     mailer: resendMailer,
     // Logs instead of sending unless SMS_GATEWAY_MODE=live (A2P approval).
     sms: createTwilioSmsGateway(twilio),
-    notion: noopNotionTasks,
+    notion: createNotionTasks(getNotionConfig(), { siteUrl: getSiteUrl() }),
     triage: createOpenRouterTriage(),
     clock: systemClock,
     config: {

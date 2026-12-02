@@ -26,7 +26,7 @@ export type TicketMessageVisibility = "public" | "internal";
  * How a Ticket or a reply arrived (GLOSSARY.md, "Channel"). Portal and Email
  * are live; Text is reserved for the Business-number work.
  */
-export type TicketChannel = "portal" | "email" | "text";
+export type TicketChannel = "portal" | "email" | "text" | "logged";
 export type BillingType = "trade" | "monthly_plan" | "per_project";
 
 export interface TicketSummary {
