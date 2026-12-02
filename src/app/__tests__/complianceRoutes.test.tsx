@@ -9,12 +9,17 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn() }),
 }));
 vi.mock("@next/third-parties/google", () => ({ sendGAEvent: vi.fn() }));
+// The /sms page reads the one-time notice middleware.ts passes in a header.
+const incoming = vi.hoisted(() => ({ headers: new Headers() }));
+vi.mock("next/headers", () => ({ headers: async () => incoming.headers }));
 
 import PrivacyPage, { metadata as privacyMetadata } from "../privacy/page";
 import TermsPage, { metadata as termsMetadata } from "../terms/page";
 import SmsPage, { metadata as smsMetadata } from "../sms/page";
 import Footer from "@/components/Footer";
 import { SMS_CONSENT_TEXT, SMS_CONSENT_VERSION } from "@/data/smsConsent";
+import { NextRequest } from "next/server";
+import { handleSmsPageRequest, SMS_FORM_NOTICE_HEADER } from "@/lib/smsFormNotice";
 
 const HIDDEN_STYLE = /opacity:\s*0(?![.\d])|visibility:\s*hidden|display:\s*none/;
 
@@ -116,10 +121,9 @@ describe("/terms", () => {
 });
 
 describe("/sms", () => {
-  async function smsDocument(status?: string) {
-    const page = await SmsPage({
-      searchParams: Promise.resolve(status ? { status } : {}),
-    });
+  async function smsDocument(notice?: string) {
+    incoming.headers = new Headers(notice ? { [SMS_FORM_NOTICE_HEADER]: notice } : {});
+    const page = await SmsPage();
     return serverDocument(page, "/sms");
   }
 
@@ -172,15 +176,19 @@ describe("/sms", () => {
   });
 
   it("shows the outcome after a form post without JavaScript", async () => {
-    expect(text(await smsDocument("checked"))).toContain(
+    // One neutral confirmation for checked and unchecked posts alike.
+    const done = await smsDocument("submitted");
+    expect(done.querySelector('[role="status"]')?.textContent).toBe(
       "Thanks, I got your info. If you ever texted STOP to (478) 777-5799, text START to that number to turn texts back on.",
     );
-    expect(text(await smsDocument("unchecked"))).toContain(
-      "Thanks, I got your info. You haven't opted in to text messages.",
-    );
-    // There is no separate "stopped" state for visitors.
-    expect(text(await smsDocument("stopped"))).not.toContain("texted STOP");
-    expect((await smsDocument("stopped")).querySelector("form")).not.toBeNull();
+    expect(done.querySelector("form")).toBeNull();
+    // The old query-string states mean nothing now.
+    for (const old of ["checked", "unchecked", "stopped", "bogus"]) {
+      const doc = await smsDocument(old);
+      expect(doc.querySelector('[role="status"]')).toBeNull();
+      expect(doc.querySelector('[role="alert"]')).toBeNull();
+      expect(doc.querySelector("form")).not.toBeNull();
+    }
     const stale = await smsDocument("stale");
     expect(stale.querySelector('[role="alert"]')?.textContent).toBe(
       "This page has changed since you opened it. Please reload it and submit again.",
@@ -188,7 +196,33 @@ describe("/sms", () => {
     const invalid = await smsDocument("invalid");
     expect(invalid.querySelector("form")).not.toBeNull();
     expect(invalid.querySelector('[role="alert"]')).not.toBeNull();
-    expect((await smsDocument("bogus")).querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("renders the confirmation once: the cookie is cleared after the first load", async () => {
+    const cookies = new Map([["sms_form_notice", "submitted"]]);
+    async function load() {
+      const request = new NextRequest("https://www.kygrsolutions.com/sms", {
+        headers: cookies.size
+          ? { cookie: [...cookies].map(([k, v]) => `${k}=${v}`).join("; ") }
+          : {},
+      });
+      const response = handleSmsPageRequest(request);
+      // Apply what the browser would: Max-Age=0 removes the cookie.
+      const setCookie = response.headers.get("set-cookie");
+      if (setCookie?.startsWith("sms_form_notice=;") && setCookie.includes("Max-Age=0")) {
+        cookies.delete("sms_form_notice");
+      }
+      const notice = response.headers.get(`x-middleware-request-${SMS_FORM_NOTICE_HEADER}`);
+      return smsDocument(notice ?? undefined);
+    }
+
+    const first = await load();
+    expect(text(first)).toContain("Thanks, I got your info.");
+    expect(first.querySelector("form")).toBeNull();
+
+    const reload = await load();
+    expect(text(reload)).not.toContain("Thanks, I got your info.");
+    expect(reload.querySelector("form")).not.toBeNull();
   });
 });
 

@@ -82,6 +82,46 @@ describe("SmsOptInForm", () => {
     );
   });
 
+  it.each([
+    ["an empty body", {}],
+    ["an unknown status", { status: "ok" }],
+    ["an error-shaped body", { error: "nope" }],
+  ])("shows the generic error, not a confirmation, for a 2xx with %s", async (_label, body) => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => body });
+    render(<SmsOptInForm />);
+    fill("Pat Client", "4785550123");
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "An unexpected error occurred. Please try again later.",
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/Thanks, I got your info/)).toBeNull();
+  });
+
+  it("shows the generic error for a 2xx that isn't JSON", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => {
+        throw new SyntaxError("Unexpected token <");
+      },
+    });
+    render(<SmsOptInForm />);
+    fill("Pat Client", "4785550123");
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "An unexpected error occurred. Please try again later.",
+    );
+  });
+
+  it("shows the neutral confirmation for the no-JavaScript notice", () => {
+    render(<SmsOptInForm initialNotice="submitted" />);
+    expect(screen.getByRole("status").textContent).toBe(
+      "Thanks, I got your info. If you ever texted STOP to (478) 777-5799, text START to that number to turn texts back on.",
+    );
+  });
+
   it("blocks an invalid phone number before sending", async () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<SmsOptInForm />);

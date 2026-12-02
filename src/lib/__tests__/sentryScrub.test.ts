@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ignoreSmsConsentRequestBody,
   isSmsConsentUrl,
+  isSmsFormUrl,
   scrubSmsConsentEvent,
   scrubSmsConsentSpan,
 } from "@/lib/sentryScrub";
@@ -75,7 +76,39 @@ describe("isSmsConsentUrl", () => {
   );
 });
 
+describe("isSmsFormUrl", () => {
+  it.each([
+    "/sms",
+    "/sms/",
+    "/sms?status=checked",
+    "https://www.kygrsolutions.com/sms?x=1#y",
+    "/api/sms-consent",
+  ])("matches %s", (url) => {
+    expect(isSmsFormUrl(url)).toBe(true);
+    expect(ignoreSmsConsentRequestBody(url)).toBe(true);
+  });
+
+  it.each(["/", "/smsx", "/sms/other", "/privacy", "", undefined])("does not match %s", (url) => {
+    expect(isSmsFormUrl(url)).toBe(false);
+  });
+});
+
 describe("scrubSmsConsentEvent", () => {
+  it("removes cookies, headers, query, and IP for the /sms page", () => {
+    const event = scrubSmsConsentEvent({
+      transaction: "GET /sms",
+      request: {
+        url: "https://www.kygrsolutions.com/sms?status=checked",
+        cookies: { sms_form_notice: "submitted" },
+        headers: { "x-sms-form-notice": "submitted", cookie: "sms_form_notice=submitted" },
+        query_string: "status=checked",
+      },
+      user: { ip_address: "203.0.113.9" },
+    });
+    expect(event.request).toEqual({ url: "https://www.kygrsolutions.com/sms" });
+    expect(JSON.stringify(event)).not.toMatch(/checked|submitted|203\.0\.113\.9/);
+  });
+
   it("removes the form body, cookies, headers, query, and IP for /api/sms-consent", () => {
     const event = scrubSmsConsentEvent(smsConsentEvent());
 
@@ -165,6 +198,23 @@ describe("scrubSmsConsentSpan", () => {
       },
     });
     expect(span.data).toEqual({ "url.path": "/api/sms-consent" });
+  });
+
+  it("removes query, cookie, and header attributes from /sms page spans", () => {
+    const span = scrubSmsConsentSpan({
+      name: "GET /sms",
+      attributes: {
+        "url.full": "https://www.kygrsolutions.com/sms?status=checked",
+        "http.target": "/sms?status=checked",
+        "url.query": "status=checked",
+        "http.request.header.cookie": "sms_form_notice=submitted",
+        "http.request.header.x_sms_form_notice": "submitted",
+      },
+    });
+    expect(span.attributes).toEqual({
+      "url.full": "https://www.kygrsolutions.com/sms",
+      "http.target": "/sms",
+    });
   });
 
   it("leaves spans for other routes unchanged", () => {

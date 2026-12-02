@@ -10,6 +10,7 @@ import {
   longestDenial,
 } from "@/lib/rateLimit";
 import { getSharedRateLimiter } from "@/lib/sharedRateLimiter";
+import { smsFormRedirect } from "@/lib/smsFormNotice";
 import {
   buildSmsConsentRecord,
   parseSmsConsentInput,
@@ -30,8 +31,10 @@ import {
  * here talks to an SMS provider.
  *
  * The page's form posts JSON from the browser. Without JavaScript it posts
- * application/x-www-form-urlencoded, and this route answers with a 303 back to
- * /sms?status=... so the page can show the outcome.
+ * application/x-www-form-urlencoded, and this route answers with a 303 to a
+ * plain /sms (no query string) plus a one-time cookie holding only a generic
+ * notice, so the page can show the outcome without the URL ever saying which
+ * way the box went (src/lib/smsFormNotice.ts).
  *
  * Order: origin check, content type, rate limit, then the capped body read
  * and parsing, so rejected requests cost as little as possible.
@@ -270,10 +273,13 @@ export async function POST(request: NextRequest) {
   }
   if (kind === "json") return jsonResponse(outcome);
 
-  const destination = new URL("/sms", request.url);
-  destination.searchParams.set(
-    "status",
-    outcome.status === "too-large" ? "invalid" : outcome.status,
-  );
-  return NextResponse.redirect(destination, 303);
+  switch (outcome.status) {
+    case "checked":
+    case "unchecked":
+      return smsFormRedirect("submitted", request.url);
+    case "too-large":
+      return smsFormRedirect("invalid", request.url);
+    default:
+      return smsFormRedirect(outcome.status, request.url);
+  }
 }

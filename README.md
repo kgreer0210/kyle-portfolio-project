@@ -88,8 +88,10 @@ deploys: without it, every `/sms` submission returns an error and nothing is
 stored.
 
 Sentry is configured in `sentry.server.config.ts` and `sentry.edge.config.ts`.
-Both scrub `/api/sms-consent` (see `src/lib/sentryScrub.ts`) so the mobile
-number, name, and opt-in choice never reach Sentry, as `/privacy` promises.
+Both scrub `/api/sms-consent` and the `/sms` page (see
+`src/lib/sentryScrub.ts`) so the mobile number, name, and opt-in choice never
+reach Sentry, as `/privacy` promises. The no-JavaScript `/sms` form redirects
+to a plain `/sms` with a one-time notice cookie, never a `?status=` query.
 
 ## Application areas
 

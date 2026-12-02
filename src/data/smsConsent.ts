@@ -38,29 +38,31 @@ export function resolveSmsConsentText(version: unknown): string | null {
  * number texted STOP before: the submitter isn't verified, and the route never
  * looks up STOP status. Kyle's notice email carries only the name and the
  * sms_consents row id; he checks sms_is_opted_out before texting.
+ *
+ * The no-JavaScript confirmation uses it too, for checked and unchecked posts
+ * alike: that path never records which way the box went outside the database.
  */
-export const SMS_CHECKED_MESSAGE = `Thanks, I got your info. If you ever texted STOP to ${SMS_BUSINESS_NUMBER}, text START to that number to turn texts back on.`;
+export const SMS_SUBMITTED_MESSAGE = `Thanks, I got your info. If you ever texted STOP to ${SMS_BUSINESS_NUMBER}, text START to that number to turn texts back on.`;
+export const SMS_CHECKED_MESSAGE = SMS_SUBMITTED_MESSAGE;
 export const SMS_UNCHECKED_MESSAGE =
   "Thanks, I got your info. You haven't opted in to text messages.";
 export const SMS_STALE_CONSENT_MESSAGE =
   "This page has changed since you opened it. Please reload it and submit again.";
 
 /**
- * Outcomes of an /sms submission. The no-JavaScript post redirects to
- * /sms?status=<one of these>. "checked" and "unchecked" echo only the box the
- * visitor submitted, never the number's effective opt-in status.
+ * The no-JavaScript post's one-time notice, carried to /sms in a short-lived
+ * cookie (src/lib/smsFormNotice.ts), never in the URL. "submitted" covers
+ * checked and unchecked posts alike: no notice says which way the box went.
  */
-export type SmsFormStatus =
-  | "checked"
-  | "unchecked"
+export type SmsFormNotice =
+  | "submitted"
   | "stale"
   | "invalid"
   | "rate-limited"
   | "error";
 
-export const SMS_FORM_STATUSES: readonly SmsFormStatus[] = [
-  "checked",
-  "unchecked",
+export const SMS_FORM_NOTICES: readonly SmsFormNotice[] = [
+  "submitted",
   "stale",
   "invalid",
   "rate-limited",
