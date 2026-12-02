@@ -5,7 +5,7 @@
 -- * method = 'web_form': a submission of the public /sms form, whether or not
 --   the box was checked. This is the proof of opt-in: name, number, consent
 --   flag, the exact checkbox text and its version, when it was submitted, IP,
---   user agent, and page URL.
+--   user agent, and page URL (required and non-blank).
 -- * method = 'sms_keyword': an opt-out or opt-in keyword texted to the
 --   Business number, stored upper-cased. The keyword family must agree with
 --   consent, and anything else (HELP, INFO, free text) is rejected:
@@ -49,9 +49,17 @@ create table if not exists public.sms_consents (
   -- sms_keyword only: the keyword as received, upper-cased (e.g. STOP).
   keyword text,
   created_at timestamptz not null default timezone('utc', now()),
+  -- Web form rows need the full proof, including a non-blank page URL.
+  -- Keyword rows may leave page_url null.
   constraint sms_consents_web_form_proof check (
     method <> 'web_form'
-    or (name is not null and consent_text is not null and consent_version is not null)
+    or (
+      name is not null
+      and consent_text is not null
+      and consent_version is not null
+      and page_url is not null
+      and btrim(page_url) <> ''
+    )
   ),
   -- Keyword rows: a known STOP- or START-family keyword whose family matches
   -- consent. Web form rows carry no keyword.

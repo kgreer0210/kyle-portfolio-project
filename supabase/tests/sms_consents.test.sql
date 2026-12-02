@@ -117,6 +117,36 @@ do $$ begin
     raise exception 'keyword row without keyword should be rejected';
   exception when check_violation then null;
   end;
+  -- A web form row needs a non-blank page URL; null, empty, and blank fail.
+  begin
+    insert into public.sms_consents
+      (phone_e164, consent, method, occurred_at, name, consent_text, consent_version)
+    values ('+14785550109', true, 'web_form', now(), 'Test Person', 'consent text', 'v-test');
+    raise exception 'web form row without page_url should be rejected';
+  exception when check_violation then null;
+  end;
+  begin
+    insert into public.sms_consents
+      (phone_e164, consent, method, occurred_at, name, consent_text, consent_version, page_url)
+    values ('+14785550109', true, 'web_form', now(), 'Test Person', 'consent text', 'v-test', '');
+    raise exception 'web form row with an empty page_url should be rejected';
+  exception when check_violation then null;
+  end;
+  begin
+    insert into public.sms_consents
+      (phone_e164, consent, method, occurred_at, name, consent_text, consent_version, page_url)
+    values ('+14785550109', false, 'web_form', now(), 'Test Person', 'consent text', 'v-test', '   ');
+    raise exception 'web form row with a blank page_url should be rejected';
+  exception when check_violation then null;
+  end;
+end $$;
+
+-- Keyword rows may leave page_url null (pg_temp.kw never sets it).
+select pg_temp.kw('+14785550129', false, '2026-12-01 10:00Z');
+do $$ begin
+  assert (select count(*) from public.sms_consents
+          where phone_e164 = '+14785550129' and method = 'sms_keyword' and page_url is null) = 1,
+    'keyword row without page_url should be accepted';
 end $$;
 
 -- Keyword family must agree with consent; HELP and anything else is rejected.
@@ -142,8 +172,9 @@ begin
 
   begin
     insert into public.sms_consents
-      (phone_e164, consent, method, occurred_at, name, consent_text, consent_version, keyword)
-    values ('+14785550110', true, 'web_form', now(), 'Test Person', 'consent text', 'v-test', 'START');
+      (phone_e164, consent, method, occurred_at, name, consent_text, consent_version, page_url, keyword)
+    values ('+14785550110', true, 'web_form', now(), 'Test Person', 'consent text', 'v-test',
+            'https://www.kygrsolutions.com/sms', 'START');
     raise exception 'web form row with a keyword should be rejected';
   exception when check_violation then null;
   end;

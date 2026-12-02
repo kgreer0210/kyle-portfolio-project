@@ -26,8 +26,9 @@ import type { SmsEffectiveStatus } from "@/lib/notifications";
 
 /**
  * The /sms opt-in form. Stores a proof-of-consent record for every submission
- * and emails Kyle. It never sends a text message: the SMS campaign is not
- * approved, so nothing here talks to an SMS provider.
+ * and emails Kyle a notice (never the number or the consent wording). It
+ * never sends a text message: the SMS campaign is not approved, so nothing
+ * here talks to an SMS provider.
  *
  * The page's form posts JSON from the browser. Without JavaScript it posts
  * application/x-www-form-urlencoded, and this route answers with a 303 back to
@@ -167,13 +168,19 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
   // The record is the proof of consent, so it must be stored before the
   // visitor is told anything succeeded.
   let supabase: ReturnType<typeof createAdminSupabaseClient>;
+  let recordId: string;
   try {
     supabase = createAdminSupabaseClient();
-    const { error } = await supabase.from("sms_consents").insert(record);
+    const { data, error } = await supabase
+      .from("sms_consents")
+      .insert(record)
+      .select("id")
+      .single();
     if (error) {
       console.error("[sms-consent] Failed to store record:", error.code ?? "unknown");
       return { status: "error" };
     }
+    recordId = typeof data?.id === "string" ? data.id : "unknown";
   } catch (error) {
     console.error("[sms-consent] Failed to store record:", errorName(error));
     return { status: "error" };
@@ -185,17 +192,14 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
     ? await lookUpEffectiveStatus(supabase, record.phone_e164)
     : "not-checked";
 
+  // A notice only: the mobile number and consent wording never go to the
+  // email provider. Kyle reads the full record in Supabase by its id.
   await sendSmsConsentEmail({
     name: record.name,
-    phoneE164: record.phone_e164,
     consent: record.consent,
     effectiveStatus,
-    consentText: record.consent_text,
     consentVersion: record.consent_version,
-    submittedAt: record.occurred_at,
-    ipAddress: record.ip_address,
-    userAgent: record.user_agent,
-    pageUrl: record.page_url,
+    recordId,
   });
 
   return { status: record.consent ? "checked" : "unchecked" };

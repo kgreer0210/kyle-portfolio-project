@@ -580,19 +580,20 @@ const SMS_EFFECTIVE_STATUS_LABELS: Record<
   "not-checked": { status: "Not opted in", subject: "box not checked" },
 };
 
+/**
+ * What Kyle's /sms notice may contain. The mobile number and the consent
+ * wording are deliberately absent: SMS opt-in data goes only to the database
+ * and the texting provider, never to the email provider. The full record is
+ * the sms_consents row named by recordId.
+ */
 export interface SmsConsentEmailData {
   name: string;
-  phoneE164: string;
   /** Whether the consent box was checked. */
   consent: boolean;
   effectiveStatus: SmsEffectiveStatus;
-  /** The exact checkbox wording stored for this submission. */
-  consentText: string;
   consentVersion: string;
-  submittedAt: string;
-  ipAddress: string | null;
-  userAgent: string | null;
-  pageUrl: string | null;
+  /** The sms_consents row id. */
+  recordId: string;
 }
 
 export function buildSmsConsentEmail(data: SmsConsentEmailData): {
@@ -604,16 +605,13 @@ export function buildSmsConsentEmail(data: SmsConsentEmailData): {
   const subject = `SMS form: ${data.name} (${label.subject})`;
   const rows: Array<[string, string]> = [
     ["Name", data.name],
-    ["Mobile", `${formatUsPhone(data.phoneE164)} (${data.phoneE164})`],
     ["Box", data.consent ? "Checked" : "Not checked"],
     ["Text status", label.status],
-    ["Checkbox wording shown", data.consentText],
     ["Consent version", data.consentVersion],
-    ["Submitted (UTC)", data.submittedAt],
-    ["IP address", data.ipAddress ?? "unknown"],
-    ["User agent", data.userAgent ?? "unknown"],
-    ["Page", data.pageUrl ?? "unknown"],
+    ["Record id", data.recordId],
   ];
+  const footer =
+    "The full record (mobile number, consent wording, time, IP, user agent, page) is in Supabase: sms_consents, by this record id. No text message was sent.";
 
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto;">
@@ -627,7 +625,7 @@ export function buildSmsConsentEmail(data: SmsConsentEmailData): {
           .join("")}
       </table>
       <p style="margin-top: 24px; color: #666; font-size: 12px;">
-        The full consent record is stored in the sms_consents table. No text message was sent.
+        ${escapeHtml(footer)}
       </p>
     </div>
   `;
@@ -637,7 +635,7 @@ export function buildSmsConsentEmail(data: SmsConsentEmailData): {
     "",
     ...rows.map(([label, value]) => `${label}: ${value}`),
     "",
-    "The full consent record is stored in the sms_consents table. No text message was sent.",
+    footer,
   ].join("\n");
 
   return { subject, html, text };

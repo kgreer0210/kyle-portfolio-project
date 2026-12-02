@@ -117,8 +117,12 @@ use it for texting.
   unknown or stale version gets a "please reload" answer and stores nothing.
   The stored page URL is server-owned too (`smsPageUrlFor`: the production
   `/sms` page, or a preview's own origin + `/sms`), never a submitted value
-  or the Referer. It stores a row, then emails Kyle the record including the
-  exact checkbox wording. It never sends a text or calls Twilio. Without
+  or the Referer. It stores a row, then emails Kyle a notice only: name, box
+  checked or not, effective status, consent version, and the `sms_consents`
+  row id. Never put the mobile number or the consent wording in that email
+  (or anything else sent to Resend): `/privacy` promises SMS opt-in data goes
+  to no third party except the texting provider (Twilio), per carrier error
+  30932 guidance. It never sends a text or calls Twilio. Without
   JavaScript the route redirects to `/sms?status=checked|unchecked|...`
   (`SMS_FORM_STATUSES`).
 - The visitor isn't verified, so the `/sms` response never depends on the
@@ -141,7 +145,9 @@ use it for texting.
   one per event, with `method`:
   - `web_form`: an `/sms` submission, checked or not. This is the opt-in
     proof: name, `phone_e164`, `consent`, the exact `consent_text` and
-    `consent_version`, `occurred_at` (submitted), IP, user agent, page URL.
+    `consent_version`, `occurred_at` (submitted), IP, user agent, page URL
+    (required and non-blank for web form rows; keyword rows may leave it
+    null).
   - `sms_keyword`: a keyword texted to the Business number. Insert
     `consent = false` for STOP-type keywords and `consent = true` for
     START-type keywords, with `keyword` (upper-cased) and `occurred_at`

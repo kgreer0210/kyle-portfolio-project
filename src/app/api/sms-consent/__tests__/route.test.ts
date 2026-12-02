@@ -14,11 +14,16 @@ const sendSmsConsentEmail = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("@/lib/supabase", () => ({
   createAdminSupabaseClient: () => ({
     from: (table: string) => ({
-      insert: async (row: Record<string, unknown>) => {
-        if (db.fail) return { error: { code: "08006" } };
-        db.inserts.push({ table, row });
-        return { error: null };
-      },
+      insert: (row: Record<string, unknown>) => ({
+        select: (columns: string) => ({
+          single: async () => {
+            if (db.fail) return { data: null, error: { code: "08006" } };
+            expect(columns).toBe("id");
+            db.inserts.push({ table, row });
+            return { data: { id: `row-${db.inserts.length}` }, error: null };
+          },
+        }),
+      }),
     }),
     rpc: async (fn: string, args: Record<string, unknown>) => {
       db.rpcCalls.push({ fn, args });
@@ -128,15 +133,35 @@ describe("POST /api/sms-consent", () => {
     expect(row.occurred_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
     // An unchecked form never changes opt-out status, so there's nothing to check.
     expect(db.rpcCalls).toEqual([]);
-    expect(sendSmsConsentEmail).toHaveBeenCalledWith(
-      expect.objectContaining({
-        phoneE164: "+14785550123",
-        consent: false,
-        effectiveStatus: "not-checked",
-        consentText: SMS_CONSENT_TEXT,
-        consentVersion: SMS_CONSENT_VERSION,
-      }),
-    );
+    // A notice only: no mobile number or consent wording goes to the email
+    // provider. The row id points Kyle at the full record in Supabase.
+    expect(sendSmsConsentEmail).toHaveBeenCalledTimes(1);
+    expect(sendSmsConsentEmail).toHaveBeenCalledWith({
+      name: "Pat Client",
+      consent: false,
+      effectiveStatus: "not-checked",
+      consentVersion: SMS_CONSENT_VERSION,
+      recordId: "row-1",
+    });
+    const emailed = JSON.stringify(sendSmsConsentEmail.mock.calls[0]);
+    expect(emailed).not.toContain("4785550123");
+    expect(emailed).not.toContain("555-0123");
+    expect(emailed).not.toContain(SMS_CONSENT_TEXT);
+  });
+
+  it("never puts the mobile number or consent wording in Kyle's email for a checked box", async () => {
+    await POST(jsonRequest({ name: "Pat", phone: "(478) 555-0199", consent: true }));
+    expect(sendSmsConsentEmail).toHaveBeenCalledWith({
+      name: "Pat",
+      consent: true,
+      effectiveStatus: "opted-in",
+      consentVersion: SMS_CONSENT_VERSION,
+      recordId: "row-1",
+    });
+    const emailed = JSON.stringify(sendSmsConsentEmail.mock.calls[0]);
+    expect(emailed).not.toContain("4785550199");
+    expect(emailed).not.toContain("555-0199");
+    expect(emailed).not.toContain("Message & data rates");
   });
 
   const CHECKED_MESSAGE =

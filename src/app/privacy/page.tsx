@@ -36,7 +36,8 @@ export default function PrivacyPage() {
         messages, such as your name, email address, phone number, business
         details, and project requests. Our site uses Google Analytics to
         understand traffic in aggregate, Sentry to diagnose errors, and
-        Cloudflare Turnstile to block spam on our forms. These services may
+        Cloudflare Turnstile to block spam in the site&apos;s chat assistant.
+        These services may
         collect device and usage information such as IP address and browser
         type.
       </p>
@@ -63,17 +64,20 @@ export default function PrivacyPage() {
         whether or not you check the consent box, we store a record of the
         submission: your name, mobile number, whether you checked the box, the
         consent wording shown, the time, your IP address, your browser&apos;s
-        user agent, and the page address. We also email a copy of that record
-        to ourselves through our email provider (Resend). We use a messaging
-        provider (Twilio) only to send and receive our messages. This
-        information is not shared with third parties except as needed to
-        deliver these services or as required by law.
+        user agent, and the page address. We also send ourselves a short email
+        notice through our email provider (Resend) with your name and whether
+        you checked the box. That notice never includes your mobile number or
+        the consent wording; the full record stays in our database.
       </p>
       <p>
-        <strong>Sharing.</strong> We do not sell personal information. We share
-        it only with service providers who help us operate our business (for
-        example, hosting, email, and messaging providers), or when required by
-        law.
+        <strong>Sharing.</strong> We do not sell personal information. Except
+        for mobile phone numbers and text messaging opt-in data, which are
+        excluded from this sharing, we share personal information only with
+        service providers who help us operate our business (for example,
+        hosting and email providers), or when required by law. Text messaging
+        originator opt-in data and consent will not be shared with any third
+        parties, except with the providers that deliver text messages for us
+        (Twilio).
       </p>
       <p>
         <strong>Security and retention.</strong> We use reasonable safeguards
