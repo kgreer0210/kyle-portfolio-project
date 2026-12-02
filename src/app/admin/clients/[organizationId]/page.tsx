@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import ActivityTimeline from "@/components/crm/ActivityTimeline";
 import BillingTypeForm from "@/components/crm/BillingTypeForm";
 import ClientInviteButton from "@/components/crm/ClientInviteButton";
+import ContactPhonesForm from "@/components/crm/ContactPhonesForm";
 import OrgNoteDeleteButton from "@/components/crm/OrgNoteDeleteButton";
 import OrgNoteForm from "@/components/crm/OrgNoteForm";
 import StatusBadge from "@/components/crm/StatusBadge";
@@ -32,6 +33,7 @@ export default async function AdminClientDetailPage({
     { count: openTicketCount },
     { count: totalTicketCount },
     { data: notes },
+    { data: phoneRows },
     activity,
   ] = await Promise.all([
     supabase
@@ -68,6 +70,11 @@ export default async function AdminClientDetailPage({
       .select("id, body, created_at, profiles:author_id(full_name, email)")
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false }),
+    supabase
+      .from("contact_phone_numbers")
+      .select("contact_name, phone_e164")
+      .eq("organization_id", organizationId)
+      .order("created_at", { ascending: true }),
     getOrganizationActivity(organizationId),
   ]);
 
@@ -95,6 +102,9 @@ export default async function AdminClientDetailPage({
     created_at: string;
     profiles?: { full_name?: string | null; email?: string | null } | null;
   }>;
+  const contactPhones = (
+    (phoneRows || []) as Array<{ contact_name: string; phone_e164: string }>
+  ).map((row) => ({ contactName: row.contact_name, phoneE164: row.phone_e164 }));
   const hasArchivedOnboarding = (onboardingResponses || []).length > 0;
   const lastActivityAt = activity[0]?.occurredAt;
   const hasActiveMember = organizationMembers.some(
@@ -348,6 +358,25 @@ export default async function AdminClientDetailPage({
                     <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-text-primary">
                       {organization.notes || "No general notes."}
                     </p>
+                  </div>
+                </div>
+                <div className="mt-4 rounded-lg border border-penn-blue bg-rich-black/40 p-4">
+                  <p className="text-xs font-medium text-text-secondary">
+                    Mobile numbers
+                  </p>
+                  <p className="mt-2 text-sm leading-6 text-text-secondary">
+                    Texts from these numbers match this client. Each number
+                    can belong to only one client. The client can see their
+                    own numbers.
+                  </p>
+                  <div className="mt-4">
+                    <ContactPhonesForm
+                      organizationId={organization.id}
+                      defaultContactName={
+                        organization.primary_contact_name || undefined
+                      }
+                      initialPhones={contactPhones}
+                    />
                   </div>
                 </div>
                 <div className="mt-4 rounded-lg border border-penn-blue bg-rich-black/40 p-4">

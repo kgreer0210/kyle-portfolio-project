@@ -106,6 +106,22 @@ task, request, update, or SOW storage; project work lives in Notion.
   shown at `/admin/clients/[id]/onboarding`; keep `onboardingSteps` and
   `formatFieldValue` in `src/lib/crm.ts` for that page.
 
+### Client setup
+
+Creating a client (`/api/admin/clients`, and the project-create path) never
+sends a portal invite. "Send portal invite" on the client record
+(`/api/admin/clients/[organizationId]/invite`) is the only invite path, and it
+is optional.
+
+Each client contact can have mobile numbers in `contact_phone_numbers`:
+stored in E.164, unique across all clients so a text matches one contact.
+Admins manage them; organization members can only read their own
+organization's numbers (RLS). Normalization and duplicate detection are pure
+in `src/lib/contactPhones.ts` (numbers without `+` are read as US/NANP);
+`src/lib/contactPhoneStore.ts` checks stored numbers and replaces an
+organization's list. The admin form saves the whole list through
+`PUT /api/admin/clients/[organizationId]/phones`.
+
 ### Tickets and AI triage
 
 A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
