@@ -14,6 +14,17 @@ import type {
   TicketType,
 } from "@/types/crm";
 
+/** A STOP-type or START-type keyword texted to the Business number. */
+export interface TextKeywordConsent {
+  phoneE164: string;
+  /** false for STOP-type keywords, true for START-type. */
+  consent: boolean;
+  /** The keyword as received, upper-cased (e.g. "STOP"). */
+  keyword: string;
+  /** When the text was received. */
+  occurredAt: string;
+}
+
 export interface DeskTicket {
   id: string;
   /** Human-facing ticket number (`#12`). */
@@ -144,15 +155,22 @@ export interface TicketStore {
   /** The number that most recently texted about this Ticket, for SMS replies. */
   findTextNumberForTicket(ticketId: string): Promise<string | null>;
 
-  /** Whether the number texted STOP (and not START since). Admin-only data. */
+  /**
+   * Whether the number is opted out now (`sms_is_opted_out`): its latest
+   * keyword, or checked web form, withdrew consent. Admin-only data.
+   */
   isTextOptedOut(phoneE164: string): Promise<boolean>;
   /**
    * Whether the number is saved to a contact with texting turned off in
    * Client setup. Numbers not saved to any contact are not.
    */
   isTextingDisabled(phoneE164: string): Promise<boolean>;
-  /** Record STOP (`optedOut: true`) or START (`optedOut: false`) from a number. */
-  setTextOptOut(phoneE164: string, optedOut: boolean, at: string): Promise<void>;
+  /**
+   * Append a keyword consent event to `sms_consents`: STOP-type keywords
+   * with `consent: false`, START-type with `consent: true`. Never updates
+   * or deletes earlier rows.
+   */
+  recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
   /**
    * Record that a saved contact number got its Client setup welcome text.
    * Returns false when it already had one, so it is sent once per number.

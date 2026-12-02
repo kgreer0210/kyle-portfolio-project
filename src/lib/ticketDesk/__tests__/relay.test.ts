@@ -369,7 +369,28 @@ describe("ticket desk: carrier keywords from Kyle's phone", () => {
     expect(result).toEqual({ status: "carrier_keyword", keyword: "stop" });
     expect(thread(world, ticket.id)).toEqual([]);
     expect(textsToJane()).toHaveLength(before);
-    expect(world.store.textOptOuts.has(testKylePhone)).toBe(true);
+    expect(await world.store.isTextOptedOut(testKylePhone)).toBe(true);
+  });
+
+  it("stops Kyle's Relay alerts after his STOP, until his START", async () => {
+    const world = setup();
+    await world.desk.receiveRelayReply(kyleText("STOP"));
+
+    await textTicket(world, "can you swap the hero image?", "SMin1");
+    expect(alertsToKyle(world.sms)).toEqual([]);
+
+    await world.desk.receiveRelayReply(kyleText("START"));
+    expect(world.store.smsConsents.map((row) => [row.phoneE164, row.consent])).toEqual([
+      [testKylePhone, false],
+      [testKylePhone, true],
+    ]);
+    await world.desk.receiveClientText({
+      from: janePhone,
+      body: "also the footer",
+      providerMessageId: "SMin2",
+      mediaCount: 0,
+    });
+    expect(alertsToKyle(world.sms)).toHaveLength(1);
   });
 });
 
@@ -398,7 +419,12 @@ describe("ticket desk: alerts follow the incoming message", () => {
 
   it("logs no alert when Kyle's phone has opted out, so no reply can follow one", async () => {
     const world = setup();
-    await world.store.setTextOptOut(testKylePhone, true, world.clock.now().toISOString());
+    await world.store.recordTextKeywordConsent({
+      phoneE164: testKylePhone,
+      consent: false,
+      keyword: "STOP",
+      occurredAt: world.clock.now().toISOString(),
+    });
 
     const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
     await world.desk.receiveClientText({

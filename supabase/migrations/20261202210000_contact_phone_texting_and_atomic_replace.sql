@@ -85,6 +85,8 @@ grant select, insert, update, delete on table public.contact_phone_numbers to se
 grant select, insert, update, delete on table public.inbound_texts to service_role;
 grant select, insert, update, delete on table public.organization_notion_links to service_role;
 grant select, insert, update, delete on table public.ticket_notion_tasks to service_role;
-grant select, insert, update, delete on table public.sms_opt_outs to service_role;
 grant select, insert, update, delete on table public.contact_phone_welcome_texts to service_role;
+-- The consent and opt-out record is append-only: the desk inserts keyword
+-- rows and reads through sms_is_opted_out, never updates or deletes.
+grant select, insert on table public.sms_consents to service_role;
 grant select, insert, update, delete on table public.unmatched_texts to service_role;

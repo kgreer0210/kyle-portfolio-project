@@ -33,6 +33,7 @@ import type {
   TriageAnalysis,
   TriageRequest,
   UnmatchedText,
+  TextKeywordConsent,
 } from "@/lib/ticketDesk/ports";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type { BillingType } from "@/types/crm";
@@ -65,8 +66,8 @@ export interface InMemoryTicketStore extends TicketStore {
   adminAuthor: { id: string; email: string } | null;
   /** Claimed inbound texts, with the Ticket each was linked to. */
   readonly inboundTexts: Array<InboundTextClaim & { ticketId: string | null }>;
-  /** Numbers that texted STOP (and not START since), with when. */
-  readonly textOptOuts: Map<string, string>;
+  /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
+  readonly smsConsents: TextKeywordConsent[];
   /** Contact numbers that got their Client setup welcome text, with when. */
   readonly welcomeTexts: Map<string, string>;
   readonly tickets: Map<string, DeskTicket>;
@@ -90,7 +91,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
   const relayAlerts: RelayAlert[] = [];
   const relayReplies: InMemoryTicketStore["relayReplies"] = [];
-  const textOptOuts = new Map<string, string>();
+  const smsConsents: TextKeywordConsent[] = [];
   const welcomeTexts = new Map<string, string>();
   const tickets = new Map<string, DeskTicket>();
   const messages: DeskMessage[] = [];
@@ -129,7 +130,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     relayAlerts,
     relayReplies,
     adminAuthor: { id: "admin-1", email: testAdminEmail },
-    textOptOuts,
+    smsConsents,
     welcomeTexts,
     tickets,
     messages,
@@ -271,7 +272,13 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async isTextOptedOut(phoneE164) {
-      return textOptOuts.has(phoneE164);
+      // sms_is_opted_out: the latest keyword row decides.
+      let latest: TextKeywordConsent | null = null;
+      for (const row of smsConsents) {
+        if (row.phoneE164 !== phoneE164) continue;
+        if (!latest || row.occurredAt >= latest.occurredAt) latest = row;
+      }
+      return latest ? !latest.consent : false;
     },
 
     async isTextingDisabled(phoneE164) {
@@ -280,9 +287,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       );
     },
 
-    async setTextOptOut(phoneE164, optedOut, at) {
-      if (optedOut) textOptOuts.set(phoneE164, at);
-      else textOptOuts.delete(phoneE164);
+    async recordTextKeywordConsent(event) {
+      smsConsents.push({ ...event });
     },
 
     async claimWelcomeText(phoneE164, at) {

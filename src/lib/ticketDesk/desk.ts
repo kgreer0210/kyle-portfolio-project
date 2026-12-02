@@ -5,7 +5,11 @@
  * drive it with the in-memory fakes in `testing.ts`.
  */
 import { ticketStatusLabels } from "@/lib/crm";
-import { BUSINESS_EMAIL } from "@/data/contact";
+import {
+  LEGAL_CONTACT_EMAIL,
+  LEGAL_ENTITY_NAME,
+  SMS_BUSINESS_NUMBER,
+} from "@/data/contact";
 import type {
   DeskEmail,
   DeskPorts,
@@ -114,15 +118,44 @@ export type SetTicketStateResult =
   | { status: "not_found" }
   | { status: "conflict" };
 
-/** Sent once, when a client's text opens a new Ticket. */
-export const TEXT_ACKNOWLEDGEMENT = "Got it — I'll follow up shortly. — Kyle";
+/*
+ * Every text a client can get from the Business number. Each names the
+ * brand, because carriers check the campaign's sample messages against
+ * what is sent. Kyle's own replies on a Text Ticket are sent as he wrote
+ * them.
+ */
 
-/** The reply to HELP (and INFO): who this is and how to reach Kyle. */
-export const TEXT_HELP_REPLY = `KYGR Solutions: Kyle's business line. Text here anytime, or email ${BUSINESS_EMAIL}. Msg & data rates may apply. Reply STOP to opt out.`;
+/** Sent once, when a client's text opens a new Ticket. */
+export const TEXT_ACKNOWLEDGEMENT = "KYGR Solutions: Got it — I'll follow up shortly. — Kyle";
 
 /** Sent once to each contact number saved during Client setup. */
 export const WELCOME_TEXT =
-  "This is Kyle's business line. Text here anytime and I'll track it. Reply STOP to opt out.";
+  "KYGR Solutions: This is Kyle's business line. Text here anytime and I'll track it. Msg & data rates may apply. Reply HELP for help, STOP to opt out.";
+
+/** The single Done notice for a Text Ticket, sent instead of the Done email. */
+export function doneText(ticketNumber: number): string {
+  return `KYGR Solutions: I've finished ticket #${ticketNumber}. Reply here if anything still needs work.`;
+}
+
+/*
+ * The replies to carrier keywords. Twilio sends these, not the desk: the
+ * Messaging Service always answers STOP, START and HELP itself (the keywords
+ * are reserved) and blocks every send after STOP, so a desk reply would be a
+ * second confirmation or fail. Kyle pastes these into the Messaging
+ * Service's Advanced Opt-Out settings (AGENTS.md, "Texting opt-out and the
+ * welcome text"); they live here so the copy has one home and a test.
+ */
+
+/** Twilio Advanced Opt-Out: the Opt-Out (STOP) confirmation. */
+export const TEXT_STOP_REPLY =
+  "KYGR Solutions: You're unsubscribed and will get no more texts from this number. Reply START to resubscribe.";
+
+/** Twilio Advanced Opt-Out: the Opt-In (START) confirmation. */
+export const TEXT_START_REPLY =
+  "KYGR Solutions: You're resubscribed. Text here anytime. Msg & data rates may apply. Reply HELP for help, STOP to opt out.";
+
+/** Twilio Advanced Opt-Out: the Help (HELP, INFO) reply. */
+export const TEXT_HELP_REPLY = `${LEGAL_ENTITY_NAME}: Kyle's business line. For help, text ${SMS_BUSINESS_NUMBER} or email ${LEGAL_CONTACT_EMAIL}. Msg & data rates may apply. Reply STOP to opt out.`;
 
 /**
  * A text the desk tried to send. `not_sent` covers a disabled gateway (no
@@ -296,9 +329,11 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * STOP, START and HELP from any number: record or clear its opt-out, or
-   * answer HELP. Retries are claimed like any inbound text, so HELP is
-   * answered once.
+   * STOP, START and HELP from any number. STOP-type and START-type keywords
+   * are recorded as consent events (`sms_consents`); HELP records nothing.
+   * The desk sends no reply: Twilio's Messaging Service answers all three
+   * (see TEXT_STOP_REPLY). Retries are claimed like any inbound text, so a
+   * keyword is recorded once.
    */
   async function handleCarrierKeyword(
     input: ClientTextInput,
@@ -313,10 +348,13 @@ export function createTicketDesk(ports: DeskPorts) {
     if (!claimed) return { status: "duplicate" };
 
     try {
-      if (keyword === "help") {
-        await sendText({ to: input.from, body: TEXT_HELP_REPLY });
-      } else {
-        await store.setTextOptOut(input.from, keyword === "stop", receivedAt);
+      if (keyword !== "help") {
+        await store.recordTextKeywordConsent({
+          phoneE164: input.from,
+          consent: keyword === "start",
+          keyword: input.body.trim().toUpperCase(),
+          occurredAt: receivedAt,
+        });
       }
       return { status: "carrier_keyword", keyword };
     } catch (error) {
@@ -400,9 +438,9 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Kyle's reply on a Text Ticket goes to the client as a text from the
-   * Business number, to whoever last texted about it. Returns false when
-   * there is no number to text, so the caller can email instead.
+   * Kyle's reply (or the Done notice) on a Text Ticket goes to the client as
+   * a text from the Business number, to whoever last texted about it.
+   * Returns false when it wasn't sent, so the caller can email instead.
    */
   async function textReplyToClient(ticket: DeskTicket, body: string): Promise<boolean> {
     const to = await store.findTextNumberForTicket(ticket.id);
@@ -416,7 +454,7 @@ export function createTicketDesk(ports: DeskPorts) {
       return false;
     }
     if (sent.status !== "sent") {
-      console.warn(`[ticket-desk] reply text not sent on ticket #${ticket.number}; emailing`);
+      console.warn(`[ticket-desk] text not sent on ticket #${ticket.number}; emailing`);
       return false;
     }
     return true;
@@ -1254,8 +1292,14 @@ export function createTicketDesk(ports: DeskPorts) {
         .catch(logFailure("status note insert failed"));
 
       if (plan.notifyClientDone && messagesClient(ticket.channel)) {
-        const to = await store.listOrganizationMemberEmails(ticket.organizationId);
-        await send({ kind: "done", to, ticket: { ...ticket, status: next } });
+        // A Text Ticket's Done notice is a text, like Kyle's replies; it is
+        // emailed only when the text can't be sent.
+        const texted =
+          ticket.channel === "text" && (await textReplyToClient(ticket, doneText(ticket.number)));
+        if (!texted) {
+          const to = await store.listOrganizationMemberEmails(ticket.organizationId);
+          await send({ kind: "done", to, ticket: { ...ticket, status: next } });
+        }
       }
 
       return { status: "changed", from: ticket.status, to: next };

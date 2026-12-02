@@ -210,12 +210,13 @@ webhook must be configured with exactly that URL. It then calls the desk's
 - The 3-day join rule: a text joins the organization's most recently active
   Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
   reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
-  client gets one acknowledgement ("Got it — I'll follow up shortly. — Kyle"),
+  client gets one acknowledgement (`TEXT_ACKNOWLEDGEMENT`),
   and triage plus Kyle's Relay alert run after the response, as for Portal
   Tickets.
 - Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
   number, instead of a client email (or by email if that number opted out).
+  The Done notice does the same (`doneText`, emailed if the text isn't sent).
 
 ### Relay alerts and Relay replies (ADR-0002)
 
@@ -251,7 +252,8 @@ Kyle's text back to the Business number is a Relay reply:
   plus the reason. A rejected reply also texts Kyle a short notice (not an
   alert, so it can't be answered).
 - A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
-  a keyword (opt-out, opt-in, help reply), never relayed to a client.
+  a keyword (consent row; Twilio sends the reply), never relayed to a
+  client.
 - If the latest alert is an "[unknown]" alert, IGNORE dismisses that
   Unmatched text (outcome `ignored`); any other reply is rejected
   (`unmatched_text`) so nothing reaches an unknown number, unless Kyle has
@@ -286,16 +288,22 @@ Email replies and the admin Ticket page remain as backup reply paths.
 
 ### Texting opt-out and the welcome text
 
-- STOP (and STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT, REVOKE, OPTOUT) from any
-  number records an opt-out in `sms_opt_outs`; START (YES, UNSTOP) clears it.
-  HELP (INFO) gets `TEXT_HELP_REPLY` from the desk. Keywords are claimed in
-  `inbound_texts` like any text, so a retried webhook does nothing twice.
-  The keyword lists are in `src/lib/ticketDesk/rules.ts` (`carrierKeyword`).
+- Opt-outs live in `sms_consents`, the one consent and opt-out record (see
+  "Legal pages and SMS consent"). STOP (and STOPALL, UNSUBSCRIBE, CANCEL,
+  END, QUIT, REVOKE, OPTOUT) from any number appends an `sms_keyword` row
+  with `consent = false`; START (YES, UNSTOP) appends one with
+  `consent = true` (`recordTextKeywordConsent` in `production.ts`). HELP
+  (INFO) records nothing. "Opted out" is `sms_is_opted_out` (the store's
+  `isTextOptedOut`). Keywords are claimed in `inbound_texts` like any text,
+  so a retried webhook records once. The keyword lists are in
+  `src/lib/ticketDesk/rules.ts` (`carrierKeyword`) and match Twilio's.
+- This includes `KYLE_PERSONAL_PHONE`: his STOP stops his Relay alerts
+  until his START.
 - The desk never texts an opted-out number, or one saved with texting off
   (`texting_enabled = false`, status `texting_off`): acknowledgements,
-  replies, the welcome text, and any future text (Done notices, ...). Every desk text goes
-  through `sendText` (or the guarded gateway inside `createTicketDesk`); never
-  call the raw SMS gateway from new desk code.
+  replies, Done notices, the welcome text, and any future text. Every desk
+  text goes through `sendText` (or the guarded gateway inside
+  `createTicketDesk`); never call the raw SMS gateway from new desk code.
 - Client setup: saving a new contact number with texting on, or turning
   texting on for a saved one (client creation or the client record), sends
   `WELCOME_TEXT` after the response, once per number
@@ -303,11 +311,46 @@ Email replies and the admin Ticket page remain as backup reply paths.
   that wasn't sent (gateway disabled, Twilio error) isn't recorded. Kyle can
   resend it per number on the client record
   (`POST /api/admin/clients/[organizationId]/phones/welcome`).
-- `sms_opt_outs` and `contact_phone_welcome_texts` are service-role only,
+- `sms_consents` and `contact_phone_welcome_texts` are service-role only,
   like `inbound_texts`.
-- Twilio's Messaging Service also has its own opt-out handling, which sends
-  the STOP/START confirmations. Its HELP auto-reply should be turned off (or
-  match `TEXT_HELP_REPLY`) so a client doesn't get two HELP replies.
+- Nothing is texted unless `SMS_GATEWAY_MODE=live`; it defaults to
+  `disabled`, which only logs.
+
+#### Client texts and who sends them
+
+Every text a client can get is a constant in `src/lib/ticketDesk/desk.ts`
+and starts with the brand, because carriers compare the campaign's sample
+messages with what is sent (`textOptOut.test.ts` pins the copy). Change a
+constant only together with the Twilio campaign samples and, for the three
+keyword replies, the Advanced Opt-Out settings.
+
+| Text | Constant | Sent by |
+| --- | --- | --- |
+| Welcome (Client setup) | `WELCOME_TEXT` | the desk |
+| New-Ticket acknowledgement | `TEXT_ACKNOWLEDGEMENT` | the desk |
+| Done notice on a Text Ticket | `doneText(number)` | the desk |
+| Kyle's replies on a Text Ticket | his own words | the desk |
+| STOP confirmation | `TEXT_STOP_REPLY` | Twilio Advanced Opt-Out |
+| START confirmation | `TEXT_START_REPLY` | Twilio Advanced Opt-Out |
+| HELP reply | `TEXT_HELP_REPLY` | Twilio Advanced Opt-Out |
+
+Twilio owns the keyword replies. Its Messaging Service always answers STOP,
+START and HELP on a long code (the keywords are reserved and can't be
+removed), with its generic default text unless Advanced Opt-Out is on, and
+after a STOP it refuses every send to that number (error 21610). A desk
+reply would therefore be a second confirmation, or fail. The desk sends
+none and only records consent.
+
+Twilio setup (Messaging Service → Opt-Out): turn **Advanced Opt-Out on** and
+set the Standard Opt-Out keywords to:
+
+- Opt-Out: `stop, stopall, unsubscribe, cancel, end, quit, revoke, optout`,
+  message `TEXT_STOP_REPLY`.
+- Opt-In: `start, yes, unstop`, message `TEXT_START_REPLY`.
+- Help: `help, info`, message `TEXT_HELP_REPLY`.
+
+Twilio still posts these texts to the webhook, so the desk records them.
+Keep the keyword lists in step with `carrierKeyword`.
 
 ### Logged tickets
 
@@ -324,8 +367,9 @@ the Android share sheet (see Admin workspace).
 A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
 see GLOSSARY.md). Admin may set any of the three. A public client reply on a
 Waiting-on-client or Done Ticket reopens it to Open (`statusAfterReply` in
-`src/lib/ticketDesk/rules.ts`). The only status email a client gets is one Done
-notice when a Ticket moves to Done. Nothing nudges or
+`src/lib/ticketDesk/rules.ts`). The only status message a client gets is one Done
+notice when a Ticket moves to Done (a text for Text Tickets, otherwise an
+email). Nothing nudges or
 auto-resolves Tickets. The portal's open view is Open plus Waiting on client.
 
 New client tickets are triaged after creation (the desk's `followUp`, run with

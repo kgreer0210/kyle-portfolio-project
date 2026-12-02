@@ -268,21 +268,23 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     },
 
     async isTextOptedOut(phoneE164) {
-      const { data, error } = await supabase
-        .from("sms_opt_outs")
-        .select("phone_e164")
-        .eq("phone_e164", phoneE164)
-        .maybeSingle();
+      // The one consent and opt-out record (`sms_consents`, #175) decides.
+      const { data, error } = await supabase.rpc("sms_is_opted_out", {
+        p_phone_e164: phoneE164,
+      });
       if (error) throw error;
-      return Boolean(data);
+      return data === true;
     },
 
-    async setTextOptOut(phoneE164, optedOut, at) {
-      const { error } = optedOut
-        ? await supabase
-            .from("sms_opt_outs")
-            .upsert({ phone_e164: phoneE164, opted_out_at: at }, { onConflict: "phone_e164" })
-        : await supabase.from("sms_opt_outs").delete().eq("phone_e164", phoneE164);
+    async recordTextKeywordConsent(event) {
+      // Append-only: a later START or STOP is a new row, never an update.
+      const { error } = await supabase.from("sms_consents").insert({
+        phone_e164: event.phoneE164,
+        consent: event.consent,
+        method: "sms_keyword",
+        keyword: event.keyword,
+        occurred_at: event.occurredAt,
+      });
       if (error) throw error;
     },
 

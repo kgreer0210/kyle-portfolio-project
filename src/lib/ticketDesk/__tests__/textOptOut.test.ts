@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  doneText,
   TEXT_ACKNOWLEDGEMENT,
   TEXT_HELP_REPLY,
+  TEXT_START_REPLY,
+  TEXT_STOP_REPLY,
   WELCOME_TEXT,
 } from "@/lib/ticketDesk/desk";
 import { createTestDesk, testAdminEmail } from "@/lib/ticketDesk/testing";
@@ -32,13 +35,16 @@ function text(body: string, from = janePhone) {
 }
 
 describe("ticket desk: STOP, START and HELP", () => {
-  it("records STOP as an opt-out and creates no Ticket", async () => {
+  it("records STOP as a consent-withdrawn keyword row and creates no Ticket", async () => {
     const { desk, store, sms } = setup();
 
     const result = await desk.receiveClientText(text("Stop"));
 
     expect(result).toEqual({ status: "carrier_keyword", keyword: "stop" });
-    expect(store.textOptOuts.has(janePhone)).toBe(true);
+    expect(store.smsConsents).toEqual([
+      expect.objectContaining({ phoneE164: janePhone, consent: false, keyword: "STOP" }),
+    ]);
+    expect(await store.isTextOptedOut(janePhone)).toBe(true);
     expect(store.tickets.size).toBe(0);
     expect(sms.sent).toEqual([]);
   });
@@ -84,7 +90,7 @@ describe("ticket desk: STOP, START and HELP", () => {
 
     expect(sent).toEqual({ status: "opted_out" });
     expect(sms.sent).toEqual([]);
-    expect(store.textOptOuts.has(janePhone)).toBe(true);
+    expect(await store.isTextOptedOut(janePhone)).toBe(true);
   });
 
   it("resumes texts after START", async () => {
@@ -95,19 +101,39 @@ describe("ticket desk: STOP, START and HELP", () => {
     await desk.receiveClientText(text("The contact form is broken again"));
 
     expect(result).toEqual({ status: "carrier_keyword", keyword: "start" });
-    expect(store.textOptOuts.has(janePhone)).toBe(false);
+    // Append-only: START adds a row; the STOP row stays as history.
+    expect(store.smsConsents.map((row) => [row.keyword, row.consent])).toEqual([
+      ["STOP", false],
+      ["START", true],
+    ]);
+    expect(await store.isTextOptedOut(janePhone)).toBe(false);
     expect(store.tickets.size).toBe(1);
     expect(sms.sent).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
   });
 
-  it("answers HELP with a short contact message and creates no Ticket", async () => {
+  it("sends no keyword replies itself: Twilio answers STOP, START and HELP", async () => {
     const { desk, store, sms } = setup();
 
     const result = await desk.receiveClientText(text("HELP"));
+    await desk.receiveClientText(text("info"));
+    await desk.receiveClientText(text("STOP"));
+    await desk.receiveClientText(text("START"));
 
     expect(result).toEqual({ status: "carrier_keyword", keyword: "help" });
     expect(store.tickets.size).toBe(0);
-    expect(sms.sent).toEqual([{ to: janePhone, body: TEXT_HELP_REPLY }]);
+    expect(sms.sent).toEqual([]);
+    // HELP is not a consent event.
+    expect(store.smsConsents.map((row) => row.keyword)).toEqual(["STOP", "START"]);
+  });
+
+  it("records a retried keyword webhook once", async () => {
+    const { desk, store } = setup();
+    const stop = text("STOP");
+
+    await desk.receiveClientText(stop);
+    expect(await desk.receiveClientText(stop)).toEqual({ status: "duplicate" });
+
+    expect(store.smsConsents).toHaveLength(1);
   });
 
   it("records opt-outs from numbers not saved to any client", async () => {
@@ -117,7 +143,7 @@ describe("ticket desk: STOP, START and HELP", () => {
     await desk.receiveClientText(text("STOP", stranger));
     await desk.receiveClientText(text("HELP", stranger));
 
-    expect(store.textOptOuts.has(stranger)).toBe(true);
+    expect(await store.isTextOptedOut(stranger)).toBe(true);
     expect(store.tickets.size).toBe(0);
     expect(sms.sent).toEqual([]);
   });
@@ -143,9 +169,7 @@ describe("ticket desk: Client setup welcome text", () => {
     expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "already_sent" });
 
     expect(sms.sent).toEqual([{ to: janePhone, body: WELCOME_TEXT }]);
-    expect(WELCOME_TEXT).toBe(
-      "This is Kyle's business line. Text here anytime and I'll track it. Reply STOP to opt out.",
-    );
+
   });
 
   it("lets Kyle resend the welcome text", async () => {
@@ -223,5 +247,70 @@ describe("ticket desk: a number saved with texting turned off", () => {
     expect(mailer.sentOf("reply")).toEqual([
       expect.objectContaining({ to: ["jane@acme.com"], body: "Fixed." }),
     ]);
+  });
+});
+
+describe("ticket desk: the Done notice on a Text Ticket", () => {
+  it("is a text to the number that texted, not an email", async () => {
+    const { desk, sms, mailer } = setup();
+    const opened = await desk.receiveClientText(text("The contact form is broken again"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    sms.sent.length = 0;
+
+    await desk.setTicketState({ ticketId: opened.ticket.id, status: "done", actorId: kyle.id });
+
+    expect(sms.sent).toEqual([{ to: janePhone, body: doneText(opened.ticket.number) }]);
+    expect(mailer.sentOf("done")).toEqual([]);
+  });
+
+  it("is emailed instead when the client opted out", async () => {
+    const { desk, sms, mailer } = setup();
+    const opened = await desk.receiveClientText(text("The contact form is broken again"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    await desk.receiveClientText(text("STOP"));
+    sms.sent.length = 0;
+
+    await desk.setTicketState({ ticketId: opened.ticket.id, status: "done", actorId: kyle.id });
+
+    expect(sms.sent).toEqual([]);
+    expect(mailer.sentOf("done")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"] }),
+    ]);
+  });
+});
+
+describe("client texts: carrier sample messages", () => {
+  // Kyle pastes these into the Twilio campaign and Advanced Opt-Out; change
+  // them only together with those settings.
+  it("keeps the exact copy", () => {
+    expect(WELCOME_TEXT).toBe(
+      "KYGR Solutions: This is Kyle's business line. Text here anytime and I'll track it. Msg & data rates may apply. Reply HELP for help, STOP to opt out.",
+    );
+    expect(TEXT_ACKNOWLEDGEMENT).toBe("KYGR Solutions: Got it — I'll follow up shortly. — Kyle");
+    expect(doneText(12)).toBe(
+      "KYGR Solutions: I've finished ticket #12. Reply here if anything still needs work.",
+    );
+    expect(TEXT_HELP_REPLY).toBe(
+      "KYGR Solutions LLC: Kyle's business line. For help, text (478) 777-5799 or email kylegreer@kygrsolutions.com. Msg & data rates may apply. Reply STOP to opt out.",
+    );
+    expect(TEXT_STOP_REPLY).toBe(
+      "KYGR Solutions: You're unsubscribed and will get no more texts from this number. Reply START to resubscribe.",
+    );
+    expect(TEXT_START_REPLY).toBe(
+      "KYGR Solutions: You're resubscribed. Text here anytime. Msg & data rates may apply. Reply HELP for help, STOP to opt out.",
+    );
+  });
+
+  it("names the brand in every message", () => {
+    for (const message of [
+      WELCOME_TEXT,
+      TEXT_ACKNOWLEDGEMENT,
+      doneText(1),
+      TEXT_HELP_REPLY,
+      TEXT_STOP_REPLY,
+      TEXT_START_REPLY,
+    ]) {
+      expect(message.startsWith("KYGR Solutions")).toBe(true);
+    }
   });
 });

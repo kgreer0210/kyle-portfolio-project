@@ -61,9 +61,16 @@ not a Ticket: assigning it to a client opens a Ticket from it, and ignoring it
 only marks it ignored, so it never becomes one.
 _Avoid_: Triage (that means the AI analysis of a new Ticket), lead (until assigned as one)
 
+**SMS consent**:
+A number's choice to get texts from the Business number: opted in through the
+/sms form or START, or opted out with STOP. Every choice is one row in the
+consent and opt-out record; the latest one decides. HELP is not a choice.
+_Avoid_: Subscription, opt-out list
+
 **Ticket state**:
-Open, Waiting on client, or Done. Done means Kyle finished the work; a new
-client message on a Done Ticket reopens it.
+Open, Waiting on client, or Done. Done means Kyle finished the work, and the
+client gets one Done notice (a text for a Text Ticket); a new client message
+on a Done Ticket reopens it.
 _Avoid_: Resolved, closed, in progress
 
 **Relay alert**:

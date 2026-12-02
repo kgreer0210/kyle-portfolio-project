@@ -170,8 +170,8 @@ describe("ticket desk: client text to the Business number", () => {
     }
 
     expect(store.tickets.size).toBe(0);
-    // Only HELP gets a reply (see textOptOut.test.ts).
-    expect(sms.sent).toHaveLength(1);
+    // Twilio answers keywords, not the desk (see textOptOut.test.ts).
+    expect(sms.sent).toEqual([]);
   });
 
   it("never opens a Ticket for a number not saved to any client", async () => {
