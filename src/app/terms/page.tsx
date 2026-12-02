@@ -6,6 +6,7 @@ import {
   LEGAL_EFFECTIVE_DATE,
   LEGAL_ENTITY_NAME,
   SMS_BUSINESS_NUMBER,
+  SMS_BUSINESS_NUMBER_HREF,
 } from "@/data/contact";
 
 export const metadata: Metadata = {
@@ -38,7 +39,9 @@ export default function TermsPage() {
       </h2>
       <ul className="list-disc space-y-3 pl-5">
         <li>
-          <strong>Program:</strong> KYGR Solutions Client Support texts.
+          <strong>Program:</strong> KYGR Solutions Client Support texts, sent
+          by {LEGAL_ENTITY_NAME} from{" "}
+          <a href={SMS_BUSINESS_NUMBER_HREF}>{SMS_BUSINESS_NUMBER}</a>.
         </li>
         <li>
           <strong>Who it&apos;s for:</strong> Existing KYGR Solutions clients
@@ -55,16 +58,15 @@ export default function TermsPage() {
           requests.
         </li>
         <li>
-          <strong>Cost:</strong> Message and data rates may apply.
+          <strong>Cost:</strong> Msg &amp; data rates may apply.
         </li>
         <li>
           <strong>Opt out:</strong> Reply STOP at any time to stop all
           messages. Reply START to resume.
         </li>
         <li>
-          <strong>Help:</strong> Reply HELP, email{" "}
-          <a href={`mailto:${LEGAL_CONTACT_EMAIL}`}>{LEGAL_CONTACT_EMAIL}</a>,
-          or call {SMS_BUSINESS_NUMBER}.
+          <strong>Help:</strong> Reply HELP to {SMS_BUSINESS_NUMBER} or email{" "}
+          <a href={`mailto:${LEGAL_CONTACT_EMAIL}`}>{LEGAL_CONTACT_EMAIL}</a>.
         </li>
         <li>
           <strong>Carriers:</strong> Carriers are not liable for delayed or

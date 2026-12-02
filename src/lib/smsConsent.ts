@@ -92,14 +92,23 @@ export function parseSmsConsentInput(
   };
 }
 
-/** Row stored in `public.sms_consents`, one per submission. */
+/**
+ * How a row in `public.sms_consents` was given: the /sms form, or a keyword
+ * (STOP, START, ...) texted to the Business number. See the migration and
+ * AGENTS.md for the "opted out now" rule (`sms_is_opted_out`).
+ */
+export type SmsConsentMethod = "web_form" | "sms_keyword";
+
+/** Web form row stored in `public.sms_consents`, one per submission. */
 export interface SmsConsentRecord {
+  method: "web_form";
   name: string;
   phone_e164: string;
   consent: boolean;
   consent_text: string;
   consent_version: string;
-  submitted_at: string;
+  /** When the form was submitted (UTC ISO). */
+  occurred_at: string;
   ip_address: string | null;
   user_agent: string | null;
   page_url: string | null;
@@ -143,12 +152,13 @@ export function buildSmsConsentRecord({
   now: Date;
 }): SmsConsentRecord {
   return {
+    method: "web_form",
     name: submission.name,
     phone_e164: submission.phoneE164,
     consent: submission.consent,
     consent_text: SMS_CONSENT_TEXT,
     consent_version: SMS_CONSENT_VERSION,
-    submitted_at: now.toISOString(),
+    occurred_at: now.toISOString(),
     ip_address: ipAddress,
     user_agent: clip(userAgent, MAX_USER_AGENT_LENGTH),
     page_url: pageUrl,

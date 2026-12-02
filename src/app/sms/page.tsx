@@ -1,6 +1,11 @@
 import type { Metadata } from "next";
 import LegalPage from "@/components/LegalPage";
 import SmsOptInForm, { type SmsFormStatus } from "@/components/SmsOptInForm";
+import {
+  LEGAL_ENTITY_NAME,
+  SMS_BUSINESS_NUMBER,
+  SMS_BUSINESS_NUMBER_HREF,
+} from "@/data/contact";
 import { firstParam } from "@/lib/searchParams";
 
 export const metadata: Metadata = {
@@ -32,8 +37,10 @@ export default async function SmsPage({ searchParams }: SmsPageProps) {
   return (
     <LegalPage title="Get project updates by text">
       <p>
-        Existing KYGR Solutions clients can text our support line for website
-        and app requests.
+        Existing KYGR Solutions clients can text the {LEGAL_ENTITY_NAME}{" "}
+        support line at{" "}
+        <a href={SMS_BUSINESS_NUMBER_HREF}>{SMS_BUSINESS_NUMBER}</a> for
+        website and app requests. Sign up below; checking the box is optional.
       </p>
       <SmsOptInForm initialStatus={initialStatus} />
     </LegalPage>

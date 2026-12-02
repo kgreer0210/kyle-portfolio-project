@@ -20,10 +20,13 @@ export const GOOGLE_REVIEWS_URL =
   "https://search.google.com/local/reviews?placeid=ChIJ_7MnBwA7RQoRIdHZRWH_hw8";
 
 /**
- * The business texting number for the SMS program (Privacy Policy, Terms, and
- * the /sms opt-in page). Placeholder until the number is supplied.
+ * The Business number: the Twilio texting line for the SMS program (Privacy
+ * Policy, Terms, and the /sms opt-in page). Not the phone number above, which
+ * stays the line for calls.
  */
-export const SMS_BUSINESS_NUMBER = "[BUSINESS_NUMBER]";
+export const SMS_BUSINESS_NUMBER = "(478) 777-5799";
+export const SMS_BUSINESS_NUMBER_E164 = "+14787775799";
+export const SMS_BUSINESS_NUMBER_HREF = `sms:${SMS_BUSINESS_NUMBER_E164}`;
 
 /** Registered legal entity named on the legal pages and the SMS consent. */
 export const LEGAL_ENTITY_NAME = "KYGR Solutions LLC";

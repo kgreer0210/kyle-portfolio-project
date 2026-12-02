@@ -112,7 +112,7 @@ async function handle(
     phoneE164: record.phone_e164,
     consent: record.consent,
     consentVersion: record.consent_version,
-    submittedAt: record.submitted_at,
+    submittedAt: record.occurred_at,
     ipAddress: record.ip_address,
     userAgent: record.user_agent,
     pageUrl: record.page_url,

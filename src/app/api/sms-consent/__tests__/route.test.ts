@@ -83,6 +83,7 @@ describe("POST /api/sms-consent", () => {
     const { table, row } = db.inserts[0];
     expect(table).toBe("sms_consents");
     expect(row).toMatchObject({
+      method: "web_form",
       name: "Pat Client",
       phone_e164: "+14785550123",
       consent: false,
@@ -92,7 +93,7 @@ describe("POST /api/sms-consent", () => {
       user_agent: "TestBrowser/1.0",
       page_url: "https://www.kygrsolutions.com/sms",
     });
-    expect(row.submitted_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(row.occurred_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
     expect(sendSmsConsentEmail).toHaveBeenCalledWith(
       expect.objectContaining({ phoneE164: "+14785550123", consent: false }),
     );
@@ -105,7 +106,7 @@ describe("POST /api/sms-consent", () => {
     expect(await response.json()).toEqual({
       consent: true,
       message:
-        "Thanks — you're set. Save [BUSINESS_NUMBER] in your contacts as KYGR Solutions.",
+        "Thanks — you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
     });
     expect(db.inserts[0].row.consent).toBe(true);
   });

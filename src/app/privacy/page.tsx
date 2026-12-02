@@ -6,6 +6,7 @@ import {
   LEGAL_ENTITY_NAME,
   LEGAL_MAILING_ADDRESS,
   SMS_BUSINESS_NUMBER,
+  SMS_BUSINESS_NUMBER_HREF,
 } from "@/data/contact";
 
 export const metadata: Metadata = {
@@ -32,7 +33,11 @@ export default function PrivacyPage() {
         <strong>Information we collect.</strong> Information you provide
         through our contact form, scheduling tools, email, phone, or text
         messages, such as your name, email address, phone number, business
-        details, and project requests.
+        details, and project requests. Our site uses Google Analytics to
+        understand traffic in aggregate, Sentry to diagnose errors, and
+        Cloudflare Turnstile to block spam on our forms. These services may
+        collect device and usage information such as IP address and browser
+        type.
       </p>
       <p>
         <strong>How we use it.</strong> To respond to inquiries, deliver and
@@ -68,8 +73,8 @@ export default function PrivacyPage() {
       </p>
       <p>
         <strong>Contact.</strong> {LEGAL_ENTITY_NAME}, {LEGAL_MAILING_ADDRESS}{" "}
-        · <a href={`mailto:${LEGAL_CONTACT_EMAIL}`}>{LEGAL_CONTACT_EMAIL}</a> ·{" "}
-        {SMS_BUSINESS_NUMBER}
+        · <a href={`mailto:${LEGAL_CONTACT_EMAIL}`}>{LEGAL_CONTACT_EMAIL}</a> ·
+        Text <a href={SMS_BUSINESS_NUMBER_HREF}>{SMS_BUSINESS_NUMBER}</a>
       </p>
     </LegalPage>
   );

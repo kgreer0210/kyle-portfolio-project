@@ -48,7 +48,13 @@ describe("/privacy", () => {
       "Mobile phone numbers and SMS opt-in data and consent will not be shared with, or sold to, any third parties or affiliates for marketing or promotional purposes.",
     );
     expect(body).toContain(
-      "Contact. KYGR Solutions LLC, 162 Amelia Drive, Byron, GA 31008 · kylegreer@kygrsolutions.com · [BUSINESS_NUMBER]",
+      "Contact. KYGR Solutions LLC, 162 Amelia Drive, Byron, GA 31008 · kylegreer@kygrsolutions.com · Text (478) 777-5799",
+    );
+    expect(body).toContain(
+      "Our site uses Google Analytics to understand traffic in aggregate, Sentry to diagnose errors, and Cloudflare Turnstile to block spam on our forms. These services may collect device and usage information such as IP address and browser type.",
+    );
+    expect(doc.querySelector('a[href="sms:+14787775799"]')?.textContent).toBe(
+      "(478) 777-5799",
     );
     expectNothingHidden(doc);
   });
@@ -63,10 +69,14 @@ describe("/terms", () => {
     );
     expect(doc.getElementById("sms-terms")?.textContent).toBe("SMS Program Terms");
     expect(body).toContain("These terms are governed by the laws of the State of Georgia.");
-    expect(body).toContain("Program: KYGR Solutions Client Support texts.");
+    expect(body).toContain(
+      "Program: KYGR Solutions Client Support texts, sent by KYGR Solutions LLC from (478) 777-5799.",
+    );
+    expect(body).toContain("Frequency: Message frequency varies based on your requests.");
+    expect(body).toContain("Cost: Msg & data rates may apply.");
     expect(body).toContain("Opt out: Reply STOP at any time to stop all messages. Reply START to resume.");
     expect(body).toContain(
-      "Help: Reply HELP, email kylegreer@kygrsolutions.com, or call [BUSINESS_NUMBER].",
+      "Help: Reply HELP to (478) 777-5799 or email kylegreer@kygrsolutions.com.",
     );
     expect(body).toContain("Carriers: Carriers are not liable for delayed or undelivered messages.");
     expect(doc.querySelector('a[href="/privacy"]')?.textContent).toBe("Privacy Policy");
@@ -86,7 +96,10 @@ describe("/sms", () => {
     const doc = await smsDocument();
     expect(doc.querySelector("h1")?.textContent).toBe("Get project updates by text");
     expect(text(doc)).toContain(
-      "Existing KYGR Solutions clients can text our support line for website and app requests.",
+      "Existing KYGR Solutions clients can text the KYGR Solutions LLC support line at (478) 777-5799 for website and app requests.",
+    );
+    expect(doc.querySelector('a[href="sms:+14787775799"]')?.textContent).toBe(
+      "(478) 777-5799",
     );
 
     const form = doc.querySelector("form")!;
@@ -122,7 +135,7 @@ describe("/sms", () => {
 
   it("shows the outcome after a form post without JavaScript", async () => {
     expect(text(await smsDocument("opted-in"))).toContain(
-      "Thanks — you're set. Save [BUSINESS_NUMBER] in your contacts as KYGR Solutions.",
+      "Thanks — you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
     );
     expect(text(await smsDocument("not-opted-in"))).toContain(
       "Thanks — we got your info. You have not opted in to text messages.",

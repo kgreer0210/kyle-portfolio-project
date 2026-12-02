@@ -51,7 +51,7 @@ describe("SmsOptInForm", () => {
 
     expect(
       await screen.findByText(
-        "Thanks — you're set. Save [BUSINESS_NUMBER] in your contacts as KYGR Solutions.",
+        "Thanks — you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
       ),
     ).toBeTruthy();
     expect(sentBody().consent).toBe(true);

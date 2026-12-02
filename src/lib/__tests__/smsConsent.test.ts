@@ -84,12 +84,13 @@ describe("buildSmsConsentRecord", () => {
       now: new Date("2026-12-02T15:04:05.000Z"),
     });
     expect(record).toEqual({
+      method: "web_form",
       name: "Pat",
       phone_e164: "+14785550123",
       consent: true,
       consent_text: SMS_CONSENT_TEXT,
       consent_version: SMS_CONSENT_VERSION,
-      submitted_at: "2026-12-02T15:04:05.000Z",
+      occurred_at: "2026-12-02T15:04:05.000Z",
       ip_address: "203.0.113.9",
       user_agent: "Mozilla/5.0",
       page_url: "https://www.kygrsolutions.com/sms",
