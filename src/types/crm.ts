@@ -22,12 +22,18 @@ export type TicketCategory =
   | "billing"
   | "other";
 export type TicketMessageVisibility = "public" | "internal";
+/**
+ * How a Ticket or a reply arrived (GLOSSARY.md, "Channel"). Portal and Email
+ * are live; Text is reserved for the Business-number work.
+ */
+export type TicketChannel = "portal" | "email" | "text";
 export type BillingType = "trade" | "monthly_plan" | "per_project";
 
 export interface TicketSummary {
   id: string;
   organization_id: string;
   type: TicketType;
+  channel?: TicketChannel;
   status: TicketStatus;
   priority: TicketPriority;
   category: TicketCategory | null;

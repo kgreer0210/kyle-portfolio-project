@@ -246,8 +246,9 @@ function formatTriageEmailText(triage: TicketTriageEmailData): string {
   return parts.join("\n");
 }
 
-export async function sendTicketCreatedNotifications(args: {
-  organizationId: string;
+/** Kyle's alert for a new Ticket, with the triage result when there is one. */
+export async function sendTicketCreatedEmail(args: {
+  to: string[];
   organizationName: string;
   ticketId: string;
   title: string;
@@ -255,11 +256,10 @@ export async function sendTicketCreatedNotifications(args: {
   priorityLabel?: string;
   triage?: TicketTriageEmailData;
 }) {
-  const recipients = getAdminNotificationEmails();
   const subjectPrefix = args.priorityLabel ? `[${args.priorityLabel}] ` : "";
 
   await sendEmail({
-    to: recipients,
+    to: args.to,
     replyTo: getTicketReplyTo(args.ticketId),
     subject: toEmailSubject(`${subjectPrefix}New client ticket: ${args.title}`),
     html: `
@@ -274,8 +274,13 @@ export async function sendTicketCreatedNotifications(args: {
   });
 }
 
-export async function sendTicketReplyNotifications(args: {
-  organizationId: string;
+/**
+ * A public reply on a Ticket. Kyle and clients need different destinations,
+ * so each audience is its own send.
+ */
+export async function sendTicketReplyEmail(args: {
+  audience: "admin" | "client";
+  to: string[];
   organizationName: string;
   ticketId: string;
   title: string;
@@ -285,22 +290,10 @@ export async function sendTicketReplyNotifications(args: {
   const excerpt = args.body.slice(0, 500);
   const subject = toEmailSubject(`New reply on ticket: ${args.title}`);
 
-  // Admins and clients need different destinations, so these go out as separate
-  // sends rather than one shared `to:` list.
-  const adminRecipients = new Set(getAdminNotificationEmails());
-  const clientRecipients = new Set(
-    await getOrganizationMemberEmails(args.organizationId),
-  );
-
-  adminRecipients.delete(args.authorEmail);
-  clientRecipients.delete(args.authorEmail);
-
-  const adminUrl = getAdminTicketUrl(args.ticketId);
-  const portalUrl = getPortalTicketUrl(args.ticketId);
-
-  await Promise.all([
-    sendEmail({
-      to: [...adminRecipients],
+  if (args.audience === "admin") {
+    const adminUrl = getAdminTicketUrl(args.ticketId);
+    await sendEmail({
+      to: args.to,
       replyTo: getTicketReplyTo(args.ticketId),
       subject,
       html: `
@@ -311,19 +304,61 @@ export async function sendTicketReplyNotifications(args: {
       ${ticketCallToActionHtml(adminUrl, "Open ticket")}
     `,
       text: `${args.organizationName} has a new public reply from ${args.authorEmail} on "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(adminUrl, "Open ticket")}`,
-    }),
-    sendEmail({
-      to: [...clientRecipients],
-      replyTo: getTicketReplyTo(args.ticketId),
-      subject,
-      html: `
+    });
+    return;
+  }
+
+  const portalUrl = getPortalTicketUrl(args.ticketId);
+  await sendEmail({
+    to: args.to,
+    replyTo: getTicketReplyTo(args.ticketId),
+    subject,
+    html: `
       <p>There&rsquo;s a new reply on your ticket <strong>${escapeHtml(args.title)}</strong>.</p>
       <p>${escapeHtml(excerpt)}</p>
       ${ticketCallToActionHtml(portalUrl, "View and reply in the portal")}
     `,
-      text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
+    text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
+  });
+}
+
+/**
+ * Pre-desk helpers kept only for the project-requests route, which #162
+ * (retire Projects) deletes. New code goes through the ticket desk.
+ */
+export async function sendTicketCreatedNotifications(args: {
+  organizationId: string;
+  organizationName: string;
+  ticketId: string;
+  title: string;
+  createdByEmail: string;
+}) {
+  await sendTicketCreatedEmail({ ...args, to: getAdminNotificationEmails() });
+}
+
+export async function sendTicketReplyNotifications(args: {
+  organizationId: string;
+  organizationName: string;
+  ticketId: string;
+  title: string;
+  authorEmail: string;
+  body: string;
+}) {
+  const notAuthor = (email: string) => email !== args.authorEmail;
+  const clientEmails = await getOrganizationMemberEmails(args.organizationId);
+  await Promise.all([
+    sendTicketReplyEmail({
+      ...args,
+      audience: "admin",
+      to: [...new Set(getAdminNotificationEmails())].filter(notAuthor),
     }),
+    sendTicketReplyEmail({ ...args, audience: "client", to: clientEmails.filter(notAuthor) }),
   ]);
+}
+
+/** Client contacts' email addresses for an organization. */
+export async function listOrganizationMemberEmails(organizationId: string) {
+  return getOrganizationMemberEmails(organizationId);
 }
 
 /**
@@ -331,16 +366,15 @@ export async function sendTicketReplyNotifications(args: {
  * changes are silent (see GLOSSARY.md, "Ticket state").
  */
 export async function sendTicketDoneEmail(args: {
-  organizationId: string;
+  to: string[];
   ticketId: string;
   title: string;
 }) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0) return;
+  if (args.to.length === 0) return;
   const portalUrl = getPortalTicketUrl(args.ticketId);
 
   await sendEmail({
-    to: recipients,
+    to: args.to,
     replyTo: getTicketReplyTo(args.ticketId),
     subject: toEmailSubject(`Done: ${args.title}`),
     html: `

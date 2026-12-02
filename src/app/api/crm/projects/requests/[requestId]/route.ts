@@ -13,7 +13,7 @@ import {
 } from "@/lib/projects";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
-import { statusAfterReply } from "@/lib/ticket-replies";
+import { statusAfterReply } from "@/lib/ticketDesk/rules";
 import type { ProjectRequestStatus, TicketStatus } from "@/types/crm";
 
 export const maxDuration = 60;
@@ -183,14 +183,14 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           .eq("id", ticketId)
           .maybeSingle();
         const statusChange = existingTicket
-          ? statusAfterReply(existingTicket.status as TicketStatus, "client", "public")
+          ? statusAfterReply(existingTicket.status as TicketStatus)
           : null;
 
         await adminSupabase
           .from("tickets")
           .update({
             last_activity_at: new Date().toISOString(),
-            ...(statusChange ?? {}),
+            ...(statusChange ? { status: statusChange.status, done_at: null } : {}),
           })
           .eq("id", ticketId);
 
