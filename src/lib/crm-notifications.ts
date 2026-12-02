@@ -14,10 +14,6 @@ function toEmailSubject(value: string) {
   return value.replace(/[\u0000-\u001F\u007F]+/g, " ").trim();
 }
 
-function getAdminTicketUrl(ticketId: string) {
-  return `${getSiteUrl()}/admin/tickets/${ticketId}`;
-}
-
 function getPortalTicketUrl(ticketId: string) {
   return `${getSiteUrl()}/portal/tickets/${ticketId}`;
 }
@@ -178,135 +174,15 @@ export async function sendInviteAcceptedNotification(args: {
   });
 }
 
-export interface TicketTriageEmailData {
-  summary: string;
-  appliedPriorityLabel: string;
-  appliedCategoryLabel: string | null;
-  missingInfo: string[];
-  clarifyingQuestions: string[];
-  workScope: string;
-  billingAssessment: string;
-  /** null when the ticket isn't tied to a project with known scope. */
-  likelyOutOfScope?: boolean | null;
-}
-
-function formatTriageEmailHtml(triage: TicketTriageEmailData): string {
-  const missingInfoHtml = triage.missingInfo.length
-    ? `<p>Missing info:</p><ul>${triage.missingInfo
-        .map((item) => `<li>${escapeHtml(item)}</li>`)
-        .join("")}</ul>`
-    : "";
-  const questionsHtml = triage.clarifyingQuestions.length
-    ? `<p>Suggested questions for the client:</p><ol>${triage.clarifyingQuestions
-        .map((question) => `<li>${escapeHtml(question)}</li>`)
-        .join("")}</ol>`
-    : "";
-
-  return `
-      <hr />
-      <p><strong>AI triage</strong></p>
-      <p>${escapeHtml(triage.summary)}</p>
-      <p>Applied priority: <strong>${escapeHtml(triage.appliedPriorityLabel)}</strong>${
-        triage.appliedCategoryLabel
-          ? ` · Category: <strong>${escapeHtml(triage.appliedCategoryLabel)}</strong>`
-          : ""
-      }</p>
-      <p>Work scope: ${escapeHtml(triage.workScope)} · ${escapeHtml(triage.billingAssessment)}</p>
-      ${triage.likelyOutOfScope ? "<p><strong>Likely out of project scope</strong>: consider flagging as a change request.</p>" : ""}
-      ${missingInfoHtml}
-      ${questionsHtml}
-    `;
-}
-
-function formatTriageEmailText(triage: TicketTriageEmailData): string {
-  const parts = [
-    `AI triage: ${triage.summary}`,
-    `Applied priority: ${triage.appliedPriorityLabel}${
-      triage.appliedCategoryLabel
-        ? `. Category: ${triage.appliedCategoryLabel}`
-        : ""
-    }.`,
-    `Work scope: ${triage.workScope}. ${triage.billingAssessment}`,
-  ];
-
-  if (triage.likelyOutOfScope) {
-    parts.push("Likely out of project scope: consider flagging as a change request.");
-  }
-
-  if (triage.missingInfo.length) {
-    parts.push(`Missing info: ${triage.missingInfo.join("; ")}`);
-  }
-
-  if (triage.clarifyingQuestions.length) {
-    parts.push(
-      `Suggested questions: ${triage.clarifyingQuestions.join(" | ")}`,
-    );
-  }
-
-  return parts.join("\n");
-}
-
-/** Kyle's alert for a new Ticket, with the triage result when there is one. */
-export async function sendTicketCreatedEmail(args: {
-  to: string[];
-  organizationName: string;
-  ticketId: string;
-  title: string;
-  createdByEmail: string;
-  priorityLabel?: string;
-  triage?: TicketTriageEmailData;
-}) {
-  const subjectPrefix = args.priorityLabel ? `[${args.priorityLabel}] ` : "";
-
-  await sendEmail({
-    to: args.to,
-    replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`${subjectPrefix}New client ticket: ${args.title}`),
-    html: `
-      <p><strong>${escapeHtml(args.organizationName)}</strong> created a new ticket.</p>
-      <p>Title: <strong>${escapeHtml(args.title)}</strong></p>
-      ${args.priorityLabel ? `<p>Priority: <strong>${escapeHtml(args.priorityLabel)}</strong></p>` : ""}
-      <p>Created by: ${escapeHtml(args.createdByEmail)}</p>
-      ${ticketCallToActionHtml(getAdminTicketUrl(args.ticketId), "Open ticket")}
-      ${args.triage ? formatTriageEmailHtml(args.triage) : ""}
-    `,
-    text: `${args.organizationName} created a new ticket: ${args.title}.${args.priorityLabel ? ` Priority: ${args.priorityLabel}.` : ""} Created by ${args.createdByEmail}.\n\n${ticketCallToActionText(getAdminTicketUrl(args.ticketId), "Open ticket")}${args.triage ? `\n\n${formatTriageEmailText(args.triage)}` : ""}`,
-  });
-}
-
-/**
- * A public reply on a Ticket. Kyle and clients need different destinations,
- * so each audience is its own send.
- */
+/** A public reply on a Ticket, emailed to the client contacts (Kyle gets Relay alerts). */
 export async function sendTicketReplyEmail(args: {
-  audience: "admin" | "client";
   to: string[];
-  organizationName: string;
   ticketId: string;
   title: string;
-  authorEmail: string;
   body: string;
 }) {
   const excerpt = args.body.slice(0, 500);
   const subject = toEmailSubject(`New reply on ticket: ${args.title}`);
-
-  if (args.audience === "admin") {
-    const adminUrl = getAdminTicketUrl(args.ticketId);
-    await sendEmail({
-      to: args.to,
-      replyTo: getTicketReplyTo(args.ticketId),
-      subject,
-      html: `
-      <p><strong>${escapeHtml(args.organizationName)}</strong> has a new public reply.</p>
-      <p>Ticket: <strong>${escapeHtml(args.title)}</strong></p>
-      <p>Author: ${escapeHtml(args.authorEmail)}</p>
-      <p>${escapeHtml(excerpt)}</p>
-      ${ticketCallToActionHtml(adminUrl, "Open ticket")}
-    `,
-      text: `${args.organizationName} has a new public reply from ${args.authorEmail} on "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(adminUrl, "Open ticket")}`,
-    });
-    return;
-  }
 
   const portalUrl = getPortalTicketUrl(args.ticketId);
   await sendEmail({

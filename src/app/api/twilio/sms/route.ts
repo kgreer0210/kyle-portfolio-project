@@ -14,7 +14,8 @@ const WEBHOOK_PATH = "/api/twilio/sms";
  * Messaging Service's incoming-message webhook as an HTTP POST to exactly
  * `${NEXT_PUBLIC_SITE_URL}/api/twilio/sms`: the signature covers that URL.
  * Rejects bad signatures before anything else, then hands the text to the
- * ticket desk. Triage and Kyle's alert run after the response.
+ * ticket desk: Kyle's personal phone sends Relay replies, anyone else a
+ * client text. Triage and Kyle's alert run after the response.
  */
 export async function POST(request: NextRequest) {
   const rawBody = await request.text();
@@ -27,6 +28,7 @@ export async function POST(request: NextRequest) {
         config: getTwilioConfig(),
         url,
         receiveClientText: (input) => createProductionTicketDesk().receiveClientText(input),
+        receiveRelayReply: (input) => createProductionTicketDesk().receiveRelayReply(input),
         runAfter: (task) => after(task),
       },
     );

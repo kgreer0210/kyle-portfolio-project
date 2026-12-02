@@ -1,4 +1,4 @@
-import type { TicketChannel, TicketStatus } from "@/types/crm";
+import type { TicketChannel, TicketPriority, TicketStatus } from "@/types/crm";
 
 /** How long a client's text keeps joining their latest Ticket. */
 export const TEXT_JOIN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
@@ -90,4 +90,85 @@ export function isCarrierKeyword(body: string): boolean {
  */
 export function messagesClient(channel: TicketChannel): boolean {
   return channel !== "logged";
+}
+
+/** A Relay reply is accepted only if it answers an alert this recent (ADR-0002). */
+export const RELAY_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Whether Kyle gets Relay alerts about a Ticket on this Channel. Logged
+ * tickets never alert: Kyle logged them himself from his personal phone.
+ */
+export function sendsRelayAlert(channel: TicketChannel): boolean {
+  return channel !== "logged";
+}
+
+/** Triage flags as shown in a new Ticket's first Relay alert. */
+export function relayTriageFlags(
+  triage: {
+    likelyOutOfScope: boolean | null;
+    appliedPriority: TicketPriority;
+    workScope: string;
+    missingInfo: string[];
+  } | null,
+): string[] {
+  if (!triage) return [];
+  const flags: string[] = [];
+  if (triage.likelyOutOfScope) flags.push("⚠ likely out of scope");
+  if (triage.appliedPriority === "urgent") flags.push("⚠ urgent");
+  if (triage.workScope === "major") flags.push("⚠ major work");
+  if (triage.missingInfo.length > 0) flags.push("⚠ missing info");
+  return flags;
+}
+
+const RELAY_EXCERPT_MAX = 300;
+
+/** A Relay alert, e.g. "[#12 Acme] can you swap the hero image?". */
+export function formatRelayAlert(
+  ticket: { number: number; organizationName: string },
+  text: string,
+  flags: string[] = [],
+): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  const excerpt =
+    oneLine.length <= RELAY_EXCERPT_MAX
+      ? oneLine
+      : `${oneLine.slice(0, RELAY_EXCERPT_MAX - 1).trimEnd()}…`;
+  const alert = `[#${ticket.number} ${ticket.organizationName}] ${excerpt}`;
+  return flags.length > 0 ? `${alert}\n${flags.join(" · ")}` : alert;
+}
+
+/** What a new Ticket's alert quotes: the title, then the description unless it repeats it. */
+export function newTicketAlertText(ticket: { title: string; description: string }): string {
+  const title = ticket.title.trim();
+  const description = ticket.description.trim();
+  if (!description || description.startsWith(title.replace(/…$/, ""))) {
+    return description || title;
+  }
+  return `${title}: ${description}`;
+}
+
+/**
+ * How Kyle's text reply is routed: plain (the Ticket in his latest alert),
+ * `#12 …` (Ticket 12), or `#new …` (split the client's latest text into a
+ * new Ticket). `body` is the reply without the prefix; it may be empty.
+ */
+export type RelayReplyRoute =
+  | { kind: "latest"; body: string }
+  | { kind: "number"; number: number; body: string }
+  | { kind: "new"; body: string };
+
+export function parseRelayReply(text: string): RelayReplyRoute {
+  const trimmed = text.trim();
+  const split = /^#new\b[\s:,-]*/i.exec(trimmed);
+  if (split) return { kind: "new", body: trimmed.slice(split[0].length).trim() };
+  const numbered = /^#(\d{1,9})\b[\s:,-]*/.exec(trimmed);
+  if (numbered) {
+    return {
+      kind: "number",
+      number: Number.parseInt(numbered[1], 10),
+      body: trimmed.slice(numbered[0].length).trim(),
+    };
+  }
+  return { kind: "latest", body: trimmed };
 }

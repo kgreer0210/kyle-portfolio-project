@@ -173,6 +173,35 @@ export interface TicketStore {
   ): Promise<boolean>;
   /** Notion tasks whose Ticket isn't Done: the ones the sync watches. */
   listNotionTasksForUnfinishedTickets(): Promise<TicketNotionTask[]>;
+
+  /** Log a Relay alert sent to Kyle's phone (admin-only). */
+  recordRelayAlert(alert: RelayAlert): Promise<void>;
+  /**
+   * The most recent Relay alert sent at or after `since`, optionally only
+   * alerts about one Ticket.
+   */
+  findLatestRelayAlert(query: { since: string; ticketId?: string }): Promise<RelayAlert | null>;
+
+  /** A Ticket by its human-facing number (`#12`). */
+  findTicketByNumber(number: number): Promise<DeskTicket | null>;
+  /** Kyle's admin profile, the author of his Relay replies. */
+  findAdminAuthor(): Promise<{ id: string; email: string } | null>;
+  /**
+   * The client's latest text that joined this Ticket (not the one that
+   * opened it), with the inbound text it came from. For `#new` splits.
+   */
+  findLatestJoinedText(
+    ticketId: string,
+  ): Promise<{ messageId: string; body: string; providerMessageId: string; fromNumber: string } | null>;
+  /**
+   * Log a Relay reply by its provider message ID before acting on it.
+   * Returns false when it was already logged, so a retried webhook is ignored.
+   */
+  claimRelayReply(claim: RelayReplyClaim): Promise<boolean>;
+  /** Record what became of a claimed Relay reply. */
+  finishRelayReply(providerMessageId: string, outcome: RelayReplyOutcome): Promise<void>;
+  /** Forget a claim whose processing failed, so the provider's retry can succeed. */
+  releaseRelayReply(providerMessageId: string): Promise<void>;
 }
 
 /** A Ticket's Notion task and the Status the desk last saw or set on it. */
@@ -180,6 +209,42 @@ export interface TicketNotionTask {
   ticketId: string;
   taskId: string;
   status: NotionTaskStatus;
+}
+
+/** A text from Kyle's personal phone to the Business number. */
+export interface RelayReplyClaim {
+  /** Provider message ID (Twilio MessageSid). Admin-only. */
+  providerMessageId: string;
+  body: string;
+  receivedAt: string;
+}
+
+export type RelayReplyRejection =
+  | "no_recent_alert"
+  | "unknown_ticket"
+  | "empty"
+  | "nothing_to_split"
+  | "no_admin_profile";
+
+/** The Relay reply log's record of what happened to a reply. */
+export interface RelayReplyOutcome {
+  outcome: "relayed" | "split" | "rejected";
+  reason: RelayReplyRejection | null;
+  /** The Ticket it was routed to, when routing got that far. */
+  ticketId: string | null;
+  /** Kyle's message posted on the Ticket, if any. */
+  messageId: string | null;
+}
+
+/** One Relay alert: a text to Kyle's personal phone about a Ticket event. */
+export interface RelayAlert {
+  ticketId: string;
+  /** The client message it was about; null for a new Ticket. */
+  messageId: string | null;
+  body: string;
+  sentAt: string;
+  /** Provider message ID (Twilio SID); null when the gateway is disabled. */
+  providerMessageId: string | null;
 }
 
 export interface TriageEmailSummary {
@@ -193,18 +258,14 @@ export interface TriageEmailSummary {
   likelyOutOfScope: boolean | null;
 }
 
-/** Every email the desk sends. The adapter renders it; the desk picks who gets it. */
+/**
+ * Every email the desk sends. The adapter renders it; the desk picks who
+ * gets it. Kyle gets no Ticket emails: Relay alerts reach his phone instead.
+ */
 export type DeskEmail =
   | {
-      kind: "ticket_created";
-      to: string[];
-      ticket: DeskTicket;
-      createdByEmail: string;
-      triage: TriageEmailSummary | null;
-    }
-  | {
+      /** Kyle's public reply, emailed to the client contacts. */
       kind: "reply";
-      audience: "admin" | "client";
       to: string[];
       ticket: DeskTicket;
       authorEmail: string;
@@ -270,6 +331,11 @@ export interface Clock {
 export interface DeskConfig {
   /** Kyle's notification addresses (CONTACT_EMAIL / CRM_ADMIN_EMAILS). */
   adminEmails: string[];
+  /**
+   * Kyle's personal phone (E.164), where Relay alerts go and Relay replies
+   * come from. Null turns Relay alerts off.
+   */
+  kylePersonalPhone: string | null;
 }
 
 export interface DeskPorts {

@@ -127,16 +127,18 @@ organization's list. The admin form saves the whole list through
 Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
-`receiveClientText`, `createLoggedTicket`, `recordClientReply`,
-`recordKyleReply`, `setTicketState`, `syncNotionTasks`, `sendText`,
-`welcomeContactNumber`, `resendWelcomeText`). Do not add state or email rules
-to a route. The desk depends only on its ports (`ports.ts`: Ticket store, SMS
-gateway, mailer, Notion tasks, triage, clock). Production adapters are in
-`production.ts` (the SMS gateway is Twilio, `src/lib/twilio.ts`, and only logs
-unless `SMS_GATEWAY_MODE=live`; Notion tasks use `src/lib/notionTasks.ts`);
+`receiveClientText`, `receiveRelayReply`, `createLoggedTicket`,
+`recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
+`sendText`, `welcomeContactNumber`, `resendWelcomeText`). Do not add state or
+email rules to a route. The desk depends only on its ports (`ports.ts`: Ticket
+store, SMS gateway, mailer, Notion tasks, triage, clock). Production adapters
+are in `production.ts` (the SMS gateway is Twilio, `src/lib/twilio.ts`, and
+only logs unless `SMS_GATEWAY_MODE=live`; Notion tasks use
+`src/lib/notionTasks.ts`);
 in-memory fakes in `testing.ts` are the shared test fixtures. Desk tests seed
 the fakes, fire an event, and assert outcomes (Ticket state, emails and their
-recipients, triage result), never which port was called. Extend the fakes
+recipients, texts sent, Relay alert log, triage result), never which port
+was called. Extend the fakes
 rather than writing new ones.
 
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
@@ -151,12 +153,12 @@ Twilio posts inbound texts to `POST /api/twilio/sms`
 handler verifies `X-Twilio-Signature` (`verifyTwilioSignature`) against
 `${NEXT_PUBLIC_SITE_URL}/api/twilio/sms` before anything else, so the Twilio
 webhook must be configured with exactly that URL. It then calls the desk's
-`receiveClientText`:
+`receiveClientText`, or `receiveRelayReply` for texts from
+`KYLE_PERSONAL_PHONE` (which never become client Tickets):
 
 - The sender is matched to a client by `contact_phone_numbers`. Texts from
-  unknown numbers and from `KYLE_PERSONAL_PHONE` are logged and ignored for
-  now. Carrier keywords (STOP, START, HELP, ...) never create or join Tickets;
-  see "Texting opt-out" below.
+  unknown numbers are logged and ignored for now. Carrier keywords (STOP,
+  START, HELP, ...) never create or join Tickets; see "Texting opt-out" below.
 - Each Twilio `MessageSid` is claimed in `inbound_texts` (service-role only,
   never client-readable) before the desk acts, so a retried webhook does
   nothing. A failure releases the claim so Twilio's retry can succeed.
@@ -164,10 +166,43 @@ webhook must be configured with exactly that URL. It then calls the desk's
   Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
   reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
   client gets one acknowledgement ("Got it — I'll follow up shortly. — Kyle"),
-  and triage plus Kyle's alert run after the response, as for Portal Tickets.
-- Kyle's public replies on a Text Ticket (admin screen or email) go to the
-  number that last texted about it, as an SMS from the Business number,
-  instead of a client email (or by email if that number opted out).
+  and triage plus Kyle's Relay alert run after the response, as for Portal
+  Tickets.
+- Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
+  go to the number that last texted about it, as an SMS from the Business
+  number, instead of a client email (or by email if that number opted out).
+
+### Relay alerts and Relay replies (ADR-0002)
+
+Kyle gets no Ticket emails. Every new Ticket and every new client message, on
+any Channel except Logged, is texted to `KYLE_PERSONAL_PHONE` as a Relay alert
+(`[#12 Acme] can you swap the hero image?`). A new Ticket's alert is sent
+after triage and carries its triage flags (`⚠ likely out of scope`,
+`⚠ urgent`, `⚠ major work`, `⚠ missing info`); later alerts don't. Format and
+flags live in `src/lib/ticketDesk/rules.ts`. Each alert is logged in
+`relay_alerts` (Ticket, message, text, time sent, Twilio SID; admins read,
+service role writes). Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
+
+Kyle's text back to the Business number is a Relay reply:
+
+- A plain reply goes to the Ticket in his most recent alert; `#12 …` goes to
+  Ticket 12; `#new …` splits the client's latest text (one that joined the
+  alerted Text Ticket) into a new Text Ticket, replies there if text follows,
+  and alerts Kyle with the new number.
+- It is accepted only if it answers an alert from the last 7 days (for `#12`,
+  an alert about Ticket 12). This guards against caller-ID spoofing. Never
+  log or treat any other text as an alert.
+- The reply is posted as Kyle's public message (his admin profile, Channel
+  `text`) and delivered on the Ticket's Channel: SMS for Text Tickets, email
+  to the client contacts for Portal and Email Tickets.
+- Every reply is logged in `relay_replies` by Twilio `MessageSid` (so a
+  retried webhook posts once) with its outcome: relayed, split, or rejected
+  plus the reason. A rejected reply also texts Kyle a short notice (not an
+  alert, so it can't be answered).
+- A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
+  a keyword (opt-out, opt-in, help reply), never relayed to a client.
+
+Email replies and the admin Ticket page remain as backup reply paths.
 
 ### Texting opt-out and the welcome text
 
@@ -213,7 +248,7 @@ auto-resolves Tickets. The portal's open view is Open plus Waiting on client.
 
 New client tickets are triaged after creation (the desk's `followUp`, run with
 Next's `after()`). AI may add an internal-only analysis note, raise priority,
-infer category, and enrich the admin email. A triage failure must not block
+infer category, and add flags to Kyle's first Relay alert. A triage failure must not block
 ticket creation. Never return internal notes to a client. The editable rubric
 is `src/data/knowledge/ticket-triage.md`.
 

@@ -21,6 +21,9 @@ import type {
   NewTicket,
   NotionTasks,
   NotionTaskStatus,
+  RelayAlert,
+  RelayReplyClaim,
+  RelayReplyOutcome,
   SmsGateway,
   TicketNotionTask,
   TicketPatch,
@@ -51,6 +54,12 @@ export interface FakeContactPhone {
 export interface InMemoryTicketStore extends TicketStore {
   readonly organizations: Map<string, FakeOrganization>;
   readonly contactPhones: FakeContactPhone[];
+  /** The Relay alert log: every alert texted to Kyle's phone. */
+  readonly relayAlerts: RelayAlert[];
+  /** The Relay reply log: every text from Kyle's phone and what became of it. */
+  readonly relayReplies: Array<RelayReplyClaim & Partial<RelayReplyOutcome>>;
+  /** Kyle's admin profile, the author of his Relay replies; null to remove it. */
+  adminAuthor: { id: string; email: string } | null;
   /** Claimed inbound texts, with the Ticket each was linked to. */
   readonly inboundTexts: Array<InboundTextClaim & { ticketId: string | null }>;
   /** Numbers that texted STOP (and not START since), with when. */
@@ -74,6 +83,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
   const contactPhones: FakeContactPhone[] = [];
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
+  const relayAlerts: RelayAlert[] = [];
+  const relayReplies: InMemoryTicketStore["relayReplies"] = [];
   const textOptOuts = new Map<string, string>();
   const welcomeTexts = new Map<string, string>();
   const tickets = new Map<string, DeskTicket>();
@@ -108,6 +119,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     organizations,
     contactPhones,
     inboundTexts,
+    relayAlerts,
+    relayReplies,
+    adminAuthor: { id: "admin-1", email: testAdminEmail },
     textOptOuts,
     welcomeTexts,
     tickets,
@@ -295,13 +309,76 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         .filter((task) => tickets.get(task.ticketId)?.status !== "done")
         .map((task) => ({ ...task }));
     },
+
+    async recordRelayAlert(alert) {
+      relayAlerts.push({ ...alert });
+    },
+
+    async findLatestRelayAlert({ since, ticketId }) {
+      // Latest sent wins; among equal times, the one recorded last.
+      let latest: RelayAlert | null = null;
+      for (const alert of relayAlerts) {
+        if (alert.sentAt < since) continue;
+        if (ticketId !== undefined && alert.ticketId !== ticketId) continue;
+        if (!latest || alert.sentAt >= latest.sentAt) latest = alert;
+      }
+      return latest ? { ...latest } : null;
+    },
+
+    async findTicketByNumber(number) {
+      const ticket = [...tickets.values()].find((entry) => entry.number === number);
+      return ticket ? { ...ticket } : null;
+    },
+
+    async findAdminAuthor() {
+      return this.adminAuthor ? { ...this.adminAuthor } : null;
+    },
+
+    async findLatestJoinedText(ticketId) {
+      const message = messages
+        .filter(
+          (entry) =>
+            entry.ticketId === ticketId &&
+            entry.channel === "text" &&
+            entry.authorId === null &&
+            !entry.isSystem &&
+            entry.visibility === "public",
+        )
+        .at(-1);
+      const inbound = inboundTexts.filter((entry) => entry.ticketId === ticketId).at(-1);
+      if (!message || !inbound) return null;
+      return {
+        messageId: message.id,
+        body: message.body,
+        providerMessageId: inbound.providerMessageId,
+        fromNumber: inbound.fromNumber,
+      };
+    },
+
+    async claimRelayReply(claim) {
+      if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return false;
+      }
+      relayReplies.push({ ...claim });
+      return true;
+    },
+
+    async finishRelayReply(providerMessageId, outcome) {
+      const entry = relayReplies.find((reply) => reply.providerMessageId === providerMessageId);
+      if (entry) Object.assign(entry, outcome);
+    },
+
+    async releaseRelayReply(providerMessageId) {
+      const index = relayReplies.findIndex((reply) => reply.providerMessageId === providerMessageId);
+      if (index >= 0) relayReplies.splice(index, 1);
+    },
   };
 }
 
 export interface RecordingMailer extends Mailer {
   readonly sent: DeskEmail[];
-  /** Emails of one kind (and audience, for replies). */
-  sentOf(kind: DeskEmail["kind"], audience?: "admin" | "client"): DeskEmail[];
+  /** Emails of one kind. */
+  sentOf(kind: DeskEmail["kind"]): DeskEmail[];
 }
 
 export function createRecordingMailer(): RecordingMailer {
@@ -313,12 +390,8 @@ export function createRecordingMailer(): RecordingMailer {
       if (email.to.length === 0) return;
       sent.push(email);
     },
-    sentOf(kind, audience) {
-      return sent.filter(
-        (email) =>
-          email.kind === kind &&
-          (audience === undefined || (email.kind === "reply" && email.audience === audience)),
-      );
+    sentOf(kind) {
+      return sent.filter((email) => email.kind === kind);
     },
   };
 }
@@ -464,6 +537,8 @@ export function fixedClock(iso = "2026-12-02T15:00:00.000Z"): FixedClock {
 }
 
 export const testAdminEmail = "kyle@kygrsolutions.com";
+/** Kyle's personal phone in tests: Relay alerts go here, Relay replies come from here. */
+export const testKylePhone = "+14785550199";
 
 /** A desk wired to fresh fakes, plus the fakes for seeding and assertions. */
 export function createTestDesk(config: Partial<DeskConfig> = {}) {
@@ -474,7 +549,7 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
     notion: createFakeNotionTasks(),
     triage: createFakeTriage(),
     clock: fixedClock(),
-    config: { adminEmails: [testAdminEmail], ...config },
+    config: { adminEmails: [testAdminEmail], kylePersonalPhone: testKylePhone, ...config },
   };
   return { ...ports, desk: createTicketDesk(ports) };
 }

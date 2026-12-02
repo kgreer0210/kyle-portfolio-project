@@ -55,7 +55,7 @@ describe("ticket desk: Notion task for a new Ticket", () => {
 
 describe("ticket desk: Notion task failures", () => {
   it("still creates the Ticket and alerts Kyle when Notion errors, logging no content", async () => {
-    const { desk, store, notion, mailer } = setup();
+    const { desk, store, notion } = setup();
     notion.failing = true;
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -63,7 +63,7 @@ describe("ticket desk: Notion task failures", () => {
     await followUp();
 
     expect(store.tickets.get(ticket.id)?.status).toBe("open");
-    expect(mailer.sentOf("ticket_created")).toHaveLength(1);
+    expect(store.relayAlerts).toHaveLength(1);
     expect(store.notionTasks.size).toBe(0);
     expect(errors).toHaveBeenCalled();
     const logged = JSON.stringify(errors.mock.calls);

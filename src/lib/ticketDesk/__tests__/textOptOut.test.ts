@@ -70,7 +70,7 @@ describe("ticket desk: STOP, START and HELP", () => {
     });
 
     expect(sms.sent).toEqual([]);
-    expect(mailer.sentOf("reply", "client")).toEqual([
+    expect(mailer.sentOf("reply")).toEqual([
       expect.objectContaining({ to: ["jane@acme.com"], body: "Fixed." }),
     ]);
   });
