@@ -35,8 +35,9 @@ export function resolveSmsConsentText(version: unknown): string | null {
 
 /**
  * Every checked submission gets this same message. It never says whether the
- * number texted STOP before: the submitter isn't verified, so that stays
- * server-side (Kyle's email has it).
+ * number texted STOP before: the submitter isn't verified, and the route never
+ * looks up STOP status. Kyle's notice email carries only the name and the
+ * sms_consents row id; he checks sms_is_opted_out before texting.
  */
 export const SMS_CHECKED_MESSAGE = `Thanks, I got your info. If you ever texted STOP to ${SMS_BUSINESS_NUMBER}, text START to that number to turn texts back on.`;
 export const SMS_UNCHECKED_MESSAGE =

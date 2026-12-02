@@ -6,6 +6,7 @@ const db = vi.hoisted(() => ({
   inserts: [] as Array<{ table: string; row: Record<string, unknown> }>,
   rpcCalls: [] as Array<{ fn: string; args: Record<string, unknown> }>,
   fail: false,
+  throwMessage: "",
 }));
 const sendSmsConsentEmail = vi.hoisted(() => vi.fn(async () => {}));
 
@@ -15,6 +16,7 @@ vi.mock("@/lib/supabase", () => ({
       insert: (row: Record<string, unknown>) => ({
         select: (columns: string) => ({
           single: async () => {
+            if (db.throwMessage) throw new Error(db.throwMessage);
             if (db.fail) return { data: null, error: { code: "08006" } };
             expect(columns).toBe("id");
             db.inserts.push({ table, row });
@@ -89,7 +91,9 @@ afterEach(() => {
   db.inserts.length = 0;
   db.rpcCalls.length = 0;
   db.fail = false;
-  sendSmsConsentEmail.mockClear();
+  db.throwMessage = "";
+  sendSmsConsentEmail.mockReset();
+  sendSmsConsentEmail.mockImplementation(async () => {});
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -228,6 +232,47 @@ describe("POST /api/sms-consent", () => {
     const logged = JSON.stringify(error.mock.calls);
     expect(logged).not.toContain("Pat Client");
     expect(logged).not.toContain("4785550123");
+  });
+
+  it("never puts the submitted data in a thrown error or a log line", async () => {
+    // A database error quoting the row must not reach the response, the logs,
+    // or Next.js's onRequestError (and so Sentry).
+    db.throwMessage = "insert failed for Pat Client +14785550123";
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stored = await POST(jsonRequest({ name: "Pat Client", phone: "4785550123", consent: true }));
+    expect(stored.status).toBe(500);
+    expect(await stored.json()).toEqual({
+      error: "An unexpected error occurred. Please try again later.",
+    });
+
+    // A failing notice after the row is stored still succeeds, and logs only the error name.
+    db.throwMessage = "";
+    sendSmsConsentEmail.mockImplementation(async () => {
+      throw new Error("email failed for Pat Client +14785550123");
+    });
+    const noticed = await POST(jsonRequest({ name: "Pat Client", phone: "4785550123", consent: true }));
+    expect(noticed.status).toBe(200);
+    expect(db.inserts).toHaveLength(1);
+
+    // Anything else thrown while handling the request (here, the body stream)
+    // is caught in the route, never rethrown.
+    const broken = new NextRequest(ENDPOINT, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: SITE, "x-real-ip": nextIp() },
+      body: new ReadableStream({
+        pull(controller) {
+          controller.error(new Error("stream failed: Pat Client +14785550123"));
+        },
+      }),
+      duplex: "half",
+    } as ConstructorParameters<typeof NextRequest>[1]);
+    const crashed = await POST(broken);
+    expect(crashed.status).toBe(500);
+
+    const logged = JSON.stringify(error.mock.calls);
+    expect(logged).not.toContain("Pat Client");
+    expect(logged).not.toContain("4785550123");
+    expect(logged).toContain("Error");
   });
 
   it("drops honeypot submissions without storing them", async () => {

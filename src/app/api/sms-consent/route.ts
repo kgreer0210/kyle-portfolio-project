@@ -188,7 +188,13 @@ async function handle(request: NextRequest, kind: BodyKind): Promise<Outcome> {
   // A notice only: the name and the row id. The number, the box state, and
   // the consent wording never go to the email provider; Kyle reads the full
   // record in Supabase by its id.
-  await sendSmsConsentEmail({ name: record.name, recordId });
+  // The record is already stored, so a failed notice doesn't fail the
+  // submission. Only the error's name is logged, never its message.
+  try {
+    await sendSmsConsentEmail({ name: record.name, recordId });
+  } catch (error) {
+    console.error("[sms-consent] Notice email failed:", errorName(error));
+  }
 
   return { status: record.consent ? "checked" : "unchecked" };
 }
@@ -252,7 +258,16 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const outcome = await handle(request, kind);
+  // Nothing thrown here may escape to Next.js's onRequestError (and Sentry):
+  // an error message could quote the submitted name or number. Log only the
+  // error's name and answer with the generic error.
+  let outcome: Outcome;
+  try {
+    outcome = await handle(request, kind);
+  } catch (error) {
+    console.error("[sms-consent] Unexpected failure:", errorName(error));
+    outcome = { status: "error" };
+  }
   if (kind === "json") return jsonResponse(outcome);
 
   const destination = new URL("/sms", request.url);

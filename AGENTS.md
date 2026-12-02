@@ -165,6 +165,18 @@ use it for texting.
   then `id`. With no keyword rows the number is not opted out. The ticket
   desk should use this function and these rows instead of a separate
   opt-out table.
+- Deploy order: apply `supabase/migrations/20261202160000_sms_consents.sql`
+  to the target database **before** deploying the `/sms` form. Without the
+  table every `/sms` submission returns the generic error and stores
+  nothing. Kyle applies it; agents never apply migrations to production.
+- Sentry must never see `/sms` form data. `src/lib/sentryScrub.ts` is wired
+  in `sentry.server.config.ts` (httpIntegration `ignoreRequestBody`,
+  `beforeSend`, `beforeSendSpan`) and `sentry.edge.config.ts` (`beforeSend`,
+  `beforeSendSpan`): the request body is never read, and error events and
+  spans for `/api/sms-consent` lose the body, cookies, headers, query, and
+  client IP. Keep those hooks if you change the Sentry configs. The route
+  catches everything it throws and logs only the error name, so nothing
+  reaches `onRequestError` with submitted data in its message.
 - Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use
   `sg docker -c '...'` if needed) starts a throwaway Postgres 16 with stub
   Supabase roles, applies the migration, and runs
