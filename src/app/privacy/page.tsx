@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import LegalPage from "@/components/LegalPage";
 import {
   LEGAL_CONTACT_EMAIL,
@@ -48,12 +49,24 @@ export default function PrivacyPage() {
         <strong>Text messaging (SMS).</strong> If you opt in to text messages
         from KYGR Solutions, we collect your mobile number and a record of your
         consent. We use them only to provide customer care for your projects.
-        Mobile phone numbers and SMS opt-in data and consent will not be shared
-        with, or sold to, any third parties or affiliates for marketing or
-        promotional purposes. We use a messaging provider (Twilio) only to send
-        and receive our messages. This information is not shared with third
-        parties except as needed to deliver the messaging service or as
-        required by law.
+      </p>
+      <p>
+        <strong>
+          Mobile phone numbers and SMS opt-in data and consent will not be
+          shared with, or sold to, any third parties or affiliates for
+          marketing or promotional purposes.
+        </strong>
+      </p>
+      <p>
+        When you submit the form on our <Link href="/sms">text updates page</Link>,
+        whether or not you check the consent box, we store a record of the
+        submission: your name, mobile number, whether you checked the box, the
+        consent wording shown, the time, your IP address, your browser&apos;s
+        user agent, and the page address. We also email a copy of that record
+        to ourselves through our email provider (Resend). We use a messaging
+        provider (Twilio) only to send and receive our messages. This
+        information is not shared with third parties except as needed to
+        deliver these services or as required by law.
       </p>
       <p>
         <strong>Sharing.</strong> We do not sell personal information. We share
@@ -67,9 +80,9 @@ export default function PrivacyPage() {
         as required by law.
       </p>
       <p>
-        <strong>Your choices.</strong> You can reply STOP to any text to opt out
-        of messages, or email us to ask about, correct, or delete your
-        information.
+        <strong>Your choices.</strong> You can reply <strong>STOP</strong> to
+        any text to opt out of messages and <strong>START</strong> to resume,
+        or email us to ask about, correct, or delete your information.
       </p>
       <p>
         <strong>Contact.</strong> {LEGAL_ENTITY_NAME}, {LEGAL_MAILING_ADDRESS}{" "}

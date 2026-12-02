@@ -556,6 +556,12 @@ export interface SmsConsentEmailData {
   name: string;
   phoneE164: string;
   consent: boolean;
+  /**
+   * For a checked form: whether the number is still opted out by an earlier
+   * SMS STOP (a checked form never clears it). Null when not checked or the
+   * check failed.
+   */
+  optedOutByKeyword?: boolean | null;
   consentVersion: string;
   submittedAt: string;
   ipAddress: string | null;
@@ -574,6 +580,14 @@ export function buildSmsConsentEmail(data: SmsConsentEmailData): {
     ["Name", data.name],
     ["Mobile", `${formatUsPhone(data.phoneE164)} (${data.phoneE164})`],
     ["Consent", status],
+    ...(data.optedOutByKeyword
+      ? ([
+          [
+            "Opt-out",
+            "Still opted out: this number texted STOP. Only a START text resumes messages.",
+          ],
+        ] as Array<[string, string]>)
+      : []),
     ["Consent version", data.consentVersion],
     ["Submitted (UTC)", data.submittedAt],
     ["IP address", data.ipAddress ?? "unknown"],
@@ -624,14 +638,21 @@ export async function sendSmsConsentEmail(
     const to = process.env.CONTACT_EMAIL || BUSINESS_EMAIL;
     const { subject, html, text } = buildSmsConsentEmail(data);
 
-    await resend.emails.send({
+    const { error } = await resend.emails.send({
       from: `KYGR Lead Alerts <${BUSINESS_EMAIL}>`,
       to,
       subject,
       html,
       text,
     });
+    // Log only safe identifiers: never the name, number, or a raw error body.
+    if (error) {
+      console.error("[sms-consent] Resend rejected the notification email:", error.name);
+    }
   } catch (error) {
-    console.error("Failed to send SMS consent email:", error);
+    console.error(
+      "[sms-consent] Failed to send notification email:",
+      error instanceof Error ? error.name : "unknown",
+    );
   }
 }

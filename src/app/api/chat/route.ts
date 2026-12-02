@@ -18,14 +18,8 @@ import {
   getConversationState,
   upsertConversation,
 } from "@/lib/chatStorage";
-import {
-  createMemoryRateLimiter,
-  createSupabaseRateLimiter,
-  ephemeralRateLimitSecret,
-  getClientIp,
-  withFallback,
-} from "@/lib/rateLimit";
-import { createAdminSupabaseClient } from "@/lib/supabase";
+import { createMemoryRateLimiter, getClientIp } from "@/lib/rateLimit";
+import { getSharedRateLimiter } from "@/lib/sharedRateLimiter";
 import {
   getTurnstileConfig,
   TURNSTILE_MAX_TOKEN_LENGTH,
@@ -57,7 +51,6 @@ const chatMessageSchema = z.object({
 // Shared by every request on this instance. The memory limiter is the
 // fallback when the database limiter errors or RATE_LIMIT_SECRET is unset.
 const memoryLimiter = createMemoryRateLimiter();
-let warnedMissingRateLimitSecret = false;
 
 function json(
   body: Record<string, unknown>,
@@ -89,34 +82,13 @@ function storageUnavailable(error: unknown) {
 }
 
 function buildGuardDeps(): GuardDeps {
-  const rateLimitSecret = process.env.RATE_LIMIT_SECRET;
-  if (!rateLimitSecret && !warnedMissingRateLimitSecret) {
-    warnedMissingRateLimitSecret = true;
-    console.warn(
-      "[chat-abuse][DIAGNOSTIC][NOT PRODUCTION SAFE] RATE_LIMIT_SECRET is not set; using per-instance rate limits only.",
-    );
-  }
   const config = getTurnstileConfig();
+  const { limiter, hashSecret } = getSharedRateLimiter(memoryLimiter, "chat-abuse");
 
   return {
     config,
-    limiter: rateLimitSecret
-      ? withFallback(
-          // Built per call so a missing Supabase env var is caught by the
-          // fallback instead of failing the request.
-          {
-            hit: (checks) =>
-              createSupabaseRateLimiter(createAdminSupabaseClient()).hit(checks),
-          },
-          memoryLimiter,
-          (error) =>
-            console.error(
-              "[chat-abuse] Rate limit store failed; using per-instance limits:",
-              error instanceof Error ? error.message : "unknown error",
-            ),
-        )
-      : memoryLimiter,
-    hashSecret: rateLimitSecret || ephemeralRateLimitSecret,
+    limiter,
+    hashSecret,
     getConversationState,
     verifyToken: (token, remoteIp) =>
       config.enabled

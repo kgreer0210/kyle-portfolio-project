@@ -109,13 +109,24 @@ use it for texting.
 
 - The `/sms` consent box starts unchecked and is never required. Its wording
   lives in `src/data/smsConsent.ts`; change it only with a new
-  `SMS_CONSENT_VERSION`. `/api/sms-consent` stores a row, then emails Kyle.
-  It never sends a text or calls Twilio. Without JavaScript the form posts
-  and the route redirects to `/sms?status=...`.
+  `SMS_CONSENT_VERSION`. Both the fetch and the no-JavaScript post submit the
+  version shown and the page URL (hidden fields). `/api/sms-consent` stores
+  the server-owned text for that version (`resolveSmsConsentText`); an
+  unknown or stale version gets a "please reload" answer and stores nothing.
+  It stores a row, then emails Kyle. It never sends a text or calls Twilio.
+  Without JavaScript the route redirects to `/sms?status=...`
+  (`SMS_FORM_STATUSES`).
+- `/api/sms-consent` order: same-site check (`isAllowedFormOrigin`: Origin,
+  then Sec-Fetch-Site, then Referer, against the request host and
+  kygrsolutions.com), JSON or urlencoded only, the shared rate limiter
+  (`getSharedRateLimiter`, same RPC, HMAC, and /64 IPv6 buckets as chat),
+  then an 8 KB capped body read. Log only error names and codes, never the
+  name, number, or a raw error body.
 - `public.sms_consents` is the one consent and opt-out record (Kyle's
-  decision, Dec 2 2026), service role only (RLS on, no policies, no grants
-  to `anon`/`authenticated`). Rows are append-only, one per event, with
-  `method`:
+  decision, Dec 2 2026). RLS is on with no policies; `service_role` gets
+  only `select` and `insert` (granted explicitly, never update, delete, or
+  truncate), and `anon`/`authenticated` get nothing. Rows are append-only,
+  one per event, with `method`:
   - `web_form`: an `/sms` submission, checked or not. This is the opt-in
     proof: name, `phone_e164`, `consent`, the exact `consent_text` and
     `consent_version`, `occurred_at` (submitted), IP, user agent, page URL.
@@ -124,13 +135,20 @@ use it for texting.
     START-type keywords, with `keyword` (upper-cased) and `occurred_at`
     (received). Never update or delete rows to change state.
 - "Opted out now" is `select public.sms_is_opted_out('+1...')` (service role
-  RPC). It takes the latest row by `occurred_at` that expresses a choice (any
-  `sms_keyword` row, or a `web_form` row with `consent = true`); the number is
-  opted out when that row has `consent = false`. An unchecked web form means
-  "did not opt in", not STOP, so it never decides. With no deciding row the
-  number is not opted out. `(phone_e164, occurred_at desc)` is indexed for it.
-  The ticket desk should use this function and these rows instead of a
-  separate opt-out table.
+  RPC). Only `sms_keyword` rows decide it: the number is opted out when its
+  latest keyword row is a STOP. Once a number texts STOP, only a later START
+  clears it; a checked web form never does (it opts a number in only when
+  there is no outstanding STOP), and an unchecked form never changes
+  anything. Ties on `occurred_at` go to STOP, then the later `created_at`,
+  then `id`. With no keyword rows the number is not opted out. When a
+  checked form arrives for a STOPped number, `/sms` tells the visitor to text
+  START to the Business number. The ticket desk should use this function and
+  these rows instead of a separate opt-out table.
+- Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use
+  `sg docker -c '...'` if needed) starts a throwaway Postgres 16 with stub
+  Supabase roles, applies the migration, and runs
+  `supabase/tests/sms_consents.test.sql`. Run it after changing the
+  migration. Never point it at a real project.
 
 ### Projects (replaces onboarding)
 

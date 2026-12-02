@@ -61,11 +61,12 @@ export default function TermsPage() {
           <strong>Cost:</strong> Msg &amp; data rates may apply.
         </li>
         <li>
-          <strong>Opt out:</strong> Reply STOP at any time to stop all
-          messages. Reply START to resume.
+          <strong>Opt out:</strong> Reply <strong>STOP</strong> at any time to
+          stop all messages. Reply <strong>START</strong> to resume.
         </li>
         <li>
-          <strong>Help:</strong> Reply HELP to {SMS_BUSINESS_NUMBER} or email{" "}
+          <strong>Help:</strong> Reply <strong>HELP</strong> to{" "}
+          {SMS_BUSINESS_NUMBER} or email{" "}
           <a href={`mailto:${LEGAL_CONTACT_EMAIL}`}>{LEGAL_CONTACT_EMAIL}</a>.
         </li>
         <li>

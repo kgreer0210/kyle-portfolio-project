@@ -14,7 +14,7 @@ import PrivacyPage, { metadata as privacyMetadata } from "../privacy/page";
 import TermsPage, { metadata as termsMetadata } from "../terms/page";
 import SmsPage, { metadata as smsMetadata } from "../sms/page";
 import Footer from "@/components/Footer";
-import { SMS_CONSENT_TEXT } from "@/data/smsConsent";
+import { SMS_CONSENT_TEXT, SMS_CONSENT_VERSION } from "@/data/smsConsent";
 
 const HIDDEN_STYLE = /opacity:\s*0(?![.\d])|visibility:\s*hidden|display:\s*none/;
 
@@ -46,6 +46,19 @@ describe("/privacy", () => {
     expect(body).toContain("Effective: December 2, 2026");
     expect(body).toContain(
       "Mobile phone numbers and SMS opt-in data and consent will not be shared with, or sold to, any third parties or affiliates for marketing or promotional purposes.",
+    );
+    expect(
+      [...doc.querySelectorAll("p > strong")].some(
+        (el) =>
+          el.textContent?.replace(/\s+/g, " ").trim() ===
+          "Mobile phone numbers and SMS opt-in data and consent will not be shared with, or sold to, any third parties or affiliates for marketing or promotional purposes.",
+      ),
+    ).toBe(true);
+    expect(body).toContain(
+      "whether or not you check the consent box, we store a record of the submission",
+    );
+    expect(body).toContain(
+      "We also email a copy of that record to ourselves through our email provider (Resend).",
     );
     expect(body).toContain(
       "Contact. KYGR Solutions LLC, 162 Amelia Drive, Byron, GA 31008 · kylegreer@kygrsolutions.com · Text (478) 777-5799",
@@ -80,6 +93,8 @@ describe("/terms", () => {
     );
     expect(body).toContain("Carriers: Carriers are not liable for delayed or undelivered messages.");
     expect(doc.querySelector('a[href="/privacy"]')?.textContent).toBe("Privacy Policy");
+    const bold = [...doc.querySelectorAll("#sms-terms + ul strong")].map((el) => el.textContent);
+    expect(bold).toEqual(expect.arrayContaining(["STOP", "START", "HELP"]));
     expectNothingHidden(doc);
   });
 });
@@ -129,16 +144,29 @@ describe("/sms", () => {
       ["Privacy Policy", "/privacy"],
     ]);
 
+    // The no-JavaScript post carries the consent version shown and the page URL.
+    const hidden = (field: string) =>
+      doc.querySelector<HTMLInputElement>(`input[type="hidden"][name="${field}"]`)?.value;
+    expect(hidden("consentVersion")).toBe(SMS_CONSENT_VERSION);
+    expect(hidden("pageUrl")).toBe("https://www.kygrsolutions.com/sms");
+
     expect(doc.querySelector('button[type="submit"]')?.textContent).toBe("Submit");
     expectNothingHidden(doc);
   });
 
   it("shows the outcome after a form post without JavaScript", async () => {
     expect(text(await smsDocument("opted-in"))).toContain(
-      "Thanks — you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
+      "Thanks, I got your info and you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
     );
     expect(text(await smsDocument("not-opted-in"))).toContain(
-      "Thanks — we got your info. You have not opted in to text messages.",
+      "Thanks, I got your info. You haven't opted in to text messages.",
+    );
+    expect(text(await smsDocument("stopped"))).toContain(
+      "This number texted STOP earlier, so I won't text it until you text START to (478) 777-5799.",
+    );
+    const stale = await smsDocument("stale");
+    expect(stale.querySelector('[role="alert"]')?.textContent).toBe(
+      "This page has changed since you opened it. Please reload it and submit again.",
     );
     const invalid = await smsDocument("invalid");
     expect(invalid.querySelector("form")).not.toBeNull();

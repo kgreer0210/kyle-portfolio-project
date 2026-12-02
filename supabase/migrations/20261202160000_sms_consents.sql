@@ -10,16 +10,21 @@
 --   Business number (STOP, UNSUBSCRIBE, ... -> consent false; START, ... ->
 --   consent true). The ticket desk writes these.
 --
--- Rows are never updated or deleted, so the history is the proof.
+-- Rows are never updated or deleted, so the history is the proof. Even the
+-- service role can only select and insert.
 --
--- "Is this number opted out now?" is public.sms_is_opted_out(phone): take the
--- latest row (by occurred_at) that expresses a choice, meaning any keyword row
--- or a web form row with the box checked. The number is opted out when that
--- row has consent = false. An unchecked web form is "did not opt in", not an
--- opt-out, so it never decides. No deciding row means not opted out.
+-- "Is this number opted out now?" is public.sms_is_opted_out(phone). Only
+-- keyword rows decide it: the number is opted out when its latest
+-- sms_keyword row is a STOP (consent = false). Once a number has texted STOP,
+-- only a later START (sms_keyword, consent = true) clears it; a checked web
+-- form never does. A checked web form opts a number in only when there is no
+-- outstanding STOP, and an unchecked form never changes anything. No keyword
+-- rows means not opted out. Ties on occurred_at go to STOP, then to the later
+-- created_at, then to id, so the answer is deterministic.
 --
 -- Only the server reads and writes this, with the service role. Browser roles
--- get no access.
+-- get no access. Grants are explicit because new Supabase projects no longer
+-- expose new tables to the API roles by default.
 
 create table if not exists public.sms_consents (
   id uuid primary key default gen_random_uuid(),
@@ -52,9 +57,16 @@ create table if not exists public.sms_consents (
 create index if not exists sms_consents_phone_occurred_idx
   on public.sms_consents (phone_e164, occurred_at desc);
 
+-- sms_is_opted_out reads only keyword rows.
+create index if not exists sms_consents_keyword_phone_occurred_idx
+  on public.sms_consents (phone_e164, occurred_at desc)
+  where method = 'sms_keyword';
+
 alter table public.sms_consents enable row level security;
--- No policies: only the service role reads or writes.
-revoke all on table public.sms_consents from public, anon, authenticated;
+-- No policies: only the service role reads or writes, and it bypasses RLS.
+-- Append-only: the service role may select and insert, nothing else.
+revoke all on table public.sms_consents from public, anon, authenticated, service_role;
+grant select, insert on table public.sms_consents to service_role;
 
 create or replace function public.sms_is_opted_out(p_phone_e164 text)
 returns boolean
@@ -63,18 +75,21 @@ stable
 security invoker
 set search_path = ''
 as $$
+  -- Web form rows never decide: a checked form cannot clear a STOP, and an
+  -- unchecked form is "did not opt in", not an opt-out. Ties: STOP
+  -- (consent = false sorts first), then the later created_at, then id.
   select coalesce(
     (
       select not c.consent
       from public.sms_consents c
       where c.phone_e164 = p_phone_e164
-        and (c.method = 'sms_keyword' or c.consent)
-      order by c.occurred_at desc, c.created_at desc
+        and c.method = 'sms_keyword'
+      order by c.occurred_at desc, c.consent asc, c.created_at desc, c.id desc
       limit 1
     ),
     false
   );
 $$;
 
-revoke all on function public.sms_is_opted_out(text) from public, anon, authenticated;
+revoke all on function public.sms_is_opted_out(text) from public, anon, authenticated, service_role;
 grant execute on function public.sms_is_opted_out(text) to service_role;
