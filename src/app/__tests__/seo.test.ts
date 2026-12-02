@@ -34,6 +34,9 @@ describe("canonical host", () => {
     }
     expect(urls).toContain("https://www.kygrsolutions.com");
     expect(urls).toContain("https://www.kygrsolutions.com/about");
+    expect(urls).toContain("https://www.kygrsolutions.com/privacy");
+    expect(urls).toContain("https://www.kygrsolutions.com/terms");
+    expect(urls).toContain("https://www.kygrsolutions.com/sms");
   });
 
   it("points robots at the www sitemap", () => {

@@ -95,6 +95,42 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
 `diagnostic-questions.md` keeps its historical filename but now contains the
 visitor-intent response guide. Do not rename it without updating the loader.
 
+### Legal pages and SMS consent (A2P 10DLC)
+
+`/privacy`, `/terms` (SMS program terms at `#sms-terms`), and `/sms` are what
+carriers review for the Customer Care campaign. They render fully on the
+server through `LegalPage` with no reveal motion, and the footer shows
+"© 2026 KYGR Solutions LLC" with links to all three. The legal entity is
+exactly `LEGAL_ENTITY_NAME` ("KYGR Solutions LLC"). The texting line is
+`SMS_BUSINESS_NUMBER` / `SMS_BUSINESS_NUMBER_E164` in `src/data/contact.ts`
+(the Business number, (478) 777-5799). `PHONE_*` is Kyle's call line; don't
+use it for texting.
+
+- The `/sms` consent box starts unchecked and is never required. Its wording
+  lives in `src/data/smsConsent.ts`; change it only with a new
+  `SMS_CONSENT_VERSION`. `/api/sms-consent` stores a row, then emails Kyle.
+  It never sends a text or calls Twilio. Without JavaScript the form posts
+  and the route redirects to `/sms?status=...`.
+- `public.sms_consents` is the one consent and opt-out record (Kyle's
+  decision, Dec 2 2026), service role only (RLS on, no policies, no grants
+  to `anon`/`authenticated`). Rows are append-only, one per event, with
+  `method`:
+  - `web_form`: an `/sms` submission, checked or not. This is the opt-in
+    proof: name, `phone_e164`, `consent`, the exact `consent_text` and
+    `consent_version`, `occurred_at` (submitted), IP, user agent, page URL.
+  - `sms_keyword`: a keyword texted to the Business number. Insert
+    `consent = false` for STOP-type keywords and `consent = true` for
+    START-type keywords, with `keyword` (upper-cased) and `occurred_at`
+    (received). Never update or delete rows to change state.
+- "Opted out now" is `select public.sms_is_opted_out('+1...')` (service role
+  RPC). It takes the latest row by `occurred_at` that expresses a choice (any
+  `sms_keyword` row, or a `web_form` row with `consent = true`); the number is
+  opted out when that row has `consent = false`. An unchecked web form means
+  "did not opt in", not STOP, so it never decides. With no deciding row the
+  number is not opted out. `(phone_e164, occurred_at desc)` is indexed for it.
+  The ticket desk writes the `sms_keyword` rows and reads this function (see
+  "Texting opt-out and the welcome text").
+
 ### Legacy onboarding
 
 There is no client questionnaire, and the Projects feature that replaced it is
