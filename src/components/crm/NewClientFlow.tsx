@@ -22,7 +22,7 @@ const modeOptions: Array<{ value: Mode; label: string; description: string }> = 
   {
     value: "contact",
     label: "Contact only",
-    description: "Just the client record and portal access. Add a project later.",
+    description: "Just the client record and mobile numbers. Add a project later.",
   },
 ];
 

@@ -2,11 +2,15 @@
 
 import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
+import ContactPhoneFields, { type ContactPhoneRow } from "@/components/crm/ContactPhoneFields";
 
 const inputClass =
   "w-full rounded-2xl border border-penn-blue bg-rich-black px-4 py-3";
 
-/** Contact-only client, for work that has no SOW or project yet. */
+/**
+ * Client setup without a project: contact details and mobile numbers. No
+ * portal invite is sent; that is an optional action on the client record.
+ */
 export default function CreateClientForm() {
   const router = useRouter();
   const [organizationName, setOrganizationName] = useState("");
@@ -14,14 +18,14 @@ export default function CreateClientForm() {
   const [primaryContactEmail, setPrimaryContactEmail] = useState("");
   const [websiteUrl, setWebsiteUrl] = useState("");
   const [notes, setNotes] = useState("");
-  const [sendInviteNow, setSendInviteNow] = useState(true);
-  const [error, setError] = useState("");
+  const [phoneRows, setPhoneRows] = useState<ContactPhoneRow[]>([]);
+  const [errors, setErrors] = useState<string[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setIsSubmitting(true);
-    setError("");
+    setErrors([]);
 
     try {
       const response = await fetch("/api/admin/clients", {
@@ -35,29 +39,32 @@ export default function CreateClientForm() {
           primaryContactEmail,
           websiteUrl,
           notes,
-          sendInviteNow,
+          contactPhones: phoneRows.map(({ contactName, phone }) => ({ contactName, phone })),
         }),
       });
 
       const payload = (await response.json()) as {
         error?: string;
+        errors?: string[];
         organizationId?: string;
       };
 
       if (!payload.organizationId) {
-        throw new Error(payload.error || "Unable to create client.");
+        setErrors(payload.errors?.length ? payload.errors : [payload.error || "Unable to create client."]);
+        setIsSubmitting(false);
+        return;
       }
 
-      // 207: the client exists but the invite failed. Go to the record anyway
-      // so the admin can retry from there.
+      // 207: the client exists but its numbers could not be saved. Go to the
+      // record anyway so the admin can fix them there.
       router.push(`/admin/clients/${payload.organizationId}`);
       router.refresh();
     } catch (submitError) {
-      setError(
+      setErrors([
         submitError instanceof Error
           ? submitError.message
           : "Unable to create client.",
-      );
+      ]);
       setIsSubmitting(false);
     }
   }
@@ -133,20 +140,35 @@ export default function CreateClientForm() {
         />
       </div>
 
-      <label className="flex items-center gap-3 text-sm text-text-primary">
-        <input
-          type="checkbox"
-          checked={sendInviteNow}
-          onChange={(event) => setSendInviteNow(event.target.checked)}
-          className="h-4 w-4"
-        />
-        Invite the client to the portal now
-      </label>
-
-      {error ? (
-        <p className="rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-          {error}
+      <fieldset className="space-y-3">
+        <legend className="text-sm font-medium text-text-primary">
+          Mobile numbers (optional)
+        </legend>
+        <p className="text-sm text-text-secondary">
+          Texts from these numbers match this client. A number can belong to
+          only one client.
         </p>
+        <ContactPhoneFields
+          rows={phoneRows}
+          onChange={setPhoneRows}
+          defaultContactName={primaryContactName}
+        />
+      </fieldset>
+
+      <p className="text-sm text-text-secondary">
+        No portal invite is sent. You can send one from the client record if
+        they want history and status.
+      </p>
+
+      {errors.length > 0 ? (
+        <ul
+          role="alert"
+          className="space-y-1 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200"
+        >
+          {errors.map((message) => (
+            <li key={message}>{message}</li>
+          ))}
+        </ul>
       ) : null}
 
       <button

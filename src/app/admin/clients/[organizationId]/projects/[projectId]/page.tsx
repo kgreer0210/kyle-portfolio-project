@@ -17,17 +17,12 @@ interface ProjectPageProps {
     organizationId: string;
     projectId: string;
   }>;
-  searchParams: Promise<{
-    inviteError?: string;
-  }>;
 }
 
 export default async function AdminProjectPage({
   params,
-  searchParams,
 }: ProjectPageProps) {
   const { organizationId, projectId } = await params;
-  const { inviteError } = await searchParams;
   const { supabase } = await requireAdminUser();
 
   const [bundle, { data: organization }, { data: sow }, { data: tickets }, { data: updates }] =
@@ -104,12 +99,6 @@ export default async function AdminProjectPage({
         <span aria-hidden="true">/</span>
         <span className="text-text-primary">{bundle.project.title}</span>
       </nav>
-
-      {inviteError ? (
-        <p className="rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
-          The project was created, but the portal invite failed: {inviteError}
-        </p>
-      ) : null}
 
       <ProjectEditor
         project={bundle.project}

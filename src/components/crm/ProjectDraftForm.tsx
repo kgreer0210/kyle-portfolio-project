@@ -144,7 +144,6 @@ export default function ProjectDraftForm({
   const [outOfScope, setOutOfScope] = useState(
     (initialDraft.out_of_scope || []).join("\n"),
   );
-  const [invite, setInvite] = useState(true);
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -211,7 +210,6 @@ export default function ProjectDraftForm({
             ? {
                 client: { ...client, billing_type: client.billing_type || null },
                 draft,
-                invite,
                 sow,
               }
             : { organizationId, draft, sow },
@@ -221,19 +219,13 @@ export default function ProjectDraftForm({
         error?: string;
         organizationId?: string;
         projectId?: string;
-        inviteError?: string | null;
       };
 
       if (!response.ok || !payload.projectId || !payload.organizationId) {
         throw new Error(payload.error || "Unable to create the project.");
       }
 
-      const target = `/admin/clients/${payload.organizationId}/projects/${payload.projectId}`;
-      router.push(
-        payload.inviteError
-          ? `${target}?inviteError=${encodeURIComponent(payload.inviteError)}`
-          : target,
-      );
+      router.push(`/admin/clients/${payload.organizationId}/projects/${payload.projectId}`);
       router.refresh();
     } catch (submitError) {
       setError(
@@ -638,17 +630,6 @@ export default function ProjectDraftForm({
       ) : null}
 
       <div className="flex flex-wrap items-center justify-end gap-4">
-        {isNewClient ? (
-          <label className="mr-auto flex items-center gap-3 text-sm text-text-primary">
-            <input
-              type="checkbox"
-              checked={invite}
-              onChange={(e) => setInvite(e.target.checked)}
-              className="h-4 w-4"
-            />
-            Invite the client to the portal now
-          </label>
-        ) : null}
         {onCancel ? (
           <button
             type="button"

@@ -119,6 +119,22 @@ client-visible tasks, requests, updates, and project support in separate tabs.
   `/admin/clients/[id]/onboarding`; keep `onboardingSteps` and
   `formatFieldValue` in `src/lib/crm.ts` for that page.
 
+### Client setup
+
+Creating a client (`/api/admin/clients`, and the project-create path) never
+sends a portal invite. "Send portal invite" on the client record
+(`/api/admin/clients/[organizationId]/invite`) is the only invite path, and it
+is optional.
+
+Each client contact can have mobile numbers in `contact_phone_numbers`:
+stored in E.164, unique across all clients so a text matches one contact.
+Admins manage them; organization members can only read their own
+organization's numbers (RLS). Normalization and duplicate detection are pure
+in `src/lib/contactPhones.ts` (numbers without `+` are read as US/NANP);
+`src/lib/contactPhoneStore.ts` checks stored numbers and replaces an
+organization's list. The admin form saves the whole list through
+`PUT /api/admin/clients/[organizationId]/phones`.
+
 ### Tickets and AI triage
 
 New client tickets are triaged after creation. AI may add an internal-only

@@ -2,8 +2,6 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
-import { inviteClientToOrganization } from "@/lib/crm-invites";
-import { sendInviteSentNotification } from "@/lib/crm-notifications";
 import {
   ProjectCreateError,
   createProjectFromDraft,
@@ -26,7 +24,6 @@ const createBodySchema = z
     organizationId: z.uuid().optional(),
     client: draftClientSchema.optional(),
     draft: projectDraftSchema,
-    invite: z.boolean().default(false),
     sow: z
       .object({
         storagePath: z.string().refine(isPendingSowPath, "Invalid SOW upload path."),
@@ -97,40 +94,10 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    let invited = false;
-    let inviteError: string | null = null;
-
-    if (body.invite && body.client) {
-      try {
-        await inviteClientToOrganization({
-          organizationId: result.organizationId,
-          email: body.client.contact_email,
-          fullName: body.client.contact_name,
-          organizationName: result.organizationName,
-        });
-        invited = true;
-        await sendInviteSentNotification({
-          organizationName: result.organizationName,
-          clientEmail: body.client.contact_email,
-          clientType: "new",
-        }).catch((notificationError) => {
-          console.error("Invite notification error:", notificationError);
-        });
-      } catch (error) {
-        console.error("Project create invite error:", error);
-        inviteError =
-          error instanceof Error ? error.message : "Unable to send the invite.";
-      }
-    }
-
+    // Portal invites are a separate, optional action on the client record.
     return NextResponse.json(
-      {
-        organizationId: result.organizationId,
-        projectId: result.projectId,
-        invited,
-        inviteError,
-      },
-      { status: inviteError ? 207 : 201 },
+      { organizationId: result.organizationId, projectId: result.projectId },
+      { status: 201 },
     );
   } catch (error) {
     if (error instanceof ProjectCreateError) {
