@@ -25,7 +25,6 @@ import type {
   TicketStore,
   Triage,
 } from "@/lib/ticketDesk/ports";
-import { loadProjectScope } from "@/lib/ticketProjects";
 import { triageTicket } from "@/lib/ticketTriage";
 import type {
   TicketCategory,
@@ -241,23 +240,10 @@ export const noopNotionTasks: NotionTasks = {
   async setTaskStatus() {},
 };
 
-export function createOpenRouterTriage(supabase: AdminSupabase): Triage {
+/** The OpenRouter triage. No scope is known since Projects were retired. */
+export function createOpenRouterTriage(): Triage {
   return {
     async analyze({ ticket, billingType, attachmentNames }) {
-      // Project scope, while Projects exist (retired by #162).
-      const { data: row } = await supabase
-        .from("tickets")
-        .select("project_id")
-        .eq("id", ticket.id)
-        .maybeSingle();
-      const projectId = (row?.project_id as string | null) ?? null;
-      const projectScope = projectId
-        ? await loadProjectScope(supabase, projectId).catch((error) => {
-            console.error("Project scope load error:", error);
-            return null;
-          })
-        : null;
-
       const triage = await triageTicket({
         type: ticket.type,
         title: ticket.title,
@@ -267,9 +253,8 @@ export function createOpenRouterTriage(supabase: AdminSupabase): Triage {
         organizationName: ticket.organizationName,
         billingType,
         attachmentNames,
-        projectScope,
       });
-      return triage ? { triage, hasScope: Boolean(projectScope) } : null;
+      return triage ? { triage, hasScope: false } : null;
     },
   };
 }
@@ -284,7 +269,7 @@ export function createProductionTicketDesk() {
     mailer: resendMailer,
     sms: disabledSmsGateway,
     notion: noopNotionTasks,
-    triage: createOpenRouterTriage(supabase),
+    triage: createOpenRouterTriage(),
     clock: systemClock,
     config: { adminEmails: getAdminNotificationEmails() },
   });

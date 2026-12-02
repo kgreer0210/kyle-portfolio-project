@@ -2,9 +2,7 @@ import { after, NextRequest, NextResponse } from "next/server";
 import { requireApiClientUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { maxTicketAttachmentsPerSubmission } from "@/lib/crm";
-import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
-import { resolveTicketProjectId } from "@/lib/ticketProjects";
 
 // Triage (an LLM call) runs after the response; the default serverless
 // timeout is too tight once that's added.
@@ -23,7 +21,6 @@ export async function POST(request: NextRequest) {
     const formData = await request.formData();
     const title = String(formData.get("title") || "").trim();
     const description = String(formData.get("description") || "").trim();
-    const requestedProjectId = formData.get("projectId");
     const files = formData
       .getAll("attachments")
       .filter((entry): entry is File => entry instanceof File && entry.size > 0);
@@ -65,24 +62,6 @@ export async function POST(request: NextRequest) {
     } catch (ticketError) {
       console.error("Ticket creation error:", ticketError);
       return jsonError("Unable to create ticket.", 500);
-    }
-
-    // Projects link, until Projects are retired (#162). Set before the
-    // follow-up so triage can read the project's scope.
-    const adminSupabase = createAdminSupabaseClient();
-    const { data: orgProjects } = await adminSupabase
-      .from("projects")
-      .select("id, status")
-      .eq("organization_id", organizationId);
-    const projectId = resolveTicketProjectId(
-      typeof requestedProjectId === "string" ? requestedProjectId : null,
-      (orgProjects || []) as Array<{ id: string; status: string }>,
-    );
-    if (projectId) {
-      await adminSupabase
-        .from("tickets")
-        .update({ project_id: projectId })
-        .eq("id", created.ticket.id);
     }
 
     // Triage and Kyle's alert must not hold up the client's 201; after()
