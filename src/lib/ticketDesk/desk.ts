@@ -5,17 +5,21 @@
  * drive it with the in-memory fakes in `testing.ts`.
  */
 import { ticketStatusLabels } from "@/lib/crm";
+import { BUSINESS_EMAIL } from "@/data/contact";
 import type {
   DeskEmail,
   DeskPorts,
   DeskTicket,
   RelayReplyRejection,
+  SmsGateway,
   TextContact,
+  TicketStore,
   TriageEmailSummary,
 } from "@/lib/ticketDesk/ports";
 import {
+  carrierKeyword,
+  type CarrierKeyword,
   formatRelayAlert,
-  isCarrierKeyword,
   messagesClient,
   newTicketAlertText,
   parseRelayReply,
@@ -109,6 +113,24 @@ export type SetTicketStateResult =
 /** Sent once, when a client's text opens a new Ticket. */
 export const TEXT_ACKNOWLEDGEMENT = "Got it — I'll follow up shortly. — Kyle";
 
+/** The reply to HELP (and INFO): who this is and how to reach Kyle. */
+export const TEXT_HELP_REPLY = `KYGR Solutions: Kyle's business line. Text here anytime, or email ${BUSINESS_EMAIL}. Msg & data rates may apply. Reply STOP to opt out.`;
+
+/** Sent once to each contact number saved during Client setup. */
+export const WELCOME_TEXT =
+  "This is Kyle's business line. Text here anytime and I'll track it. Reply STOP to opt out.";
+
+/**
+ * A text the desk tried to send. `not_sent` covers a disabled gateway (no
+ * A2P approval yet) and a failed send; the failure is logged.
+ */
+export type SendTextResult =
+  | { status: "sent" }
+  | { status: "opted_out" }
+  | { status: "not_sent" };
+
+export type WelcomeTextResult = SendTextResult | { status: "already_sent" };
+
 export interface ClientTextInput {
   /** Sender number in E.164, as the SMS provider reports it. */
   from: string;
@@ -126,8 +148,8 @@ export type ClientTextResult =
   | { status: "unknown_number" }
   /** Kyle's own phone: his texts are Relay replies, never client Tickets. */
   | { status: "personal_number" }
-  /** STOP, START, HELP and the like; Twilio handles these itself. */
-  | { status: "carrier_keyword" };
+  /** STOP and START set or clear the number's opt-out; HELP gets a contact reply. */
+  | { status: "carrier_keyword"; keyword: CarrierKeyword };
 
 export interface RelayReplyInput {
   body: string;
@@ -147,6 +169,8 @@ export type RelayReplyResult =
       followUp: () => Promise<void>;
     }
   | { status: "rejected"; reason: RelayReplyRejection }
+  /** STOP, START or HELP from Kyle's phone: handled as a keyword, never relayed. */
+  | { status: "carrier_keyword"; keyword: CarrierKeyword }
   | { status: "duplicate" };
 
 /** Texted to Kyle when his reply is not delivered. Never logged as an alert. */
@@ -194,10 +218,72 @@ function logNotionFailure(what: string) {
   };
 }
 
+/**
+ * The SMS gateway as the desk sees it: nothing reaches a number that texted
+ * STOP (until START). Every desk text goes through this, so a new kind of
+ * text (Done notices, alerts) can't skip the opt-out.
+ */
+function withOptOuts(gateway: SmsGateway, store: TicketStore) {
+  return {
+    async send(message: { to: string; body: string }) {
+      if (await store.isTextOptedOut(message.to)) {
+        console.info("[ticket-desk] text to an opted-out number suppressed");
+        return { providerMessageId: null, optedOut: true };
+      }
+      return { ...(await gateway.send(message)), optedOut: false };
+    },
+  } satisfies SmsGateway;
+}
+
 export function createTicketDesk(ports: DeskPorts) {
-  const { store, mailer, sms, notion, triage, clock, config } = ports;
+  const { store, mailer, notion, triage, clock, config } = ports;
+  const sms = withOptOuts(ports.sms, store);
 
   const nowIso = () => clock.now().toISOString();
+
+  /** Send a text unless the number opted out. Never throws. */
+  async function sendText(message: { to: string; body: string }): Promise<SendTextResult> {
+    try {
+      const { providerMessageId, optedOut } = await sms.send(message);
+      if (optedOut) return { status: "opted_out" };
+      return providerMessageId ? { status: "sent" } : { status: "not_sent" };
+    } catch (error) {
+      logFailure("text failed")(error);
+      return { status: "not_sent" };
+    }
+  }
+
+  /**
+   * STOP, START and HELP from any number: record or clear its opt-out, or
+   * answer HELP. Retries are claimed like any inbound text, so HELP is
+   * answered once.
+   */
+  async function handleCarrierKeyword(
+    input: ClientTextInput,
+    keyword: CarrierKeyword,
+  ): Promise<ClientTextResult> {
+    const receivedAt = nowIso();
+    const claimed = await store.claimInboundText({
+      providerMessageId: input.providerMessageId,
+      fromNumber: input.from,
+      receivedAt,
+    });
+    if (!claimed) return { status: "duplicate" };
+
+    try {
+      if (keyword === "help") {
+        await sendText({ to: input.from, body: TEXT_HELP_REPLY });
+      } else {
+        await store.setTextOptOut(input.from, keyword === "stop", receivedAt);
+      }
+      return { status: "carrier_keyword", keyword };
+    } catch (error) {
+      await store
+        .releaseInboundText(input.providerMessageId)
+        .catch(logFailure("inbound text release failed"));
+      throw error;
+    }
+  }
 
   /** Mail failures are logged; they never undo the event that caused them. */
   async function send(email: DeskEmail) {
@@ -282,7 +368,11 @@ export function createTicketDesk(ports: DeskPorts) {
       console.warn(`[ticket-desk] no number to text for ticket #${ticket.number}; emailing`);
       return false;
     }
-    await sms.send({ to, body }).catch(logFailure("reply text failed"));
+    const sent = await sendText({ to, body });
+    if (sent.status === "opted_out") {
+      console.info(`[ticket-desk] client opted out of texts on ticket #${ticket.number}; emailing`);
+      return false;
+    }
     return true;
   }
 
@@ -500,9 +590,7 @@ export function createTicketDesk(ports: DeskPorts) {
       createdAt: receivedAt,
     });
 
-    await sms
-      .send({ to: contact.phoneE164, body: TEXT_ACKNOWLEDGEMENT })
-      .catch(logFailure("text acknowledgement failed"));
+    await sendText({ to: contact.phoneE164, body: TEXT_ACKNOWLEDGEMENT });
 
     return {
       status: "opened",
@@ -514,7 +602,10 @@ export function createTicketDesk(ports: DeskPorts) {
 
   type RoutedReply =
     | { status: "rejected"; reason: RelayReplyRejection; ticketId: string | null }
-    | Exclude<RelayReplyResult, { status: "rejected" } | { status: "duplicate" }>;
+    | Exclude<
+        RelayReplyResult,
+        { status: "rejected" } | { status: "duplicate" } | { status: "carrier_keyword" }
+      >;
 
   /** Split the client's latest text on `from` into its own Text Ticket. */
   async function splitLatestText(
@@ -674,9 +765,8 @@ export function createTicketDesk(ports: DeskPorts) {
       if (config.kylePersonalPhone && input.from === config.kylePersonalPhone) {
         return { status: "personal_number" };
       }
-      if (isCarrierKeyword(input.body) && input.mediaCount === 0) {
-        return { status: "carrier_keyword" };
-      }
+      const keyword = input.mediaCount === 0 ? carrierKeyword(input.body) : null;
+      if (keyword) return handleCarrierKeyword(input, keyword);
       const contact = await store.findContactByPhone(input.from);
       if (!contact) return { status: "unknown_number" };
 
@@ -711,6 +801,21 @@ export function createTicketDesk(ports: DeskPorts) {
      * reply, delivered or not, is logged with its provider message ID.
      */
     async receiveRelayReply(input: RelayReplyInput): Promise<RelayReplyResult> {
+      // A carrier keyword must never reach a client as Kyle's reply.
+      const keyword = carrierKeyword(input.body);
+      if (keyword && config.kylePersonalPhone) {
+        const handled = await handleCarrierKeyword(
+          {
+            from: config.kylePersonalPhone,
+            body: input.body,
+            providerMessageId: input.providerMessageId,
+            mediaCount: 0,
+          },
+          keyword,
+        );
+        return handled.status === "carrier_keyword" ? handled : { status: "duplicate" };
+      }
+
       const claimed = await store.claimRelayReply({
         providerMessageId: input.providerMessageId,
         body: input.body,
@@ -778,6 +883,42 @@ export function createTicketDesk(ports: DeskPorts) {
       };
 
       return { ticket, followUp };
+    },
+
+    /**
+     * Text a number from the Business number, unless it opted out. Use this
+     * (never the gateway) for any new kind of desk text.
+     */
+    sendText,
+
+    /**
+     * Client setup saved a new contact number: send the welcome text, once
+     * per number. A welcome that wasn't sent (texting off, a failure) is not
+     * counted, so a later save or Kyle's resend can send it.
+     */
+    async welcomeContactNumber(phoneE164: string): Promise<WelcomeTextResult> {
+      if (await store.isTextOptedOut(phoneE164)) return { status: "opted_out" };
+      const claimed = await store.claimWelcomeText(phoneE164, nowIso());
+      if (!claimed) return { status: "already_sent" };
+
+      const result = await sendText({ to: phoneE164, body: WELCOME_TEXT });
+      if (result.status !== "sent") {
+        await store
+          .releaseWelcomeText(phoneE164)
+          .catch(logFailure("welcome text release failed"));
+      }
+      return result;
+    },
+
+    /** Kyle resends the welcome text from the admin. Opted-out numbers get nothing. */
+    async resendWelcomeText(phoneE164: string): Promise<SendTextResult> {
+      const result = await sendText({ to: phoneE164, body: WELCOME_TEXT });
+      if (result.status === "sent") {
+        await store
+          .claimWelcomeText(phoneE164, nowIso())
+          .catch(logFailure("welcome text record failed"));
+      }
+      return result;
     },
 
     /** A client replied, on the portal or by email. Reopens Waiting or Done Tickets. */

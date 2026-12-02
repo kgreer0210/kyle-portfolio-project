@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { normalizeEmail, pickUniqueSlug, slugify } from "@/lib/crm";
@@ -8,6 +8,7 @@ import {
   replaceContactPhones,
 } from "@/lib/contactPhoneStore";
 import { createAdminSupabaseClient } from "@/lib/supabase";
+import { welcomeContactNumbers } from "@/lib/ticketDesk/production";
 
 function isValidEmail(email: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -114,6 +115,7 @@ export async function POST(request: NextRequest) {
           { status: 207 },
         );
       }
+      after(() => welcomeContactNumbers(saved.added));
     }
 
     return NextResponse.json({ organizationId: organization.id }, { status: 201 });

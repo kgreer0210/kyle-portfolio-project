@@ -254,6 +254,43 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data?.from_number as string | undefined) ?? null;
     },
 
+    async isTextOptedOut(phoneE164) {
+      const { data, error } = await supabase
+        .from("sms_opt_outs")
+        .select("phone_e164")
+        .eq("phone_e164", phoneE164)
+        .maybeSingle();
+      if (error) throw error;
+      return Boolean(data);
+    },
+
+    async setTextOptOut(phoneE164, optedOut, at) {
+      const { error } = optedOut
+        ? await supabase
+            .from("sms_opt_outs")
+            .upsert({ phone_e164: phoneE164, opted_out_at: at }, { onConflict: "phone_e164" })
+        : await supabase.from("sms_opt_outs").delete().eq("phone_e164", phoneE164);
+      if (error) throw error;
+    },
+
+    async claimWelcomeText(phoneE164, at) {
+      const { error } = await supabase
+        .from("contact_phone_welcome_texts")
+        .insert({ phone_e164: phoneE164, sent_at: at });
+      if (!error) return true;
+      // Unique violation: this number already got its welcome text.
+      if (error.code === "23505") return false;
+      throw error;
+    },
+
+    async releaseWelcomeText(phoneE164) {
+      const { error } = await supabase
+        .from("contact_phone_welcome_texts")
+        .delete()
+        .eq("phone_e164", phoneE164);
+      if (error) throw error;
+    },
+
     async getOrganizationNotionClient(organizationId) {
       const { data, error } = await supabase
         .from("organization_notion_links")
@@ -494,4 +531,23 @@ export function createProductionTicketDesk() {
       kylePersonalPhone: twilio?.kylePersonalPhone ?? null,
     },
   });
+}
+
+/**
+ * Welcome each newly saved contact number (Client setup). The desk sends it
+ * once per number; run this after the response. Never throws.
+ */
+export async function welcomeContactNumbers(phones: string[]): Promise<void> {
+  if (phones.length === 0) return;
+  try {
+    const desk = createProductionTicketDesk();
+    for (const phone of phones) {
+      const result = await desk.welcomeContactNumber(phone);
+      if (result.status !== "sent") {
+        console.info(`[ticket-desk] welcome text ${result.status} for a saved number`);
+      }
+    }
+  } catch (error) {
+    console.error("[ticket-desk] welcome texts failed:", error);
+  }
 }

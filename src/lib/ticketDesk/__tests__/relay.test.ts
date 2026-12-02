@@ -356,3 +356,19 @@ describe("ticket desk: Kyle's personal number", () => {
     expect(world.sms.sent).toEqual([]);
   });
 });
+
+describe("ticket desk: carrier keywords from Kyle's phone", () => {
+  it("treats Kyle's STOP as an opt-out, never as a reply to a client", async () => {
+    const world = setup();
+    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    const textsToJane = () => world.sms.sent.filter((m) => m.to === janePhone);
+    const before = textsToJane().length;
+
+    const result = await world.desk.receiveRelayReply(kyleText("STOP"));
+
+    expect(result).toEqual({ status: "carrier_keyword", keyword: "stop" });
+    expect(thread(world, ticket.id)).toEqual([]);
+    expect(textsToJane()).toHaveLength(before);
+    expect(world.store.textOptOuts.has(testKylePhone)).toBe(true);
+  });
+});

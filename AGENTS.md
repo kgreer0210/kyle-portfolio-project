@@ -127,8 +127,9 @@ organization's list. The admin form saves the whole list through
 Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
-`receiveClientText`, `receiveRelayReply`, `createLoggedTicket`, `recordClientReply`,
-`recordKyleReply`, `setTicketState`, `syncNotionTasks`). Do not add state or
+`receiveClientText`, `receiveRelayReply`, `createLoggedTicket`,
+`recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
+`sendText`, `welcomeContactNumber`, `resendWelcomeText`). Do not add state or
 email rules to a route. The desk depends only on its ports (`ports.ts`: Ticket
 store, SMS gateway, mailer, Notion tasks, triage, clock). Production adapters
 are in `production.ts` (the SMS gateway is Twilio, `src/lib/twilio.ts`, and
@@ -157,7 +158,7 @@ webhook must be configured with exactly that URL. It then calls the desk's
 
 - The sender is matched to a client by `contact_phone_numbers`. Texts from
   unknown numbers are logged and ignored for now. Carrier keywords (STOP,
-  START, HELP, ...) never become Tickets.
+  START, HELP, ...) never create or join Tickets; see "Texting opt-out" below.
 - Each Twilio `MessageSid` is claimed in `inbound_texts` (service-role only,
   never client-readable) before the desk acts, so a retried webhook does
   nothing. A failure releases the claim so Twilio's retry can succeed.
@@ -169,7 +170,7 @@ webhook must be configured with exactly that URL. It then calls the desk's
   Tickets.
 - Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
-  number, instead of a client email.
+  number, instead of a client email (or by email if that number opted out).
 
 ### Relay alerts and Relay replies (ADR-0002)
 
@@ -198,8 +199,33 @@ Kyle's text back to the Business number is a Relay reply:
   retried webhook posts once) with its outcome: relayed, split, or rejected
   plus the reason. A rejected reply also texts Kyle a short notice (not an
   alert, so it can't be answered).
+- A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
+  a keyword (opt-out, opt-in, help reply), never relayed to a client.
 
 Email replies and the admin Ticket page remain as backup reply paths.
+
+### Texting opt-out and the welcome text
+
+- STOP (and STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT, REVOKE, OPTOUT) from any
+  number records an opt-out in `sms_opt_outs`; START (YES, UNSTOP) clears it.
+  HELP (INFO) gets `TEXT_HELP_REPLY` from the desk. Keywords are claimed in
+  `inbound_texts` like any text, so a retried webhook does nothing twice.
+  The keyword lists are in `src/lib/ticketDesk/rules.ts` (`carrierKeyword`).
+- The desk never texts an opted-out number: acknowledgements, replies, the
+  welcome text, and any future text (Done notices, ...). Every desk text goes
+  through `sendText` (or the guarded gateway inside `createTicketDesk`); never
+  call the raw SMS gateway from new desk code.
+- Client setup: saving a new contact number (client creation or the client
+  record) sends `WELCOME_TEXT` after the response, once per number
+  (`contact_phone_welcome_texts`; removing a number clears it). A welcome
+  that wasn't sent (gateway disabled, Twilio error) isn't recorded. Kyle can
+  resend it per number on the client record
+  (`POST /api/admin/clients/[organizationId]/phones/welcome`).
+- `sms_opt_outs` and `contact_phone_welcome_texts` are service-role only,
+  like `inbound_texts`.
+- Twilio's Messaging Service also has its own opt-out handling, which sends
+  the STOP/START confirmations. Its HELP auto-reply should be turned off (or
+  match `TEXT_HELP_REPLY`) so a client doesn't get two HELP replies.
 
 ### Logged tickets
 

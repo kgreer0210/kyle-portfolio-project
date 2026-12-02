@@ -164,11 +164,14 @@ describe("ticket desk: client text to the Business number", () => {
     const { desk, store, sms } = setup();
 
     for (const keyword of ["STOP", "stop ", "Start", "HELP", "unsubscribe"]) {
-      expect(await desk.receiveClientText(text(keyword))).toEqual({ status: "carrier_keyword" });
+      expect(await desk.receiveClientText(text(keyword))).toMatchObject({
+        status: "carrier_keyword",
+      });
     }
 
     expect(store.tickets.size).toBe(0);
-    expect(sms.sent).toEqual([]);
+    // Only HELP gets a reply (see textOptOut.test.ts).
+    expect(sms.sent).toHaveLength(1);
   });
 
   it("ignores texts from numbers not saved to any client", async () => {
