@@ -55,6 +55,7 @@ are developing. Environment files are ignored by Git.
 | Email replies | `RESEND_WEBHOOK_SECRET`, `INBOUND_REPLY_DOMAIN` (e.g. `reply.kygrsolutions.com`), `INBOUND_REPLY_SECRET`; all optional, and emails stay link-only until set |
 | Chat abuse protection | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_ALLOWED_HOSTNAMES`, `RATE_LIMIT_SECRET`; see [Chat abuse protection](#chat-abuse-protection) |
 | CRM access | `CRM_ADMIN_EMAILS` |
+| Notion sync | `NOTION_API_TOKEN`, `NOTION_TASKS_DATABASE_ID` (optional; sync is off until both are set), `CRON_SECRET` for the `/api/cron/notion-sync` poll |
 | Passkeys | `WEBAUTHN_RP_ID`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_ORIGIN`, `WEBAUTHN_CHALLENGE_SECRET` |
 
 For local passkey development, use `localhost` as the RP ID and
