@@ -62,3 +62,79 @@ using (public.is_admin()) with check (public.is_admin());
 -- Only the service role (the desk) reads or writes task links; no
 -- signed-in page reads them.
 revoke all on table public.ticket_notion_tasks from anon, authenticated;
+
+-- A portal, email or admin reply on a Ticket, as one transaction: lock the
+-- Ticket, save the message, and bump its last activity. With p_reopens (a
+-- client's public reply) a Waiting-on-client or Done Ticket reopens to Open
+-- (statusAfterReply in src/lib/ticketDesk/rules.ts), decided from the
+-- Ticket's state at write time. So a Done set by the Notion sync just
+-- before the reply is reopened (and previous_status = 'done' tells the desk
+-- to set the Notion task back to To do), and a Done the sync tries after it
+-- fails its updated_at fence. A repeated p_external_message_id (an email
+-- retry) saves nothing and returns the existing message with duplicate.
+-- Returns no row when the Ticket doesn't exist.
+create or replace function public.desk_post_ticket_reply(
+  p_ticket_id uuid,
+  p_author_id uuid,
+  p_visibility public.ticket_message_visibility,
+  p_channel public.ticket_channel,
+  p_body text,
+  p_external_message_id text,
+  p_at timestamptz,
+  p_reopens boolean
+)
+returns table (message_id uuid, duplicate boolean, previous_status public.ticket_status, reopened boolean)
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+#variable_conflict use_column
+declare
+  v_organization_id uuid;
+  v_status public.ticket_status;
+  v_message_id uuid;
+  v_reopens boolean;
+begin
+  select t.organization_id, t.status
+  into v_organization_id, v_status
+  from public.tickets t
+  where t.id = p_ticket_id
+  for update;
+  if not found then
+    return;
+  end if;
+
+  insert into public.ticket_messages
+    (ticket_id, organization_id, author_id, visibility, channel, body, is_system,
+      external_message_id, created_at)
+  values
+    (p_ticket_id, v_organization_id, p_author_id, p_visibility, p_channel, p_body, false,
+      p_external_message_id, p_at)
+  on conflict (external_message_id) where external_message_id is not null do nothing
+  returning id into v_message_id;
+
+  if v_message_id is null then
+    select m.id into v_message_id
+    from public.ticket_messages m
+    where m.external_message_id = p_external_message_id;
+    return query select v_message_id, true, v_status, false;
+    return;
+  end if;
+
+  v_reopens := p_reopens and v_status in ('waiting_on_client', 'done');
+  update public.tickets t
+  set last_activity_at = p_at,
+      status = case when v_reopens then 'open' else t.status end,
+      done_at = case when v_reopens then null else t.done_at end
+  where t.id = p_ticket_id;
+
+  return query select v_message_id, false, v_status, v_reopens;
+end;
+$$;
+
+revoke execute on function public.desk_post_ticket_reply(
+  uuid, uuid, public.ticket_message_visibility, public.ticket_channel, text, text, timestamptz, boolean
+) from public, anon, authenticated;
+grant execute on function public.desk_post_ticket_reply(
+  uuid, uuid, public.ticket_message_visibility, public.ticket_channel, text, text, timestamptz, boolean
+) to service_role;

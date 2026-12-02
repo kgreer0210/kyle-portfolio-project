@@ -34,7 +34,6 @@ import {
   RELAY_REPLY_WINDOW_MS,
   relayTriageFlags,
   sendsRelayAlert,
-  statusAfterReply,
   textBodyWithMedia,
   textJoinsTicket,
   textTicketTitle,
@@ -329,37 +328,22 @@ export function createTicketDesk(ports: DeskPorts) {
    * STOP, START and HELP from any number. STOP-type and START-type keywords
    * are recorded as consent events (`sms_consents`); HELP records nothing.
    * The desk sends no reply: Twilio's Messaging Service answers all three
-   * (see TEXT_STOP_REPLY). Retries are claimed like any inbound text, so a
-   * keyword is recorded once.
+   * (see TEXT_STOP_REPLY). The claim and the consent row commit together,
+   * so a retry records the keyword once, and a failure leaves nothing for
+   * the retry to skip.
    */
   async function handleCarrierKeyword(
     input: ClientTextInput,
     keyword: CarrierKeyword,
   ): Promise<ClientTextResult> {
-    const receivedAt = nowIso();
-    const claimed = await store.claimInboundText({
-      providerMessageId: input.providerMessageId,
-      fromNumber: input.from,
-      receivedAt,
+    const recorded = await store.recordTextKeyword({
+      claim: { providerMessageId: input.providerMessageId, fromNumber: input.from, receivedAt: nowIso() },
+      consent:
+        keyword === "help"
+          ? null
+          : { consent: keyword === "start", keyword: input.body.trim().toUpperCase() },
     });
-    if (!claimed) return { status: "duplicate" };
-
-    try {
-      if (keyword !== "help") {
-        await store.recordTextKeywordConsent({
-          phoneE164: input.from,
-          consent: keyword === "start",
-          keyword: input.body.trim().toUpperCase(),
-          occurredAt: receivedAt,
-        });
-      }
-      return { status: "carrier_keyword", keyword };
-    } catch (error) {
-      await store
-        .releaseInboundText(input.providerMessageId)
-        .catch(logFailure("inbound text release failed"));
-      throw error;
-    }
+    return recorded ? { status: "carrier_keyword", keyword } : { status: "duplicate" };
   }
 
   /** Mail failures are logged; they never undo the event that caused them. */
@@ -440,15 +424,23 @@ export function createTicketDesk(ports: DeskPorts) {
    * only while that number is still saved to the Ticket's client: a former
    * contact, or a number now saved to another client, gets nothing. Texting
    * off and opt-outs are checked by `sendText`. Returns false when it
-   * wasn't sent, so the caller can email instead.
+   * wasn't sent, so the caller can email instead; a failed lookup counts
+   * as not sent, never as a reason to skip the email.
    */
   async function textReplyToClient(ticket: DeskTicket, body: string): Promise<boolean> {
-    const to = await store.findTextNumberForTicket(ticket.id);
+    let to: string | null;
+    let contact: TextContact | null = null;
+    try {
+      to = await store.findTextNumberForTicket(ticket.id);
+      if (to) contact = await store.findContactByPhone(to);
+    } catch (error) {
+      logFailure(`text recipient lookup failed for ticket #${ticket.number}; emailing`)(error);
+      return false;
+    }
     if (!to) {
       console.warn(`[ticket-desk] no number to text for ticket #${ticket.number}; emailing`);
       return false;
     }
-    const contact = await store.findContactByPhone(to);
     if (contact?.organizationId !== ticket.organizationId) {
       console.info(
         `[ticket-desk] last texting number is no longer saved to ticket #${ticket.number}'s client; emailing`,
@@ -603,18 +595,22 @@ export function createTicketDesk(ports: DeskPorts) {
     const ticket = await store.getTicket(input.ticketId);
     if (!ticket) return { status: "not_found" };
 
-    const { message, duplicate } = await store.addMessage({
+    // The message, last activity and any reopen commit together, with the
+    // reopen decided from the Ticket's state at write time: a Done the
+    // Notion sync committed after the read above still reopens.
+    const posted = await store.postTicketReply({
       ticketId: ticket.id,
-      organizationId: ticket.organizationId,
       authorId: input.author.id,
       visibility,
       channel: input.channel,
       body: input.body,
-      isSystem: false,
       externalMessageId: input.externalMessageId ?? null,
-      createdAt: nowIso(),
+      at: nowIso(),
+      reopens: reopensTicket,
     });
-    if (duplicate) return { status: "duplicate", messageId: message.id };
+    if (!posted) return { status: "not_found" };
+    const message = { id: posted.messageId };
+    if (posted.duplicate) return { status: "duplicate", messageId: message.id };
 
     if (input.files && input.files.length > 0) {
       await store.attachFiles({
@@ -627,9 +623,7 @@ export function createTicketDesk(ports: DeskPorts) {
       });
     }
 
-    const reopen = reopensTicket ? statusAfterReply(ticket.status) : null;
-    await store.updateTicket(ticket.id, { lastActivityAt: nowIso(), ...(reopen ?? {}) });
-    if (reopen && ticket.status === "done") {
+    if (posted.reopened && posted.previousStatus === "done") {
       await reopenNotionTask(ticket.id);
     }
 
@@ -674,24 +668,25 @@ export function createTicketDesk(ports: DeskPorts) {
     return { status: "joined", ticket: latest, messageId: appended.messageId };
   }
 
+  /**
+   * A saved client's text opens a Text Ticket. The claim, the Ticket and the
+   * text's link to it commit together (`openTextTicket`), so an interrupted
+   * request leaves nothing (the retry opens it) or a Ticket whose replies
+   * can be texted back; a retry after that finds the claim.
+   */
   async function openTextTicket(
     input: ClientTextInput,
     contact: TextContact,
     receivedAt: string,
-  ): Promise<Extract<ClientTextResult, { status: "opened" }>> {
-    const body = textBodyWithMedia(input.body, input.mediaCount);
-    const ticket = await store.createTicket({
+  ): Promise<ClientTextResult> {
+    const ticket = await store.openTextTicket({
+      claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt },
       organizationId: contact.organizationId,
-      createdBy: null,
-      type: "request",
-      channel: "text",
       // Clients describe what they need; triage (and Kyle) set the rest.
-      priority: "normal",
-      category: null,
       title: textTicketTitle(input.body),
-      description: body,
-      createdAt: receivedAt,
+      description: textBodyWithMedia(input.body, input.mediaCount),
     });
+    if (!ticket) return { status: "duplicate" };
 
     await sendText({ to: contact.phoneE164, body: TEXT_ACKNOWLEDGEMENT });
 
@@ -887,30 +882,17 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * A text from a number not saved to any client: record it as a pending
    * Unmatched text (never a Ticket) and alert Kyle. Nothing is sent back.
+   * The claim and the record commit together, so a retry records it once
+   * and a failure leaves nothing for the retry to skip.
    */
   async function receiveUnmatchedText(input: ClientTextInput): Promise<ClientTextResult> {
-    const receivedAt = nowIso();
-    const claimed = await store.claimInboundText({
+    const unmatchedText = await store.recordUnmatchedText({
       providerMessageId: input.providerMessageId,
       fromNumber: input.from,
-      receivedAt,
+      body: textBodyWithMedia(input.body, input.mediaCount),
+      receivedAt: nowIso(),
     });
-    if (!claimed) return { status: "duplicate" };
-
-    let unmatchedText: UnmatchedText;
-    try {
-      unmatchedText = await store.recordUnmatchedText({
-        providerMessageId: input.providerMessageId,
-        fromNumber: input.from,
-        body: textBodyWithMedia(input.body, input.mediaCount),
-        receivedAt,
-      });
-    } catch (error) {
-      await store
-        .releaseInboundText(input.providerMessageId)
-        .catch(logFailure("inbound text release failed"));
-      throw error;
-    }
+    if (!unmatchedText) return { status: "duplicate" };
     await relayUnmatchedToKyle(unmatchedText);
     return { status: "unmatched", unmatchedText };
   }
@@ -985,26 +967,7 @@ export function createTicketDesk(ports: DeskPorts) {
         return joinClientText(input, contact, latest, receivedAt);
       }
 
-      const claimed = await store.claimInboundText({
-        providerMessageId: input.providerMessageId,
-        fromNumber: contact.phoneE164,
-        receivedAt,
-      });
-      if (!claimed) return { status: "duplicate" };
-
-      try {
-        const result = await openTextTicket(input, contact, receivedAt);
-        await store
-          .linkInboundText(input.providerMessageId, result.ticket.id)
-          .catch(logFailure("inbound text link failed"));
-        return result;
-      } catch (error) {
-        // Let the provider's retry try again rather than lose the text.
-        await store
-          .releaseInboundText(input.providerMessageId)
-          .catch(logFailure("inbound text release failed"));
-        throw error;
-      }
+      return openTextTicket(input, contact, receivedAt);
     },
 
     /**

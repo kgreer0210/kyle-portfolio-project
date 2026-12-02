@@ -53,3 +53,39 @@ describe("Done email", () => {
     }
   });
 });
+
+describe("ticket email diagnostics", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    send.mockClear();
+  });
+
+  it("logs no subject, recipient or provider message when a send fails", async () => {
+    vi.stubEnv("RESEND_API_KEY", "re_test");
+    send.mockResolvedValueOnce({
+      data: null,
+      error: { name: "validation_error", message: "Invalid `to`: jane@acme.com", statusCode: 422 },
+    } as never);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await sendTicketDoneEmail({ ...done, title: "Call me at 478-555-0101" });
+
+    expect(error).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(error.mock.calls);
+    expect(logged).not.toContain("jane@acme.com");
+    expect(logged).not.toContain("478-555-0101");
+    expect(logged).not.toContain("Invalid");
+    expect(error.mock.calls[0][1]).toEqual({ operation: "ticket_done", code: "validation_error", status: 422 });
+  });
+
+  it("logs only the operation when the API key is missing", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await sendTicketDoneEmail({ ...done, title: "Call me at 478-555-0101" });
+
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("478-555-0101");
+    expect(warn.mock.calls[0][1]).toEqual({ operation: "ticket_done" });
+  });
+});

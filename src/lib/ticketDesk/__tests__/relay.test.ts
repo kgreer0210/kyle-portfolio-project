@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { relayRejectionNotices } from "@/lib/ticketDesk/desk";
 import { createTestDesk, testAdminEmail, testKylePhone, triageResult } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
@@ -333,6 +334,32 @@ describe("ticket desk: Kyle's Relay replies", () => {
       reason: "nothing_to_split",
     });
     expect(world.store.tickets.size).toBe(1);
+  });
+
+  it("`#new` never moves a split-off text again", async () => {
+    const world = setup();
+    await portalTicket(world, "Swap the hero image");
+    world.clock.set("2026-12-02T16:00:00.000Z");
+    await textTicket(world, "Also, the domain renews next week", "SMjoin");
+    const split = await world.desk.receiveRelayReply(kyleText("#new"));
+    if (split.status !== "split") throw new Error(`expected a split, got ${split.status}`);
+    await split.followUp();
+
+    // The latest alert is now about the new Ticket: its text opened it.
+    expect(await world.desk.receiveRelayReply(kyleText("#new"))).toEqual({
+      status: "rejected",
+      reason: "nothing_to_split",
+    });
+    expect(world.store.tickets.size).toBe(2);
+    expect(thread(world, split.ticket.id).map((m) => m.body)).toEqual([
+      "Also, the domain renews next week",
+    ]);
+    expect(alertsToKyle(world.sms).at(-1)).toBe(relayRejectionNotices.nothing_to_split);
+
+    // A text that joins later can still be split off.
+    world.clock.set("2026-12-02T17:00:00.000Z");
+    await textTicket(world, "And the logo is blurry", "SMjoin2");
+    expect(await world.desk.receiveRelayReply(kyleText("#new"))).toMatchObject({ status: "split" });
   });
 
   it("`#new` splits once when the webhook is retried after a failure", async () => {

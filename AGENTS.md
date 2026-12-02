@@ -246,8 +246,13 @@ webhook must be configured with exactly that URL. It then calls the desk's
   `inbound_texts.message_id` link, and the Ticket's last activity and
   reopen), so a failure leaves nothing and a replay never posts twice. Steps
   after that commit (the Notion reopen, Kyle's alert) are logged on failure,
-  never thrown. A text that opens a Ticket is claimed first and the claim is
-  released if creating the Ticket fails.
+  never thrown. A text that opens a Ticket is written the same way
+  (`desk_open_text_ticket`: the claim, the Text Ticket, and the text's link
+  to it as the Ticket's opener, `inbound_texts.opens_ticket`), and so are a
+  carrier keyword (`desk_record_text_keyword`: the claim and its
+  `sms_consents` row) and an Unmatched text (`desk_record_unmatched_text`).
+  An interrupted request leaves nothing behind, so the replay does the work;
+  never claim a text in one write and act on it in another.
 - The 3-day join rule: a text joins the organization's most recently active
   Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
   reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
@@ -259,7 +264,9 @@ webhook must be configured with exactly that URL. It then calls the desk's
   number, instead of a client email. The number must still be saved to the
   Ticket's client with texting on; a former contact, a number now saved to
   another client, an opted-out number, or any send failure gets the client
-  email instead. The Done notice does the same (`doneText`).
+  email instead. The Done notice does the same (`doneText`). A failed
+  lookup of the number or its owner counts as not sent: the client is
+  emailed, never skipped.
 
 ### Relay alerts and Relay replies (ADR-0002)
 
@@ -283,9 +290,12 @@ Kyle's text back to the Business number is a Relay reply:
 
 - A plain reply goes to the Ticket in his most recent alert; `#12 …` goes to
   Ticket 12; `#new …` splits the client's latest Business-number text that
-  joined the alerted Ticket (any Channel; never the text that opened a Text
-  Ticket) into a new Text Ticket. The text's message moves to the new Ticket
-  with its `inbound_texts` link (found by `inbound_texts.message_id`), both
+  joined the alerted Ticket (any Channel; never a Ticket's opener: the text
+  that opened a Text Ticket, or one already split off) into a new Text
+  Ticket. The text's message moves to the new Ticket with its
+  `inbound_texts` link (found by `inbound_texts.message_id`), which is
+  marked as the new Ticket's opener (`opens_ticket`) so no later `#new`
+  moves it again; only texts that join afterwards can be split. Both
   Tickets get an internal note, and it replies there if text follows. The
   split and the reply's log row commit together (`desk_split_text`), so it
   happens once. The new Ticket is triaged after the response, then Kyle's
@@ -331,7 +341,9 @@ to the sender.
   `contact_phone_numbers` (refused if another client has it), opens a Text
   Ticket from the oldest pending text from that number (the rest join it),
   and links the inbound texts so replies go back by SMS; a failure leaves
-  nothing, and a repeat finds it already assigned. After the response the
+  nothing, and a repeat finds it already assigned. Assignments are
+  serialized per sender number (an advisory lock taken before any row
+  lock), so two assignments of texts from one number can't deadlock. After the response the
   desk runs triage, the Notion task and the welcome text. No acknowledgement or Relay alert: Kyle acted himself. The
   next text from that number matches the client automatically.
 - Ignoring one (the admin list's Ignore button,
@@ -349,6 +361,7 @@ Email replies and the admin Ticket page remain as backup reply paths.
   `consent = true` (`recordTextKeywordConsent` in `production.ts`). HELP
   (INFO) records nothing. "Opted out" is `sms_is_opted_out` (the store's
   `isTextOptedOut`). Keywords are claimed in `inbound_texts` like any text,
+  in the same transaction as the consent row (`desk_record_text_keyword`),
   so a retried webhook records once. The keyword lists are in
   `src/lib/ticketDesk/rules.ts` (`carrierKeyword`) and match Twilio's.
 - This includes `KYLE_PERSONAL_PHONE`: his STOP stops his Relay alerts
@@ -450,7 +463,11 @@ whose task is Done to Done and sends the single Done notice. The Done is
 fenced on the Ticket's `updated_at` read with the task: a Ticket that
 changed since (reopened by a client message, say) is left for the next run. The schedule is
 daily because Vercel Hobby only allows daily crons; on Pro, change it to e.g.
-`*/15 * * * *`. `ticket_notion_tasks.notion_status` records what the desk last
+`*/15 * * * *`. A portal, email or admin reply is one transaction
+(`desk_post_ticket_reply`: the message, last activity, and the reopen
+decided from the Ticket's state at write time), so a Done the sync commits
+just before a client's reply is reopened, with the task set back to To do,
+and a Done after it fails the fence. `ticket_notion_tasks.notion_status` records what the desk last
 saw or set, so a repeated or stale Done never sends a second notice.
 
 The Notion Client link (`organization_notion_links`, set on the admin client
@@ -467,7 +484,10 @@ name, the error's class name, and an allowlisted HTTP status or error code
 (`errorSummary` and `safeOperationError` in `src/lib/safeError.ts`). Never
 log a raw Supabase error (its `message`/`details` can echo a phone number or
 message text), a Twilio response body, a phone number or part of one, or a
-message body. The Twilio gateway throws only its status and numeric error
+message body. Ticket emails (`src/lib/crm-notifications.ts`) log only the
+operation name and Resend's error name and status, never the subject (a
+Ticket title can be the client's text), recipients, or the provider's
+message. The Twilio gateway throws only its status and numeric error
 code. With `NOTION_API_TOKEN` or `NOTION_TASKS_DATABASE_ID` unset, Notion sync
 is off.
 

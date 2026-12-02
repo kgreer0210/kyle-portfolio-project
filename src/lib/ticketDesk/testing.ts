@@ -35,6 +35,7 @@ import type {
   UnmatchedText,
   TextKeywordConsent,
 } from "@/lib/ticketDesk/ports";
+import { statusAfterReply } from "@/lib/ticketDesk/rules";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type { BillingType } from "@/types/crm";
 
@@ -64,8 +65,21 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly relayReplies: Array<RelayReplyClaim & Partial<RelayReplyOutcome>>;
   /** Kyle's admin profile, the author of his Relay replies; null to remove it. */
   adminAuthor: { id: string; email: string } | null;
-  /** Claimed inbound texts, with the Ticket and client message each was linked to. */
-  readonly inboundTexts: Array<InboundTextClaim & { ticketId: string | null; messageId: string | null }>;
+  /**
+   * Claimed inbound texts, with the Ticket and client message each was
+   * linked to, and whether it opened that Ticket (never split).
+   */
+  readonly inboundTexts: Array<
+    InboundTextClaim & { ticketId: string | null; messageId: string | null; opensTicket: boolean }
+  >;
+  /**
+   * Make the next text intake (opening a Ticket, a keyword, an Unmatched
+   * text) fail after its claim is written, as an interrupted transaction
+   * would: the whole write rolls back and the call throws.
+   */
+  interruptNextIntake: boolean;
+  /** Seed a keyword row in `sms_consents`, as an earlier STOP or START would. */
+  recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
   /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
   readonly smsConsents: TextKeywordConsent[];
   /** Contact numbers that got their Client setup welcome text, with when. */
@@ -129,6 +143,23 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     tickets.set(ticketId, { ...ticket, ...patch, revision: nextRevision() });
   }
 
+  /**
+   * Claim a MessageSid inside a fake transaction: false when it is already
+   * claimed; with `interruptNextIntake`, the claim is rolled back and the
+   * call throws, like a transaction that failed after its first insert.
+   */
+  function claimInTransaction(claim: InboundTextClaim, opensTicket = false): boolean {
+    if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+      return false;
+    }
+    if (store.interruptNextIntake) {
+      store.interruptNextIntake = false;
+      throw new Error("Intake interrupted");
+    }
+    inboundTexts.push({ ...claim, ticketId: null, messageId: null, opensTicket });
+    return true;
+  }
+
   function organizationName(organizationId: string) {
     return organizations.get(organizationId)?.name ?? "Unknown organization";
   }
@@ -151,7 +182,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     return { ...ticket };
   }
 
-  return {
+  const store: InMemoryTicketStore = {
+    interruptNextIntake: false,
     organizations,
     contactPhones,
     inboundTexts,
@@ -207,6 +239,33 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return ticket ? { ...ticket } : null;
     },
 
+    async postTicketReply({ ticketId, authorId, visibility, channel, body, externalMessageId, at, reopens }) {
+      // One transaction, like desk_post_ticket_reply: the reopen is decided
+      // from the Ticket's state now, not from an earlier read.
+      const ticket = tickets.get(ticketId);
+      if (!ticket) return null;
+      const existing = externalMessageId
+        ? messages.find((message) => message.externalMessageId === externalMessageId)
+        : undefined;
+      if (existing) {
+        return { messageId: existing.id, duplicate: true, previousStatus: ticket.status, reopened: false };
+      }
+      const message = insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId,
+        visibility,
+        channel,
+        body,
+        isSystem: false,
+        externalMessageId,
+        createdAt: at,
+      });
+      const reopen = reopens ? statusAfterReply(ticket.status) : null;
+      patchTicket(ticketId, { lastActivityAt: at, ...(reopen ?? {}) });
+      return { messageId: message.id, duplicate: false, previousStatus: ticket.status, reopened: Boolean(reopen) };
+    },
+
     async addMessage(input: NewMessage) {
       if (input.externalMessageId) {
         const existing = messages.find(
@@ -260,11 +319,30 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return latest ? { ...latest } : null;
     },
 
-    async claimInboundText(claim) {
-      if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return false;
+    async openTextTicket({ claim, organizationId, title, description }) {
+      // One transaction, like desk_open_text_ticket: all or nothing.
+      if (!claimInTransaction(claim, true)) return null;
+      const ticket = insertTicket({
+        organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title,
+        description,
+        createdAt: claim.receivedAt,
+      });
+      inboundTexts[inboundTexts.length - 1].ticketId = ticket.id;
+      return ticket;
+    },
+
+    async recordTextKeyword({ claim, consent }) {
+      // One transaction, like desk_record_text_keyword.
+      if (!claimInTransaction(claim)) return false;
+      if (consent) {
+        smsConsents.push({ phoneE164: claim.fromNumber, occurredAt: claim.receivedAt, ...consent });
       }
-      inboundTexts.push({ ...claim, ticketId: null, messageId: null });
       return true;
     },
 
@@ -285,23 +363,13 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         isSystem: false,
         createdAt: claim.receivedAt,
       });
-      inboundTexts.push({ ...claim, ticketId, messageId: message.id });
+      inboundTexts.push({ ...claim, ticketId, messageId: message.id, opensTicket: false });
       const reopens = ticket.status === "waiting_on_client" || ticket.status === "done";
       patchTicket(ticketId, {
         lastActivityAt: claim.receivedAt,
         ...(reopens ? { status: "open" as const, doneAt: null } : {}),
       });
       return { messageId: message.id, previousStatus: ticket.status };
-    },
-
-    async linkInboundText(providerMessageId, ticketId) {
-      const entry = inboundTexts.find((text) => text.providerMessageId === providerMessageId);
-      if (entry) entry.ticketId = ticketId;
-    },
-
-    async releaseInboundText(providerMessageId) {
-      const index = inboundTexts.findIndex((text) => text.providerMessageId === providerMessageId);
-      if (index >= 0) inboundTexts.splice(index, 1);
     },
 
     async findTextNumberForTicket(ticketId) {
@@ -409,7 +477,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       // Through the inbound text's direct link to its message.
       let latest: (typeof inboundTexts)[number] | null = null;
       for (const text of inboundTexts) {
-        if (text.ticketId !== ticketId || !text.messageId) continue;
+        // A Ticket's opener (including a split-off text) is never split.
+        if (text.ticketId !== ticketId || !text.messageId || text.opensTicket) continue;
         if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
       }
       const message = latest && messages.find((entry) => entry.id === latest.messageId);
@@ -423,7 +492,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (!reply || reply.outcome || reply.messageId) return null;
       const from = tickets.get(fromTicketId);
       const inbound = inboundTexts.find(
-        (entry) => entry.messageId === messageId && entry.ticketId === fromTicketId,
+        (entry) => entry.messageId === messageId && entry.ticketId === fromTicketId && !entry.opensTicket,
       );
       const message = messages.find((entry) => entry.id === messageId && entry.ticketId === fromTicketId);
       if (!from || !inbound || !message) return null;
@@ -440,7 +509,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         createdAt: at,
       });
       message.ticketId = ticket.id;
-      inbound.ticketId = ticket.id;
+      // It now opens the new Ticket, so no later `#new` moves it again.
+      Object.assign(inbound, { ticketId: ticket.id, opensTicket: true });
       const note = (ticketId: string, body: string) =>
         insertMessage({
           ticketId,
@@ -505,10 +575,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async recordUnmatchedText(input) {
-      // Mirrors the unique provider message ID.
-      if (unmatchedTexts.some((entry) => entry.providerMessageId === input.providerMessageId)) {
-        throw new Error("Unmatched text already recorded");
-      }
+      // One transaction, like desk_record_unmatched_text.
+      const { providerMessageId, fromNumber, receivedAt } = input;
+      if (!claimInTransaction({ providerMessageId, fromNumber, receivedAt })) return null;
       unmatchedSeq += 1;
       const entry: UnmatchedText = {
         id: `unmatched-${unmatchedSeq}`,
@@ -582,12 +651,15 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
                 createdAt: text.receivedAt,
               });
         const inbound = inboundTexts.find((entry) => entry.providerMessageId === text.providerMessageId);
-        if (inbound) Object.assign(inbound, { ticketId: ticket.id, messageId: message?.id ?? null });
+        if (inbound) {
+          Object.assign(inbound, { ticketId: ticket.id, messageId: message?.id ?? null, opensTicket: !message });
+        }
         Object.assign(text, { outcome: "assigned", organizationId, ticketId: ticket.id, resolvedAt: at });
       }
       return { status: "assigned", ticketId: ticket.id, savedContact: !owner };
     },
   };
+  return store;
 }
 
 export interface RecordingMailer extends Mailer {

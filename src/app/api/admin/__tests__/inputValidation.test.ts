@@ -46,8 +46,8 @@ function request(body: string) {
 }
 const params = <T extends object>(value: T) => ({ params: Promise.resolve(value) });
 
-async function expectRejected(response: Response) {
-  expect(response.status).toBe(400);
+async function expectRejected(response: Response, status = 400) {
+  expect(response.status).toBe(status);
   expect(reached.calls).toEqual([]);
   reached.calls.length = 0;
 }
@@ -75,9 +75,6 @@ describe("admin routes reject malformed input before touching data", () => {
     await expectRejected(
       await putNotion(request(JSON.stringify({ notionClientUrl: "" })), params({ organizationId: "nope" })),
     );
-    await expectRejected(
-      await patchStatus(request(JSON.stringify({ status: "done" })), params({ ticketId: "nope" })),
-    );
     await expectRejected(await postIgnore(request("{}"), params({ unmatchedTextId: "nope" })));
     await expectRejected(
       await postAssign(
@@ -91,6 +88,15 @@ describe("admin routes reject malformed input before touching data", () => {
         params({ unmatchedTextId: "nope" }),
       ),
     );
+  });
+
+  it("answers a malformed ticket ID like a missing Ticket: 404", async () => {
+    const response = await patchStatus(
+      request(JSON.stringify({ status: "done" })),
+      params({ ticketId: "nope" }),
+    );
+    expect(await response.clone().json()).toMatchObject({ error: "Ticket not found." });
+    await expectRejected(response, 404);
   });
 
   it("keeps the suggestion text limits", async () => {

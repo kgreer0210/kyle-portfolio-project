@@ -130,6 +130,30 @@ export interface TicketStore {
    * the existing message comes back with `duplicate: true`.
    */
   addMessage(input: NewMessage): Promise<{ message: DeskMessage; duplicate: boolean }>;
+  /**
+   * A portal, email or admin reply, in one transaction: save the message and
+   * bump the Ticket's last activity. With `reopens`, a Waiting-on-client or
+   * Done Ticket reopens to Open, decided from its state at write time (not
+   * an earlier read), so a Done committed meanwhile is reopened rather than
+   * kept. A repeated `externalMessageId` saves nothing (`duplicate`).
+   * Returns null when the Ticket doesn't exist.
+   */
+  postTicketReply(input: {
+    ticketId: string;
+    authorId: string;
+    visibility: TicketMessageVisibility;
+    channel: TicketChannel;
+    body: string;
+    externalMessageId: string | null;
+    at: string;
+    reopens: boolean;
+  }): Promise<{
+    messageId: string;
+    duplicate: boolean;
+    /** The Ticket's state when the reply was written. */
+    previousStatus: TicketStatus;
+    reopened: boolean;
+  } | null>;
   attachFiles(input: AttachFilesInput): Promise<void>;
   /**
    * Apply a patch. With `expectedStatus`, only applies if the Ticket is still
@@ -150,12 +174,27 @@ export interface TicketStore {
   /** The organization's Ticket with the most recent activity, any state. */
   findLatestTicket(organizationId: string): Promise<DeskTicket | null>;
   /**
-   * Record an inbound text's provider message ID. Returns false when it was
-   * already recorded, so a retried webhook is ignored.
+   * A client text opens a Text Ticket, in one transaction: claim its
+   * provider message ID, create the Ticket (no `createdBy`), and link the
+   * text to it as the Ticket's opener (never a `#new` split candidate).
+   * Returns null, writing nothing, when the ID was already claimed.
    */
-  claimInboundText(claim: InboundTextClaim): Promise<boolean>;
-  /** Link a claimed inbound text to the Ticket it opened. */
-  linkInboundText(providerMessageId: string, ticketId: string): Promise<void>;
+  openTextTicket(input: {
+    claim: InboundTextClaim;
+    organizationId: string;
+    title: string;
+    description: string;
+  }): Promise<DeskTicket | null>;
+  /**
+   * A carrier keyword, in one transaction: claim its provider message ID
+   * and, unless `consent` is null (HELP), append its keyword row to the
+   * consent and opt-out record (`sms_consents`; never updates or deletes
+   * earlier rows). Returns false, writing nothing, when already claimed.
+   */
+  recordTextKeyword(input: {
+    claim: InboundTextClaim;
+    consent: Omit<TextKeywordConsent, "phoneE164" | "occurredAt"> | null;
+  }): Promise<boolean>;
   /**
    * A client text joins a Ticket, in one transaction: claim its provider
    * message ID, save it as a public client message linked to the claim,
@@ -168,8 +207,6 @@ export interface TicketStore {
     ticketId: string;
     body: string;
   }): Promise<{ messageId: string; previousStatus: TicketStatus } | null>;
-  /** Forget a claim whose processing failed, so the provider's retry can succeed. */
-  releaseInboundText(providerMessageId: string): Promise<void>;
   /**
    * The number that most recently texted about this Ticket. Callers must
    * check it is still saved to the Ticket's client before texting it.
@@ -186,12 +223,6 @@ export interface TicketStore {
    * Client setup. Numbers not saved to any contact are not.
    */
   isTextingDisabled(phoneE164: string): Promise<boolean>;
-  /**
-   * Append a keyword consent event to `sms_consents`: STOP-type keywords
-   * with `consent: false`, START-type with `consent: true`. Never updates
-   * or deletes earlier rows.
-   */
-  recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
   /**
    * Record that a saved contact number got its Client setup welcome text.
    * Returns false when it already had one, so it is sent once per number.
@@ -237,18 +268,20 @@ export interface TicketStore {
   findAdminAuthor(): Promise<{ id: string; email: string } | null>;
   /**
    * The latest Business-number text that joined this Ticket as a client
-   * message (never the text that opened a Text Ticket), found through the
-   * inbound text's direct link to its message. For `#new` splits.
+   * message, found through the inbound text's direct link to its message.
+   * Never the Ticket's opener: the text that opened a Text Ticket, or one a
+   * `#new` split moved onto its own Ticket. For `#new` splits.
    */
   findLatestJoinedText(
     ticketId: string,
   ): Promise<{ messageId: string; body: string; fromNumber: string } | null>;
   /**
    * `#new`, in one transaction with the Relay reply's log row: open a Text
-   * Ticket from the joined text, move its message and inbound link onto it,
-   * note the split on both Tickets, and record the reply as split. Returns
-   * null, writing nothing, when the reply was already handled or the text
-   * is no longer on that Ticket.
+   * Ticket from the joined text, move its message and inbound link onto it
+   * (marking the text as that Ticket's opener), note the split on both
+   * Tickets, and record the reply as split. Returns null, writing nothing,
+   * when the reply was already handled or the text is no longer a joined
+   * text on that Ticket.
    */
   splitText(input: {
     relayProviderMessageId: string;
@@ -286,8 +319,12 @@ export interface TicketStore {
 
   // Unmatched texts (#172). Admin-only data: never shown to clients.
 
-  /** Record a text from a number not saved to any client, as pending. */
-  recordUnmatchedText(input: NewUnmatchedText): Promise<UnmatchedText>;
+  /**
+   * A text from a number not saved to any client, in one transaction:
+   * claim its provider message ID and record it as pending. Returns null,
+   * writing nothing, when the ID was already claimed.
+   */
+  recordUnmatchedText(input: NewUnmatchedText): Promise<UnmatchedText | null>;
   getUnmatchedText(id: string): Promise<UnmatchedText | null>;
   /** Pending Unmatched texts from one number, oldest first. */
   listPendingUnmatchedTexts(fromNumber: string): Promise<UnmatchedText[]>;

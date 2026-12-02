@@ -4,6 +4,7 @@ import { createAdminSupabaseClient } from "@/lib/supabase";
 import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
+import { errorSummary } from "@/lib/safeError";
 
 /**
  * Ticket titles are client-supplied and only trimmed/length-capped on the way in,
@@ -63,7 +64,14 @@ function getResendClient() {
   return new Resend(apiKey);
 }
 
+/**
+ * Diagnostics stay content-free: subjects carry ticket titles (which can be a
+ * client's own text), recipients are personal data, and the provider's error
+ * message can echo either. Logs carry only the operation name and Resend's
+ * error name and HTTP status.
+ */
 async function sendEmail(args: {
+  operation: string;
   to: string[];
   subject: string;
   html: string;
@@ -74,9 +82,9 @@ async function sendEmail(args: {
   const resend = getResendClient();
 
   if (!resend) {
-    console.warn(
-      `[crm-notifications] RESEND_API_KEY is not set; skipped email "${args.subject}".`,
-    );
+    console.warn("[crm-notifications] RESEND_API_KEY is not set; email skipped", {
+      operation: args.operation,
+    });
     return false;
   }
 
@@ -97,10 +105,11 @@ async function sendEmail(args: {
   );
 
   if (error) {
-    console.error("[crm-notifications] Resend send failed", {
-      subject: args.subject,
-      to: args.to,
-      error,
+    const { code } = errorSummary({ code: error.name });
+    console.error("[crm-notifications] email send failed", {
+      operation: args.operation,
+      ...(code ? { code } : {}),
+      ...(typeof error.statusCode === "number" ? { status: error.statusCode } : {}),
     });
     return false;
   }
@@ -141,6 +150,7 @@ export async function sendInviteSentNotification(args: {
   const recipients = getAdminNotificationEmails();
 
   await sendEmail({
+    operation: "invite_sent",
     to: recipients,
     subject: `CRM invite sent for ${args.organizationName}`,
     html: `
@@ -160,6 +170,7 @@ export async function sendInviteAcceptedNotification(args: {
   const clientLabel = args.clientName || args.clientEmail;
 
   await sendEmail({
+    operation: "invite_accepted",
     to: recipients,
     subject: `Client activated portal access: ${clientLabel}`,
     html: `
@@ -186,6 +197,7 @@ export async function sendTicketReplyEmail(args: {
 
   const portalUrl = getPortalTicketUrl(args.ticketId);
   await sendEmail({
+    operation: "ticket_reply",
     to: args.to,
     replyTo: getTicketReplyTo(args.ticketId),
     subject,
@@ -221,6 +233,7 @@ export async function sendTicketDoneEmail(args: {
     : "Something not right? Reply on the ticket in the portal and it reopens.";
 
   await sendEmail({
+    operation: "ticket_done",
     to: args.to,
     replyTo,
     subject: toEmailSubject(`Done: ${args.title}`),
@@ -246,6 +259,7 @@ export async function sendPortalAccessLinkEmail(args: {
   const greeting = args.clientName ? `Hi ${escapeHtml(args.clientName)},` : "Hi,";
 
   await sendEmail({
+    operation: "portal_access_link",
     to: [args.to],
     subject: `Your client portal access for ${args.organizationName}`,
     html: `

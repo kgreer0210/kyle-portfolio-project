@@ -144,9 +144,11 @@ $$;
 -- `#new`: move one client text that joined p_from_ticket_id (by its direct
 -- inbound_texts.message_id link) onto a new Text Ticket, in one
 -- transaction with the Relay reply's outcome. The text's message and its
--- inbound link move; both Tickets get an internal note. Returns no row
--- when the Relay reply was already handled or the text is no longer on
--- that Ticket, so a retry or a second `#new` can't split it twice.
+-- inbound link move, and the link is marked as the new Ticket's opener
+-- (opens_ticket); both Tickets get an internal note. Returns no row when
+-- the Relay reply was already handled, the text is no longer on that
+-- Ticket, or it opened that Ticket, so a retry or another `#new` (on
+-- either Ticket) can't split it again.
 create or replace function public.desk_split_text(
   p_relay_provider_message_id text,
   p_message_id uuid,
@@ -189,6 +191,7 @@ begin
   from public.inbound_texts i
   where i.message_id = p_message_id
     and i.ticket_id = p_from_ticket_id
+    and not i.opens_ticket
   for update;
   if not found then
     return;
@@ -213,8 +216,10 @@ begin
   set ticket_id = v_ticket_id
   where m.id = p_message_id;
 
+  -- The text now opens the new Ticket, so it can't be split off again.
   update public.inbound_texts i
-  set ticket_id = v_ticket_id
+  set ticket_id = v_ticket_id,
+      opens_ticket = true
   where i.message_id = p_message_id;
 
   insert into public.ticket_messages

@@ -13,6 +13,13 @@
 --    desk_append_client_text writes the claim, the message and the Ticket
 --    update in one transaction: a retried webhook either finds the claim
 --    (and posts nothing) or finds nothing written at all.
+-- 4. A text that opens a Text Ticket is written the same way
+--    (desk_open_text_ticket: the claim, the Ticket and the link in one
+--    transaction), so an interrupted request leaves either nothing (the
+--    retry opens the Ticket) or a Ticket Kyle's replies can text back.
+--    opens_ticket marks the text a Ticket was opened from, including one a
+--    `#new` split moved onto its own Ticket; such a text is never split
+--    again.
 --
 -- Provider message IDs are admin-only data (notes/decisions 4): this table
 -- is service-role only, like notification_deliveries. Clients never read it;
@@ -27,6 +34,8 @@ create table if not exists public.inbound_texts (
   ticket_id uuid references public.tickets (id) on delete set null,
   -- The client message this text became, when it joined a Ticket.
   message_id uuid references public.ticket_messages (id) on delete set null,
+  -- This text opened ticket_id (never a `#new` split candidate).
+  opens_ticket boolean not null default false,
   received_at timestamptz not null default timezone('utc', now()),
   created_at timestamptz not null default timezone('utc', now()),
   constraint inbound_texts_provider_message_id_key unique (provider_message_id),
@@ -102,6 +111,54 @@ begin
   return query select v_message_id, v_status;
 end;
 $$;
+
+-- A client text that opens a Text Ticket, as one transaction: claim the
+-- MessageSid, create the Ticket (no created_by: Text Tickets have no client
+-- login), and link the text to it as its opener. Returns null when the
+-- MessageSid was already claimed (a retried webhook), so nothing opens twice.
+create or replace function public.desk_open_text_ticket(
+  p_provider_message_id text,
+  p_from_number text,
+  p_received_at timestamptz,
+  p_organization_id uuid,
+  p_title text,
+  p_description text
+)
+returns uuid
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_ticket_id uuid;
+begin
+  insert into public.inbound_texts (provider_message_id, from_number, received_at, opens_ticket)
+  values (p_provider_message_id, p_from_number, p_received_at, true)
+  on conflict (provider_message_id) do nothing;
+  if not found then
+    return null;
+  end if;
+
+  insert into public.tickets
+    (organization_id, created_by, type, channel, status, priority, category,
+      title, description, last_activity_at)
+  values
+    (p_organization_id, null, 'request', 'text', 'open', 'normal', null,
+      p_title, p_description, p_received_at)
+  returning id into v_ticket_id;
+
+  update public.inbound_texts i
+  set ticket_id = v_ticket_id
+  where i.provider_message_id = p_provider_message_id;
+
+  return v_ticket_id;
+end;
+$$;
+
+revoke execute on function public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text)
+  from public, anon, authenticated;
+grant execute on function public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text)
+  to service_role;
 
 revoke execute on function public.desk_append_client_text(text, text, timestamptz, uuid, text)
   from public, anon, authenticated;

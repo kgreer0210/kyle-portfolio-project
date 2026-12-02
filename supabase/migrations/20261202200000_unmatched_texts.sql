@@ -14,6 +14,12 @@
 --    every pending text from that number onto it, and link their inbound
 --    texts. A failure leaves nothing behind, and a retry can't open a second
 --    Ticket. The desk sends the welcome text and runs triage after commit.
+--    Assignments are serialized per sender number (an advisory lock taken
+--    before any row lock), so two assignments of texts from one number
+--    can't deadlock on each other's pending rows.
+-- 5. desk_record_unmatched_text claims the text's MessageSid and records it
+--    in one transaction, so an interrupted request never leaves a claim
+--    with no Unmatched text (which a retry would skip as a duplicate).
 --
 -- Admin-only data (notes/decisions 4): admins may read unmatched_texts; only
 -- the service role (the ticket desk) writes. Clients never see it.
@@ -107,12 +113,25 @@ set search_path = ''
 as $$
 declare
   v_text public.unmatched_texts%rowtype;
+  v_from_number text;
   v_owner uuid;
   v_saved boolean := false;
   v_ticket_id uuid;
   v_message_id uuid;
   v_pending record;
 begin
+  -- One assignment per sender number at a time, taken before any row lock:
+  -- every assignment then locks that number's pending rows in one order.
+  -- (from_number never changes, so reading it unlocked is safe.)
+  select u.from_number into v_from_number
+  from public.unmatched_texts u
+  where u.id = p_unmatched_text_id;
+  if not found then
+    return query select 'not_found'::text, null::uuid, false;
+    return;
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || v_from_number, 0));
+
   select * into v_text
   from public.unmatched_texts u
   where u.id = p_unmatched_text_id
@@ -180,7 +199,8 @@ begin
     -- Kyle's replies on the Ticket text this number.
     update public.inbound_texts i
     set ticket_id = v_ticket_id,
-        message_id = v_message_id
+        message_id = v_message_id,
+        opens_ticket = v_message_id is null
     where i.provider_message_id = v_pending.provider_message_id;
 
     update public.unmatched_texts u
@@ -198,4 +218,39 @@ $$;
 revoke execute on function public.desk_assign_unmatched_texts(uuid, uuid, text, jsonb, timestamptz)
   from public, anon, authenticated;
 grant execute on function public.desk_assign_unmatched_texts(uuid, uuid, text, jsonb, timestamptz)
+  to service_role;
+
+-- A text from a number not saved to any client, as one transaction: claim
+-- its MessageSid in inbound_texts and record it as a pending Unmatched
+-- text. Returns no row when the MessageSid was already claimed (a retried
+-- webhook), so it is recorded and alerted once.
+create or replace function public.desk_record_unmatched_text(
+  p_provider_message_id text,
+  p_from_number text,
+  p_body text,
+  p_received_at timestamptz
+)
+returns setof public.unmatched_texts
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  insert into public.inbound_texts (provider_message_id, from_number, received_at)
+  values (p_provider_message_id, p_from_number, p_received_at)
+  on conflict (provider_message_id) do nothing;
+  if not found then
+    return;
+  end if;
+
+  return query
+  insert into public.unmatched_texts (provider_message_id, from_number, body, received_at)
+  values (p_provider_message_id, p_from_number, p_body, p_received_at)
+  returning *;
+end;
+$$;
+
+revoke execute on function public.desk_record_unmatched_text(text, text, text, timestamptz)
+  from public, anon, authenticated;
+grant execute on function public.desk_record_unmatched_text(text, text, text, timestamptz)
   to service_role;

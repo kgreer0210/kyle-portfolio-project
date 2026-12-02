@@ -134,6 +134,33 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data ? toDeskTicket(data) : null;
     },
 
+    async postTicketReply(input) {
+      const { data, error } = await supabase.rpc("desk_post_ticket_reply", {
+        p_ticket_id: input.ticketId,
+        p_author_id: input.authorId,
+        p_visibility: input.visibility,
+        p_channel: input.channel,
+        p_body: input.body,
+        p_external_message_id: input.externalMessageId,
+        p_at: input.at,
+        p_reopens: input.reopens,
+      });
+      if (error) throw safeOperationError("post ticket reply", error);
+      const row = ((data ?? []) as Array<{
+        message_id: string;
+        duplicate: boolean;
+        previous_status: TicketStatus;
+        reopened: boolean;
+      }>)[0];
+      if (!row) return null;
+      return {
+        messageId: row.message_id,
+        duplicate: row.duplicate,
+        previousStatus: row.previous_status,
+        reopened: row.reopened,
+      };
+    },
+
     async addMessage(input) {
       const { data, error } = await supabase
         .from("ticket_messages")
@@ -221,16 +248,37 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data ? toDeskTicket(data) : null;
     },
 
-    async claimInboundText(claim) {
-      const { error } = await supabase.from("inbound_texts").insert({
-        provider_message_id: claim.providerMessageId,
-        from_number: claim.fromNumber,
-        received_at: claim.receivedAt,
+    async openTextTicket({ claim, organizationId, title, description }) {
+      const { data, error } = await supabase.rpc("desk_open_text_ticket", {
+        p_provider_message_id: claim.providerMessageId,
+        p_from_number: claim.fromNumber,
+        p_received_at: claim.receivedAt,
+        p_organization_id: organizationId,
+        p_title: title,
+        p_description: description,
       });
-      if (!error) return true;
-      // Unique violation on provider_message_id: a retried webhook.
-      if (error.code === "23505") return false;
-      throw safeOperationError("claimInboundText", error);
+      if (error) throw safeOperationError("open text ticket", error);
+      if (!data) return null;
+      const { data: row, error: readError } = await supabase
+        .from("tickets")
+        .select(ticketColumns)
+        .eq("id", data as string)
+        .single();
+      if (readError || !row) throw safeOperationError("open text ticket", readError);
+      return toDeskTicket(row);
+    },
+
+    async recordTextKeyword({ claim, consent }) {
+      // Append-only: a later START or STOP is a new row, never an update.
+      const { data, error } = await supabase.rpc("desk_record_text_keyword", {
+        p_provider_message_id: claim.providerMessageId,
+        p_from_number: claim.fromNumber,
+        p_received_at: claim.receivedAt,
+        p_keyword: consent?.keyword ?? null,
+        p_consent: consent?.consent ?? null,
+      });
+      if (error) throw safeOperationError("record text keyword", error);
+      return data === true;
     },
 
     async appendClientText({ claim, ticketId, body }) {
@@ -244,22 +292,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("append client text", error);
       const row = ((data ?? []) as Array<{ message_id: string; previous_status: TicketStatus }>)[0];
       return row ? { messageId: row.message_id, previousStatus: row.previous_status } : null;
-    },
-
-    async linkInboundText(providerMessageId, ticketId) {
-      const { error } = await supabase
-        .from("inbound_texts")
-        .update({ ticket_id: ticketId })
-        .eq("provider_message_id", providerMessageId);
-      if (error) throw safeOperationError("linkInboundText", error);
-    },
-
-    async releaseInboundText(providerMessageId) {
-      const { error } = await supabase
-        .from("inbound_texts")
-        .delete()
-        .eq("provider_message_id", providerMessageId);
-      if (error) throw safeOperationError("releaseInboundText", error);
     },
 
     async findTextNumberForTicket(ticketId) {
@@ -292,18 +324,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       });
       if (error) throw safeOperationError("isTextOptedOut", error);
       return data === true;
-    },
-
-    async recordTextKeywordConsent(event) {
-      // Append-only: a later START or STOP is a new row, never an update.
-      const { error } = await supabase.from("sms_consents").insert({
-        phone_e164: event.phoneE164,
-        consent: event.consent,
-        method: "sms_keyword",
-        keyword: event.keyword,
-        occurred_at: event.occurredAt,
-      });
-      if (error) throw safeOperationError("recordTextKeywordConsent", error);
     },
 
     async claimWelcomeText(phoneE164, at) {
@@ -423,6 +443,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select("from_number, message_id, ticket_messages(id, body)")
         .eq("ticket_id", ticketId)
         .not("message_id", "is", null)
+        // Never the Ticket's opener, including a text already split off.
+        .eq("opens_ticket", false)
         .order("received_at", { ascending: false })
         .order("created_at", { ascending: false })
         .limit(1)
@@ -496,18 +518,15 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     },
 
     async recordUnmatchedText(input) {
-      const { data, error } = await supabase
-        .from("unmatched_texts")
-        .insert({
-          provider_message_id: input.providerMessageId,
-          from_number: input.fromNumber,
-          body: input.body,
-          received_at: input.receivedAt,
-        })
-        .select(unmatchedTextColumns)
-        .single();
-      if (error || !data) throw safeOperationError("recordUnmatchedText", error);
-      return toUnmatchedText(data);
+      const { data, error } = await supabase.rpc("desk_record_unmatched_text", {
+        p_provider_message_id: input.providerMessageId,
+        p_from_number: input.fromNumber,
+        p_body: input.body,
+        p_received_at: input.receivedAt,
+      });
+      if (error) throw safeOperationError("record unmatched text", error);
+      const row = ((data ?? []) as Array<Record<string, unknown>>)[0];
+      return row ? toUnmatchedText(row) : null;
     },
 
     async getUnmatchedText(id) {

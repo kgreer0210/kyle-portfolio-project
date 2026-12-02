@@ -26,7 +26,8 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
 
   try {
     const { ticketId } = await params;
-    if (!isRowId(ticketId)) return jsonError("Ticket not found.");
+    // A malformed ID names no Ticket: the same 404 as a missing one.
+    if (!isRowId(ticketId)) return jsonError("Ticket not found.", 404);
     const body = await parseJsonBody(request, bodySchema);
     if (!body) return jsonError("Invalid ticket status.");
 

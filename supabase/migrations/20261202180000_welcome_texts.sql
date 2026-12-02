@@ -20,3 +20,44 @@ create table if not exists public.contact_phone_welcome_texts (
 alter table public.contact_phone_welcome_texts enable row level security;
 
 revoke all on table public.contact_phone_welcome_texts from anon, authenticated;
+
+-- A carrier keyword (STOP, START, HELP, ...) texted to the Business number,
+-- as one transaction: claim its MessageSid in inbound_texts and, for a
+-- STOP-type or START-type keyword, append its sms_keyword row to
+-- public.sms_consents (consent false or true). HELP passes a null keyword
+-- and records only the claim. Returns false when the MessageSid was already
+-- claimed (a retried webhook), so a keyword is recorded once, and an
+-- interrupted request leaves nothing behind for the retry to trip over.
+create or replace function public.desk_record_text_keyword(
+  p_provider_message_id text,
+  p_from_number text,
+  p_received_at timestamptz,
+  p_keyword text,
+  p_consent boolean
+)
+returns boolean
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  insert into public.inbound_texts (provider_message_id, from_number, received_at)
+  values (p_provider_message_id, p_from_number, p_received_at)
+  on conflict (provider_message_id) do nothing;
+  if not found then
+    return false;
+  end if;
+
+  if p_keyword is not null then
+    insert into public.sms_consents (phone_e164, consent, method, keyword, occurred_at)
+    values (p_from_number, p_consent, 'sms_keyword', p_keyword, p_received_at);
+  end if;
+
+  return true;
+end;
+$$;
+
+revoke execute on function public.desk_record_text_keyword(text, text, timestamptz, text, boolean)
+  from public, anon, authenticated;
+grant execute on function public.desk_record_text_keyword(text, text, timestamptz, text, boolean)
+  to service_role;
