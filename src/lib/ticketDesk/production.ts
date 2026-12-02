@@ -4,10 +4,9 @@
  * system clock. Notion tasks are a no-op until their ticket lands.
  * Server-only: never import this from client components.
  */
-import { getAdminNotificationEmails, ticketCategoryLabels, ticketPriorityLabels } from "@/lib/crm";
+import { getAdminNotificationEmails } from "@/lib/crm";
 import {
   listOrganizationMemberEmails,
-  sendTicketCreatedEmail,
   sendTicketDoneEmail,
   sendTicketReplyEmail,
 } from "@/lib/crm-notifications";
@@ -20,6 +19,7 @@ import type {
   DeskTicket,
   Mailer,
   NotionTasks,
+  RelayAlert,
   TextContact,
   TicketPatch,
   TicketStore,
@@ -252,46 +252,141 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw error;
       return (data?.from_number as string | undefined) ?? null;
     },
+
+    async recordRelayAlert(alert) {
+      const { error } = await supabase.from("relay_alerts").insert({
+        ticket_id: alert.ticketId,
+        message_id: alert.messageId,
+        body: alert.body,
+        sent_at: alert.sentAt,
+        provider_message_id: alert.providerMessageId,
+      });
+      if (error) throw error;
+    },
+
+    async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
+      let query = supabase
+        .from("relay_alerts")
+        .select("ticket_id, message_id, body, sent_at, provider_message_id")
+        .gte("sent_at", since);
+      if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
+      const { data, error } = await query
+        .order("sent_at", { ascending: false })
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) return null;
+      return {
+        ticketId: data.ticket_id as string,
+        messageId: (data.message_id as string | null) ?? null,
+        body: data.body as string,
+        sentAt: data.sent_at as string,
+        providerMessageId: (data.provider_message_id as string | null) ?? null,
+      };
+    },
+
+    async findTicketByNumber(number) {
+      const { data, error } = await supabase
+        .from("tickets")
+        .select(ticketColumns)
+        .eq("number", number)
+        .maybeSingle();
+      if (error) throw error;
+      return data ? toDeskTicket(data) : null;
+    },
+
+    async findAdminAuthor() {
+      const { data, error } = await supabase
+        .from("profiles")
+        .select("id, email")
+        .eq("role", "admin")
+        .order("created_at", { ascending: true })
+        .limit(20);
+      if (error) throw error;
+      const admins = (data ?? []) as Array<{ id: string; email: string }>;
+      const kyleEmails = getAdminNotificationEmails();
+      const admin =
+        admins.find((profile) => kyleEmails.includes(profile.email.toLowerCase())) ?? admins[0];
+      return admin ? { id: admin.id, email: admin.email } : null;
+    },
+
+    async findLatestJoinedText(ticketId) {
+      const [message, inbound] = await Promise.all([
+        supabase
+          .from("ticket_messages")
+          .select("id, body")
+          .eq("ticket_id", ticketId)
+          .eq("channel", "text")
+          .eq("visibility", "public")
+          .eq("is_system", false)
+          .is("author_id", null)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from("inbound_texts")
+          .select("provider_message_id, from_number")
+          .eq("ticket_id", ticketId)
+          .order("received_at", { ascending: false })
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
+      if (message.error) throw message.error;
+      if (inbound.error) throw inbound.error;
+      if (!message.data || !inbound.data) return null;
+      return {
+        messageId: message.data.id as string,
+        body: message.data.body as string,
+        providerMessageId: inbound.data.provider_message_id as string,
+        fromNumber: inbound.data.from_number as string,
+      };
+    },
+
+    async claimRelayReply(claim) {
+      const { error } = await supabase.from("relay_replies").insert({
+        provider_message_id: claim.providerMessageId,
+        body: claim.body,
+        received_at: claim.receivedAt,
+      });
+      if (!error) return true;
+      // Unique violation on provider_message_id: a retried webhook.
+      if (error.code === "23505") return false;
+      throw error;
+    },
+
+    async finishRelayReply(providerMessageId, outcome) {
+      const { error } = await supabase
+        .from("relay_replies")
+        .update({
+          outcome: outcome.outcome,
+          reason: outcome.reason,
+          ticket_id: outcome.ticketId,
+          message_id: outcome.messageId,
+        })
+        .eq("provider_message_id", providerMessageId);
+      if (error) throw error;
+    },
+
+    async releaseRelayReply(providerMessageId) {
+      const { error } = await supabase
+        .from("relay_replies")
+        .delete()
+        .eq("provider_message_id", providerMessageId);
+      if (error) throw error;
+    },
   };
 }
 
 export const resendMailer: Mailer = {
   async send(email) {
     const { ticket } = email;
-    if (email.kind === "ticket_created") {
-      const triage = email.triage;
-      await sendTicketCreatedEmail({
-        to: email.to,
-        organizationName: ticket.organizationName,
-        ticketId: ticket.id,
-        title: ticket.title,
-        createdByEmail: email.createdByEmail,
-        priorityLabel: ticketPriorityLabels[ticket.priority],
-        triage: triage
-          ? {
-              summary: triage.summary,
-              appliedPriorityLabel: ticketPriorityLabels[triage.appliedPriority],
-              appliedCategoryLabel: triage.appliedCategory
-                ? ticketCategoryLabels[triage.appliedCategory]
-                : null,
-              missingInfo: triage.missingInfo,
-              clarifyingQuestions: triage.clarifyingQuestions,
-              workScope: triage.workScope,
-              billingAssessment: triage.billingAssessment,
-              likelyOutOfScope: triage.likelyOutOfScope,
-            }
-          : undefined,
-      });
-      return;
-    }
     if (email.kind === "reply") {
       await sendTicketReplyEmail({
-        audience: email.audience,
         to: email.to,
-        organizationName: ticket.organizationName,
         ticketId: ticket.id,
         title: ticket.title,
-        authorEmail: email.authorEmail,
         body: email.body,
       });
       return;
@@ -332,14 +427,18 @@ export const systemClock: Clock = { now: () => new Date() };
 /** The desk wired to production adapters. Create one per request. */
 export function createProductionTicketDesk() {
   const supabase = createAdminSupabaseClient();
+  const twilio = getTwilioConfig();
   return createTicketDesk({
     store: createSupabaseTicketStore(supabase),
     mailer: resendMailer,
     // Logs instead of sending unless SMS_GATEWAY_MODE=live (A2P approval).
-    sms: createTwilioSmsGateway(getTwilioConfig()),
+    sms: createTwilioSmsGateway(twilio),
     notion: noopNotionTasks,
     triage: createOpenRouterTriage(),
     clock: systemClock,
-    config: { adminEmails: getAdminNotificationEmails() },
+    config: {
+      adminEmails: getAdminNotificationEmails(),
+      kylePersonalPhone: twilio?.kylePersonalPhone ?? null,
+    },
   });
 }

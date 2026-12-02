@@ -9,11 +9,18 @@ import type {
   DeskEmail,
   DeskPorts,
   DeskTicket,
+  RelayReplyRejection,
   TextContact,
   TriageEmailSummary,
 } from "@/lib/ticketDesk/ports";
 import {
+  formatRelayAlert,
   isCarrierKeyword,
+  newTicketAlertText,
+  parseRelayReply,
+  RELAY_REPLY_WINDOW_MS,
+  relayTriageFlags,
+  sendsRelayAlert,
   statusAfterReply,
   textBodyWithMedia,
   textJoinsTicket,
@@ -106,8 +113,39 @@ export type ClientTextResult =
   | { status: "joined"; ticket: DeskTicket; messageId: string }
   | { status: "duplicate" }
   | { status: "unknown_number" }
+  /** Kyle's own phone: his texts are Relay replies, never client Tickets. */
+  | { status: "personal_number" }
   /** STOP, START, HELP and the like; Twilio handles these itself. */
   | { status: "carrier_keyword" };
+
+export interface RelayReplyInput {
+  body: string;
+  /** Provider message ID (Twilio MessageSid), so retries post once. */
+  providerMessageId: string;
+}
+
+export type RelayReplyResult =
+  | { status: "relayed"; ticket: DeskTicket; messageId: string }
+  | {
+      status: "split";
+      /** The new Ticket made from the client's latest text. */
+      ticket: DeskTicket;
+      from: DeskTicket;
+      messageId: string | null;
+      /** Triage for the new Ticket; run it after the response. */
+      followUp: () => Promise<void>;
+    }
+  | { status: "rejected"; reason: RelayReplyRejection }
+  | { status: "duplicate" };
+
+/** Texted to Kyle when his reply is not delivered. Never logged as an alert. */
+export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
+  no_recent_alert: "Not sent: that reply doesn't answer a ticket alert from the last 7 days.",
+  unknown_ticket: "Not sent: there's no ticket with that number.",
+  empty: "Not sent: the reply was empty.",
+  nothing_to_split: "Not split: there's no later client text on that ticket to split off.",
+  no_admin_profile: "Not sent: no admin profile to post the reply as.",
+};
 
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
@@ -209,39 +247,59 @@ export function createTicketDesk(ports: DeskPorts) {
     return true;
   }
 
-  /** Email a public message to Kyle and the client contacts, never its author. */
-  async function announceReply(
+  /**
+   * Text Kyle's personal phone about a Ticket event and log the alert
+   * (ADR-0002). Never for Logged tickets. Failures are logged; they never
+   * undo the event.
+   */
+  async function relayToKyle(
     ticket: DeskTicket,
-    author: DeskAuthor,
-    body: string,
-    fromKyle: boolean,
+    text: string,
+    messageId: string | null,
+    flags: string[] = [],
   ) {
-    const textedClient =
-      fromKyle && ticket.channel === "text" ? await textReplyToClient(ticket, body) : false;
-    const clientEmails = textedClient
-      ? []
-      : await store.listOrganizationMemberEmails(ticket.organizationId);
-    const notAuthor = (email: string) => email !== author.email;
-    const unique = (emails: string[]) => [...new Set(emails)].filter(notAuthor);
+    if (!sendsRelayAlert(ticket.channel)) return;
+    const to = config.kylePersonalPhone;
+    if (!to) {
+      console.warn(`[ticket-desk] KYLE_PERSONAL_PHONE unset; no Relay alert for #${ticket.number}`);
+      return;
+    }
+    try {
+      const body = formatRelayAlert(ticket, text, flags);
+      const { providerMessageId } = await sms.send({ to, body });
+      await store.recordRelayAlert({
+        ticketId: ticket.id,
+        messageId,
+        body,
+        sentAt: nowIso(),
+        providerMessageId,
+      });
+    } catch (error) {
+      logFailure("Relay alert failed")(error);
+    }
+  }
 
-    await Promise.all([
-      send({
-        kind: "reply",
-        audience: "admin",
-        to: unique(config.adminEmails),
-        ticket,
-        authorEmail: author.email,
-        body,
-      }),
-      send({
-        kind: "reply",
-        audience: "client",
-        to: unique(clientEmails),
-        ticket,
-        authorEmail: author.email,
-        body,
-      }),
-    ]);
+  /** Text Kyle a notice (not an alert: it is never logged, so it can't be answered). */
+  async function noticeToKyle(body: string) {
+    const to = config.kylePersonalPhone;
+    if (!to) return;
+    await sms.send({ to, body }).catch(logFailure("Relay notice failed"));
+  }
+
+  /**
+   * Deliver Kyle's public reply on the Ticket's Channel: a text for Text
+   * Tickets, otherwise an email to the client contacts (never its author).
+   */
+  async function deliverKyleReply(ticket: DeskTicket, author: DeskAuthor, body: string) {
+    if (ticket.channel === "text" && (await textReplyToClient(ticket, body))) return;
+    await emailClientContacts(ticket, author, body);
+  }
+
+  /** Email a public message to the client contacts, never its author. */
+  async function emailClientContacts(ticket: DeskTicket, author: DeskAuthor, body: string) {
+    const clientEmails = await store.listOrganizationMemberEmails(ticket.organizationId);
+    const to = [...new Set(clientEmails)].filter((email) => email !== author.email);
+    await send({ kind: "reply", to, ticket, authorEmail: author.email, body });
   }
 
   /**
@@ -252,19 +310,10 @@ export function createTicketDesk(ports: DeskPorts) {
     ticket: DeskTicket,
     billingType: BillingType | null,
     attachmentNames: string[],
-    createdByLabel: string,
   ) {
     const summary = await runTriage(ticket, billingType, attachmentNames);
-    const triaged = summary
-      ? { ...ticket, priority: summary.appliedPriority, category: summary.appliedCategory }
-      : ticket;
-    await send({
-      kind: "ticket_created",
-      to: config.adminEmails,
-      ticket: triaged,
-      createdByEmail: createdByLabel,
-      triage: summary,
-    });
+    // The first alert for a Ticket carries its triage flags; later ones don't.
+    await relayToKyle(ticket, newTicketAlertText(ticket), null, relayTriageFlags(summary));
   }
 
   async function postReply(
@@ -303,15 +352,17 @@ export function createTicketDesk(ports: DeskPorts) {
     await store.updateTicket(ticket.id, { lastActivityAt: nowIso(), ...(reopen ?? {}) });
 
     if (visibility === "public") {
-      await announceReply(ticket, input.author, input.body, !reopensTicket);
+      if (reopensTicket) {
+        await Promise.all([
+          relayToKyle(ticket, input.body, message.id),
+          emailClientContacts(ticket, input.author, input.body),
+        ]);
+      } else {
+        await deliverKyleReply(ticket, input.author, input.body);
+      }
     }
 
     return { status: "posted", messageId: message.id };
-  }
-
-  /** How a texting client appears in Kyle's emails (they have no login). */
-  function textAuthorLabel(contact: TextContact) {
-    return `${contact.contactName} (${contact.phoneE164}) by text`;
   }
 
   async function handleClientText(
@@ -335,14 +386,7 @@ export function createTicketDesk(ports: DeskPorts) {
       });
       const reopen = statusAfterReply(latest.status);
       await store.updateTicket(latest.id, { lastActivityAt: receivedAt, ...(reopen ?? {}) });
-      await send({
-        kind: "reply",
-        audience: "admin",
-        to: config.adminEmails,
-        ticket: latest,
-        authorEmail: textAuthorLabel(contact),
-        body,
-      });
+      await relayToKyle(latest, body, message.id);
       return { status: "joined", ticket: latest, messageId: message.id };
     }
 
@@ -367,8 +411,116 @@ export function createTicketDesk(ports: DeskPorts) {
       status: "opened",
       ticket,
       followUp: () =>
-        announceNewTicket(ticket, contact.billingType, [], textAuthorLabel(contact)),
+        announceNewTicket(ticket, contact.billingType, []),
     };
+  }
+
+  type RoutedReply =
+    | { status: "rejected"; reason: RelayReplyRejection; ticketId: string | null }
+    | Exclude<RelayReplyResult, { status: "rejected" } | { status: "duplicate" }>;
+
+  /** Split the client's latest text on `from` into its own Text Ticket. */
+  async function splitLatestText(
+    from: DeskTicket,
+    author: DeskAuthor,
+    body: string,
+  ): Promise<RoutedReply> {
+    const latest = from.channel === "text" ? await store.findLatestJoinedText(from.id) : null;
+    if (!latest) return { status: "rejected", reason: "nothing_to_split", ticketId: from.id };
+
+    const now = nowIso();
+    const ticket = await store.createTicket({
+      organizationId: from.organizationId,
+      createdBy: null,
+      type: "request",
+      channel: "text",
+      priority: "normal",
+      category: null,
+      title: textTicketTitle(latest.body),
+      description: latest.body,
+      createdAt: now,
+    });
+    // Replies about the new Ticket text whoever sent that text.
+    await store.linkInboundText(latest.providerMessageId, ticket.id);
+
+    const note = (ticketId: string, text: string) =>
+      store
+        .addMessage({
+          ticketId,
+          organizationId: from.organizationId,
+          authorId: null,
+          visibility: "internal",
+          channel: "text",
+          isSystem: true,
+          body: text,
+          createdAt: now,
+        })
+        .catch(logFailure("split note insert failed"));
+    await note(from.id, `Split into #${ticket.number}.`);
+    await note(ticket.id, `Split from #${from.number}.`);
+
+    let messageId: string | null = null;
+    if (body) {
+      const posted = await postReply(
+        { ticketId: ticket.id, author, body, channel: "text" },
+        "public",
+        false,
+      );
+      if (posted.status === "posted") messageId = posted.messageId;
+    }
+
+    // Confirms the new number to Kyle; plain replies now reach the new Ticket.
+    await relayToKyle(ticket, `Split from #${from.number}: ${latest.body}`, null);
+
+    return {
+      status: "split",
+      ticket,
+      from,
+      messageId,
+      followUp: async () => {
+        const contact = await store
+          .findContactByPhone(latest.fromNumber)
+          .catch(() => null);
+        await runTriage(ticket, contact?.billingType ?? null, []);
+      },
+    };
+  }
+
+  /** Route one of Kyle's texts to a Ticket and deliver it (ADR-0002). */
+  async function routeRelayReply(text: string): Promise<RoutedReply> {
+    const route = parseRelayReply(text);
+    const since = new Date(clock.now().getTime() - RELAY_REPLY_WINDOW_MS).toISOString();
+
+    let ticket: DeskTicket | null;
+    if (route.kind === "number") {
+      ticket = await store.findTicketByNumber(route.number);
+      if (!ticket) return { status: "rejected", reason: "unknown_ticket", ticketId: null };
+      const alert = await store.findLatestRelayAlert({ since, ticketId: ticket.id });
+      if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: ticket.id };
+    } else {
+      const alert = await store.findLatestRelayAlert({ since });
+      if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
+      ticket = await store.getTicket(alert.ticketId);
+      if (!ticket) return { status: "rejected", reason: "unknown_ticket", ticketId: null };
+    }
+
+    if (route.kind !== "new" && !route.body) {
+      return { status: "rejected", reason: "empty", ticketId: ticket.id };
+    }
+    const author = await store.findAdminAuthor();
+    if (!author) return { status: "rejected", reason: "no_admin_profile", ticketId: ticket.id };
+
+    if (route.kind === "new") return splitLatestText(ticket, author, route.body);
+
+    const posted = await postReply(
+      { ticketId: ticket.id, author, body: route.body, channel: "text" },
+      "public",
+      false,
+    );
+    if (posted.status === "not_found") {
+      return { status: "rejected", reason: "unknown_ticket", ticketId: null };
+    }
+    return { status: "relayed", ticket, messageId: posted.messageId };
   }
 
   return {
@@ -409,7 +561,6 @@ export function createTicketDesk(ports: DeskPorts) {
           ticket,
           input.organization.billingType,
           files.map((file) => file.name),
-          input.author.email,
         );
 
       return { ticket, followUp };
@@ -422,6 +573,9 @@ export function createTicketDesk(ports: DeskPorts) {
      * acknowledgement. Unknown numbers are ignored for now.
      */
     async receiveClientText(input: ClientTextInput): Promise<ClientTextResult> {
+      if (config.kylePersonalPhone && input.from === config.kylePersonalPhone) {
+        return { status: "personal_number" };
+      }
       if (isCarrierKeyword(input.body) && input.mediaCount === 0) {
         return { status: "carrier_keyword" };
       }
@@ -449,6 +603,57 @@ export function createTicketDesk(ports: DeskPorts) {
           .catch(logFailure("inbound text release failed"));
         throw error;
       }
+    },
+
+    /**
+     * Kyle texted the Business number from his personal phone. A plain reply
+     * goes to the Ticket in his latest Relay alert, `#12 …` to Ticket 12, and
+     * `#new …` splits the client's latest text into a new Ticket. It is
+     * accepted only if it answers an alert from the last 7 days; every
+     * reply, delivered or not, is logged with its provider message ID.
+     */
+    async receiveRelayReply(input: RelayReplyInput): Promise<RelayReplyResult> {
+      const claimed = await store.claimRelayReply({
+        providerMessageId: input.providerMessageId,
+        body: input.body,
+        receivedAt: nowIso(),
+      });
+      if (!claimed) return { status: "duplicate" };
+
+      let routed: RoutedReply;
+      try {
+        routed = await routeRelayReply(input.body);
+      } catch (error) {
+        // Let the provider's retry try again rather than lose the reply.
+        await store
+          .releaseRelayReply(input.providerMessageId)
+          .catch(logFailure("Relay reply release failed"));
+        throw error;
+      }
+
+      if (routed.status === "rejected") {
+        console.warn(`[ticket-desk] Relay reply rejected: ${routed.reason}`);
+        await store
+          .finishRelayReply(input.providerMessageId, {
+            outcome: "rejected",
+            reason: routed.reason,
+            ticketId: routed.ticketId,
+            messageId: null,
+          })
+          .catch(logFailure("Relay reply log failed"));
+        await noticeToKyle(relayRejectionNotices[routed.reason]);
+        return { status: "rejected", reason: routed.reason };
+      }
+
+      await store
+        .finishRelayReply(input.providerMessageId, {
+          outcome: routed.status,
+          reason: null,
+          ticketId: routed.ticket.id,
+          messageId: routed.messageId,
+        })
+        .catch(logFailure("Relay reply log failed"));
+      return routed;
     },
 
     /** A client replied, on the portal or by email. Reopens Waiting or Done Tickets. */

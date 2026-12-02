@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TEXT_ACKNOWLEDGEMENT } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testAdminEmail } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
 
 const janePhone = "+14785550101";
 const kyle = { id: "admin-1", email: testAdminEmail };
@@ -73,12 +73,13 @@ describe("ticket desk: client text to the Business number", () => {
       }),
     ]);
     expect(store.tickets.get(first.ticket.id)?.lastActivityAt).toBe("2026-12-04T14:00:00.000Z");
-    expect(sms.sent).toHaveLength(1); // only the first acknowledgement
-    // Kyle hears about the new message; client contacts are not emailed.
-    expect(mailer.sentOf("reply", "admin")).toEqual([
-      expect.objectContaining({ to: [testAdminEmail], body: "Also the footer link is wrong" }),
-    ]);
-    expect(mailer.sentOf("reply", "client")).toEqual([]);
+    // One acknowledgement to the client; Kyle's phone hears about the new message.
+    expect(sms.sent.filter((message) => message.to === janePhone)).toHaveLength(1);
+    expect(sms.sent.at(-1)).toEqual({
+      to: testKylePhone,
+      body: `[#${first.ticket.number} Acme] Also the footer link is wrong`,
+    });
+    expect(mailer.sent).toEqual([]);
   });
 
   it("joins a follow-up to a Waiting-on-client Ticket and reopens it", async () => {
@@ -131,7 +132,8 @@ describe("ticket desk: client text to the Business number", () => {
     expect(result).toMatchObject({ status: "joined", ticket: { id: done.id } });
     expect(store.tickets.get(done.id)).toMatchObject({ status: "open", doneAt: null });
     expect(store.tickets.size).toBe(1);
-    expect(sms.sent).toEqual([]);
+    // No acknowledgement to the client; only Kyle's Relay alert.
+    expect(sms.sent.map((message) => message.to)).toEqual([testKylePhone]);
   });
 
   it("ignores a retried webhook with the same provider message ID", async () => {
@@ -180,7 +182,7 @@ describe("ticket desk: client text to the Business number", () => {
   });
 
   it("triages a Text Ticket and alerts Kyle, as for a Portal Ticket", async () => {
-    const { desk, store, mailer, triage } = setup();
+    const { desk, store, sms, triage } = setup();
 
     const result = await desk.receiveClientText(text("The contact form is broken again"));
     if (result.status !== "opened") throw new Error("expected a new Ticket");
@@ -193,13 +195,10 @@ describe("ticket desk: client text to the Business number", () => {
       priority: "high",
       category: "website",
     });
-    expect(mailer.sentOf("ticket_created")).toEqual([
-      expect.objectContaining({
-        to: [testAdminEmail],
-        createdByEmail: `Jane Doe (${janePhone}) by text`,
-        triage: expect.objectContaining({ summary: "Client needs the contact form fixed." }),
-      }),
-    ]);
+    expect(sms.sent.at(-1)).toEqual({
+      to: testKylePhone,
+      body: `[#${result.ticket.number} Acme] The contact form is broken again`,
+    });
   });
 
   it("notes an image texted with the message", async () => {
@@ -232,7 +231,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
 
     expect(result.status).toBe("posted");
     expect(sms.sent).toEqual([{ to: janePhone, body: "On it — fixed by tonight." }]);
-    expect(mailer.sentOf("reply", "client")).toEqual([]);
+    expect(mailer.sentOf("reply")).toEqual([]);
   });
 
   it("texts the number that most recently wrote about the Ticket", async () => {
@@ -302,7 +301,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
     });
 
     expect(sms.sent).toEqual([]);
-    expect(mailer.sentOf("reply", "client")).toEqual([
+    expect(mailer.sentOf("reply")).toEqual([
       expect.objectContaining({ to: ["jane@acme.com"] }),
     ]);
   });

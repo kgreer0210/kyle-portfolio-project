@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createTestDesk, testAdminEmail } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const kyle = { id: "admin-1", email: testAdminEmail };
@@ -27,7 +27,7 @@ function portalTicket() {
 
 describe("ticket desk: Portal Ticket created", () => {
   it("opens a Portal Ticket, then triages it and alerts Kyle with the result", async () => {
-    const { desk, store, mailer, clock } = setup();
+    const { desk, store, mailer, sms, clock } = setup();
 
     const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
 
@@ -40,7 +40,7 @@ describe("ticket desk: Portal Ticket created", () => {
       lastActivityAt: clock.now().toISOString(),
     });
     // Nothing is sent before the follow-up runs (after the response).
-    expect(mailer.sent).toEqual([]);
+    expect(sms.sent).toEqual([]);
 
     await followUp();
 
@@ -49,18 +49,14 @@ describe("ticket desk: Portal Ticket created", () => {
       category: "website",
       aiTriagedAt: clock.now().toISOString(),
     });
-    const [alert] = mailer.sentOf("ticket_created");
-    expect(alert).toMatchObject({
-      to: [testAdminEmail],
-      createdByEmail: client.email,
-      triage: {
-        summary: "Client needs the contact form fixed.",
-        appliedPriority: "high",
-        billingAssessment: "Likely covered by the monthly plan (minor work).",
+    expect(sms.sent).toEqual([
+      {
+        to: testKylePhone,
+        body: `[#${ticket.number} Acme] Contact form broken: Submissions aren't arriving.`,
       },
-    });
-    // Clients get nothing on creation.
-    expect(mailer.sent).toHaveLength(1);
+    ]);
+    // Clients get nothing on creation, and Kyle gets no email.
+    expect(mailer.sent).toEqual([]);
   });
 
   it("records the triage analysis only as an internal note", async () => {
@@ -76,7 +72,7 @@ describe("ticket desk: Portal Ticket created", () => {
   });
 
   it("keeps the Ticket and still alerts Kyle when triage fails", async () => {
-    const { desk, store, mailer, triage } = setup();
+    const { desk, store, sms, triage } = setup();
     triage.next = new Error("OpenRouter is down");
     vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -89,7 +85,7 @@ describe("ticket desk: Portal Ticket created", () => {
       aiTriagedAt: null,
     });
     expect(store.messagesFor(ticket.id)).toEqual([]);
-    expect(mailer.sentOf("ticket_created")).toMatchObject([{ to: [testAdminEmail], triage: null }]);
+    expect(sms.sent).toMatchObject([{ to: testKylePhone }]);
   });
 
   it("saves attachments on the new Ticket", async () => {
@@ -110,7 +106,7 @@ describe("ticket desk: client reply", () => {
   it.each(["waiting_on_client", "done"] as const)(
     "reopens a %s Ticket and tells Kyle and the other client contacts",
     async (status) => {
-      const { desk, store, mailer, clock } = setup();
+      const { desk, store, mailer, sms, clock } = setup();
       const seeded = store.seedTicket({
         organizationId: "org-1",
         status,
@@ -133,8 +129,10 @@ describe("ticket desk: client reply", () => {
       expect(store.messagesFor(seeded.id)).toMatchObject([
         { body: "Still broken on mobile.", visibility: "public", channel: "portal", authorId: client.id },
       ]);
-      expect(mailer.sentOf("reply", "admin")).toMatchObject([{ to: [testAdminEmail] }]);
-      expect(mailer.sentOf("reply", "client")).toMatchObject([{ to: ["bob@acme.com"] }]);
+      expect(sms.sent).toEqual([
+        { to: testKylePhone, body: `[#${seeded.number} Acme] Still broken on mobile.` },
+      ]);
+      expect(mailer.sentOf("reply")).toMatchObject([{ to: ["bob@acme.com"] }]);
     },
   );
 
@@ -153,7 +151,7 @@ describe("ticket desk: client reply", () => {
   });
 
   it("records an emailed reply on the Email Channel, once per Message-ID", async () => {
-    const { desk, store, mailer } = setup();
+    const { desk, store, sms } = setup();
     const seeded = store.seedTicket({ organizationId: "org-1", status: "waiting_on_client" });
     const reply = {
       ticketId: seeded.id,
@@ -169,7 +167,7 @@ describe("ticket desk: client reply", () => {
     expect(first.status).toBe("posted");
     expect(retry.status).toBe("duplicate");
     expect(store.messagesFor(seeded.id)).toMatchObject([{ channel: "email" }]);
-    expect(mailer.sentOf("reply", "admin")).toHaveLength(1);
+    expect(sms.sent).toHaveLength(1); // one Relay alert
   });
 
   it("returns not_found for an unknown Ticket", async () => {
@@ -200,11 +198,11 @@ describe("ticket desk: Kyle's reply", () => {
     });
 
     expect(store.tickets.get(seeded.id)?.status).toBe("waiting_on_client");
-    expect(mailer.sentOf("reply", "client")).toMatchObject([
+    expect(mailer.sentOf("reply")).toMatchObject([
       { to: [client.email, "bob@acme.com"], body: "Fixed, can you check?" },
     ]);
-    // Kyle is the author, so he isn't emailed his own reply.
-    expect(mailer.sentOf("reply", "admin")).toEqual([]);
+    // Kyle is the author: no email, no Relay alert.
+    expect(mailer.sent).toHaveLength(1);
   });
 
   it("keeps internal notes away from the client", async () => {

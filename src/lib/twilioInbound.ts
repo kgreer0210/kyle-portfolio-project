@@ -4,7 +4,12 @@
  * before anything else, then hands the text to the ticket desk.
  */
 import { normalizePhoneNumber } from "@/lib/contactPhones";
-import type { ClientTextInput, ClientTextResult } from "@/lib/ticketDesk/desk";
+import type {
+  ClientTextInput,
+  ClientTextResult,
+  RelayReplyInput,
+  RelayReplyResult,
+} from "@/lib/ticketDesk/desk";
 import { verifyTwilioSignature, type TwilioConfig } from "@/lib/twilio";
 
 export interface InboundSmsDeps {
@@ -12,13 +17,15 @@ export interface InboundSmsDeps {
   /** The public URL Twilio called, which the signature covers. */
   url: string;
   receiveClientText(input: ClientTextInput): Promise<ClientTextResult>;
+  /** A text from Kyle's personal phone: a Relay reply (ADR-0002). */
+  receiveRelayReply(input: RelayReplyInput): Promise<RelayReplyResult>;
   /** Run work after the response is sent (Next's `after()`). */
   runAfter(task: () => Promise<void>): void;
 }
 
 export type InboundSmsOutcome =
   | ClientTextResult["status"]
-  | "personal_number"
+  | `relay_${RelayReplyResult["status"]}`
   | "malformed"
   | "not_configured"
   | "invalid_signature";
@@ -50,9 +57,13 @@ export async function handleInboundSms(
   }
 
   if (deps.config.kylePersonalPhone && from === deps.config.kylePersonalPhone) {
-    // Relay replies arrive here once Relay alerts land; ignored until then.
-    console.info(`[twilio] text from Kyle's personal number ignored (${providerMessageId})`);
-    return { status: 200, outcome: "personal_number" };
+    // Kyle's personal phone: never a client text, always a Relay reply.
+    const reply = await deps.receiveRelayReply({
+      body: params.get("Body") ?? "",
+      providerMessageId,
+    });
+    if (reply.status === "split") deps.runAfter(reply.followUp);
+    return { status: 200, outcome: `relay_${reply.status}` };
   }
 
   const mediaCount = Number.parseInt(params.get("NumMedia") ?? "0", 10);

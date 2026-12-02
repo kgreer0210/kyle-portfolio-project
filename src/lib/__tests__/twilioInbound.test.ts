@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { ClientTextResult } from "@/lib/ticketDesk/desk";
+import { createTestDesk } from "@/lib/ticketDesk/testing";
 import type { TwilioConfig } from "@/lib/twilio";
 import { handleInboundSms, type InboundSmsDeps } from "@/lib/twilioInbound";
 
@@ -34,7 +35,8 @@ function sign(rawBody: string, authToken = config.authToken) {
 function deps(result: ClientTextResult = { status: "unknown_number" }) {
   const receiveClientText = vi.fn(async () => result);
   const runAfter = vi.fn();
-  const value: InboundSmsDeps = { config, url, receiveClientText, runAfter };
+  const receiveRelayReply = vi.fn(async () => ({ status: "duplicate" as const }));
+  const value: InboundSmsDeps = { config, url, receiveClientText, receiveRelayReply, runAfter };
   return { value, receiveClientText, runAfter };
 }
 
@@ -92,13 +94,51 @@ describe("handleInboundSms", () => {
     expect(runAfter).toHaveBeenCalledWith(followUp);
   });
 
-  it("ignores texts from Kyle's personal number for now", async () => {
-    const { value, receiveClientText } = deps();
-    const rawBody = form({ From: "+14785550199" });
+  it("hands texts from Kyle's personal number to the desk as Relay replies, never client texts", async () => {
+    const world = createTestDesk({ kylePersonalPhone: config.kylePersonalPhone });
+    world.store.addOrganization({ id: "org-1", name: "Acme", memberEmails: ["jane@acme.com"] });
+    // Even if Kyle's number were saved as a client contact, it never opens a Ticket.
+    world.store.addContactPhone({
+      organizationId: "org-1",
+      contactName: "Kyle",
+      phoneE164: config.kylePersonalPhone!,
+    });
+    const runAfter = vi.fn();
+    const value: InboundSmsDeps = {
+      config,
+      url,
+      receiveClientText: (input) => world.desk.receiveClientText(input),
+      receiveRelayReply: (input) => world.desk.receiveRelayReply(input),
+      runAfter,
+    };
+    const rawBody = form({ From: "(478) 555-0199", Body: "Sounds good", MessageSid: "SMkyle" });
 
     const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
 
-    expect(result).toEqual({ status: 200, outcome: "personal_number" });
+    // No alert in the last 7 days, so the reply is rejected and logged.
+    expect(result).toEqual({ status: 200, outcome: "relay_rejected" });
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.relayReplies).toEqual([
+      expect.objectContaining({ providerMessageId: "SMkyle", body: "Sounds good", outcome: "rejected" }),
+    ]);
+  });
+
+  it("runs a split's follow-up after the response", async () => {
+    const followUp = vi.fn(async () => {});
+    const { value, receiveClientText, runAfter } = deps();
+    value.receiveRelayReply = vi.fn(async () => ({
+      status: "split" as const,
+      ticket: {} as never,
+      from: {} as never,
+      messageId: null,
+      followUp,
+    }));
+    const rawBody = form({ From: "+14785550199", Body: "#new" });
+
+    const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
+
+    expect(result).toEqual({ status: 200, outcome: "relay_split" });
+    expect(runAfter).toHaveBeenCalledWith(followUp);
     expect(receiveClientText).not.toHaveBeenCalled();
   });
 
