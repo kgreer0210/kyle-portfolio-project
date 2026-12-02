@@ -18,3 +18,17 @@ export const EMAIL_HREF = `mailto:${BUSINESS_EMAIL}`;
 
 export const GOOGLE_REVIEWS_URL =
   "https://search.google.com/local/reviews?placeid=ChIJ_7MnBwA7RQoRIdHZRWH_hw8";
+
+/**
+ * The business texting number for the SMS program (Privacy Policy, Terms, and
+ * the /sms opt-in page). Placeholder until the number is supplied.
+ */
+export const SMS_BUSINESS_NUMBER = "[BUSINESS_NUMBER]";
+
+/** Registered legal entity named on the legal pages and the SMS consent. */
+export const LEGAL_ENTITY_NAME = "KYGR Solutions LLC";
+/** Contact email published on the legal pages. */
+export const LEGAL_CONTACT_EMAIL = "kylegreer@kygrsolutions.com";
+export const LEGAL_MAILING_ADDRESS = "162 Amelia Drive, Byron, GA 31008";
+/** Effective date shown on the Privacy Policy and Terms. */
+export const LEGAL_EFFECTIVE_DATE = "December 2, 2026";

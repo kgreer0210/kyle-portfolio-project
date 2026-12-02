@@ -547,3 +547,91 @@ export async function sendChatDigestEmail(
     console.error("Failed to send chat digest email:", error);
   }
 }
+
+/* ------------------------------------------------------------------ */
+/*  SMS opt-in notifications                                           */
+/* ------------------------------------------------------------------ */
+
+export interface SmsConsentEmailData {
+  name: string;
+  phoneE164: string;
+  consent: boolean;
+  consentVersion: string;
+  submittedAt: string;
+  ipAddress: string | null;
+  userAgent: string | null;
+  pageUrl: string | null;
+}
+
+export function buildSmsConsentEmail(data: SmsConsentEmailData): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const status = data.consent ? "Opted in to texts" : "Did NOT opt in to texts";
+  const subject = `SMS form: ${data.name} (${data.consent ? "opted in" : "no consent"})`;
+  const rows: Array<[string, string]> = [
+    ["Name", data.name],
+    ["Mobile", `${formatUsPhone(data.phoneE164)} (${data.phoneE164})`],
+    ["Consent", status],
+    ["Consent version", data.consentVersion],
+    ["Submitted (UTC)", data.submittedAt],
+    ["IP address", data.ipAddress ?? "unknown"],
+    ["User agent", data.userAgent ?? "unknown"],
+    ["Page", data.pageUrl ?? "unknown"],
+  ];
+
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 640px; margin: 0 auto;">
+      <h2 style="color: #0094c6;">New /sms form submission</h2>
+      <table style="width: 100%; border-collapse: collapse;">
+        ${rows
+          .map(
+            ([label, value]) =>
+              `<tr><td style="padding: 8px; font-weight: bold; vertical-align: top;">${escapeHtml(label)}</td><td style="padding: 8px;">${escapeHtml(value)}</td></tr>`,
+          )
+          .join("")}
+      </table>
+      <p style="margin-top: 24px; color: #666; font-size: 12px;">
+        The full consent record, including the exact checkbox text, is stored in the sms_consents table. No text message was sent.
+      </p>
+    </div>
+  `;
+
+  const text = [
+    "New /sms form submission",
+    "",
+    ...rows.map(([label, value]) => `${label}: ${value}`),
+    "",
+    "The full consent record is stored in the sms_consents table. No text message was sent.",
+  ].join("\n");
+
+  return { subject, html, text };
+}
+
+/** Emails Kyle about an /sms submission. Never throws. */
+export async function sendSmsConsentEmail(
+  data: SmsConsentEmailData,
+): Promise<void> {
+  try {
+    const apiKey = process.env.RESEND_API_KEY;
+    if (!apiKey) {
+      console.error("RESEND_API_KEY not configured, skipping SMS consent email");
+      return;
+    }
+
+    const resend = new Resend(apiKey);
+    const to = process.env.CONTACT_EMAIL || BUSINESS_EMAIL;
+    const { subject, html, text } = buildSmsConsentEmail(data);
+
+    await resend.emails.send({
+      from: `KYGR Lead Alerts <${BUSINESS_EMAIL}>`,
+      to,
+      subject,
+      html,
+      text,
+    });
+  } catch (error) {
+    console.error("Failed to send SMS consent email:", error);
+  }
+}

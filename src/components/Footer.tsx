@@ -1,32 +1,50 @@
 "use client";
 
+import Link from "next/link";
 import { motion } from "motion/react";
 import {
   BUSINESS_EMAIL,
   EMAIL_HREF,
   PHONE_DISPLAY,
+  LEGAL_ENTITY_NAME,
   PHONE_HREF,
 } from "../data/contact";
 import { trackEmailClick, trackPhoneClick } from "../lib/analytics";
-import { useHoverMotion, useReveal } from "../lib/motionPresets";
+import { useHoverMotion } from "../lib/motionPresets";
 
-const currentYear = new Date().getFullYear();
+const LEGAL_LINKS = [
+  { href: "/privacy", label: "Privacy Policy" },
+  { href: "/terms", label: "Terms" },
+  { href: "/sms", label: "Text Updates" },
+];
 
 export default function Footer() {
-  const { section } = useReveal();
   const iconPress = useHoverMotion({ scale: 1.1, y: -2 }, { scale: 0.95 });
   return (
-    <motion.footer
-      className="mt-12 border-t border-white/10 bg-transparent! py-6 md:mt-20 md:py-8"
-      {...section}
-    >
+    // No scroll reveal: the legal name and policy links must be readable
+    // in the server HTML, before (or without) JavaScript.
+    <footer className="mt-12 border-t border-white/10 bg-transparent! py-6 md:mt-20 md:py-8">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 text-center">
         <motion.p
           className="text-text-secondary text-sm sm:text-base"
           whileHover={{ color: "#e0e6f0" }}
         >
-          © {currentYear} KYGR Solutions
+          {`© 2026 ${LEGAL_ENTITY_NAME}`}
         </motion.p>
+        <nav aria-label="Legal" className="mt-2">
+          <ul className="flex flex-wrap justify-center gap-x-4 gap-y-1 text-sm text-text-secondary">
+            {LEGAL_LINKS.map((link) => (
+              <li key={link.href}>
+                <Link
+                  href={link.href}
+                  className="hover:text-blue-ncs transition-colors duration-300"
+                >
+                  {link.label}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </nav>
         <p
           className="text-text-secondary text-sm mt-2"
         >
@@ -68,6 +86,6 @@ export default function Footer() {
           </motion.a>
         </div>
       </div>
-    </motion.footer>
+    </footer>
   );
 }
