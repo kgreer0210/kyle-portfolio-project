@@ -109,19 +109,31 @@ use it for texting.
 
 - The `/sms` consent box starts unchecked and is never required. Its wording
   lives in `src/data/smsConsent.ts`; change it only with a new
-  `SMS_CONSENT_VERSION`. Both the fetch and the no-JavaScript post submit the
-  version shown and the page URL (hidden fields). `/api/sms-consent` stores
+  `SMS_CONSENT_VERSION`. It and the `/terms` SMS section must describe the
+  same program: customer care texts from Kyle at KYGR Solutions LLC about
+  support requests and project updates. Both the fetch and the no-JavaScript
+  post submit the version shown (a hidden field). `/api/sms-consent` stores
   the server-owned text for that version (`resolveSmsConsentText`); an
   unknown or stale version gets a "please reload" answer and stores nothing.
-  It stores a row, then emails Kyle. It never sends a text or calls Twilio.
-  Without JavaScript the route redirects to `/sms?status=...`
+  The stored page URL is server-owned too (`smsPageUrlFor`: the production
+  `/sms` page, or a preview's own origin + `/sms`), never a submitted value
+  or the Referer. It stores a row, then emails Kyle the record including the
+  exact checkbox wording. It never sends a text or calls Twilio. Without
+  JavaScript the route redirects to `/sms?status=checked|unchecked|...`
   (`SMS_FORM_STATUSES`).
+- The visitor isn't verified, so the `/sms` response never depends on the
+  number's history. Every checked submission gets the same
+  `SMS_CHECKED_MESSAGE` ("If you ever texted STOP ..., text START ...").
+  Whether the number is still opted out by STOP goes only to Kyle's email,
+  which shows the box state and the effective status separately (opted in,
+  still opted out by STOP, or status unknown when the lookup failed).
 - `/api/sms-consent` order: same-site check (`isAllowedFormOrigin`: Origin,
   then Sec-Fetch-Site, then Referer, against the request host and
   kygrsolutions.com), JSON or urlencoded only, the shared rate limiter
   (`getSharedRateLimiter`, same RPC, HMAC, and /64 IPv6 buckets as chat),
   then an 8 KB capped body read. Log only error names and codes, never the
-  name, number, or a raw error body.
+  name, number, or a raw error body. The shared limiter's fallback log uses
+  `safeErrorCode` (`RateLimitStoreError` carries only the provider's code).
 - `public.sms_consents` is the one consent and opt-out record (Kyle's
   decision, Dec 2 2026). RLS is on with no policies; `service_role` gets
   only `select` and `insert` (granted explicitly, never update, delete, or
@@ -133,17 +145,20 @@ use it for texting.
   - `sms_keyword`: a keyword texted to the Business number. Insert
     `consent = false` for STOP-type keywords and `consent = true` for
     START-type keywords, with `keyword` (upper-cased) and `occurred_at`
-    (received). Never update or delete rows to change state.
+    (received). Never update or delete rows to change state. A check
+    constraint enforces the families: STOP, STOPALL, UNSUBSCRIBE, CANCEL,
+    END, QUIT, REVOKE, OPTOUT with `consent = false`; START, YES, UNSTOP
+    with `consent = true`. HELP and anything else is rejected. These match
+    the ticket desk's `CARRIER_KEYWORDS`; change both together.
 - "Opted out now" is `select public.sms_is_opted_out('+1...')` (service role
   RPC). Only `sms_keyword` rows decide it: the number is opted out when its
   latest keyword row is a STOP. Once a number texts STOP, only a later START
   clears it; a checked web form never does (it opts a number in only when
   there is no outstanding STOP), and an unchecked form never changes
   anything. Ties on `occurred_at` go to STOP, then the later `created_at`,
-  then `id`. With no keyword rows the number is not opted out. When a
-  checked form arrives for a STOPped number, `/sms` tells the visitor to text
-  START to the Business number. The ticket desk should use this function and
-  these rows instead of a separate opt-out table.
+  then `id`. With no keyword rows the number is not opted out. The ticket
+  desk should use this function and these rows instead of a separate
+  opt-out table.
 - Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use
   `sg docker -c '...'` if needed) starts a throwaway Postgres 16 with stub
   Supabase roles, applies the migration, and runs

@@ -7,11 +7,11 @@ import { SMS_BUSINESS_NUMBER } from "./contact";
  * "please reload" message. Change the wording only together with a new
  * version string.
  */
-export const SMS_CONSENT_VERSION = "sms-consent-v1-2026-12-02";
+export const SMS_CONSENT_VERSION = "sms-consent-v2-2026-12-02";
 
 /** The checkbox label before its Terms and Privacy Policy links. */
 export const SMS_CONSENT_STATEMENT =
-  "I agree to receive customer care text messages from KYGR Solutions LLC at the mobile number provided, about my support requests and project updates. Message frequency varies. Message & data rates may apply. Reply HELP for help, STOP to opt out. Consent is not a condition of purchase.";
+  "I agree to receive customer care text messages from Kyle at KYGR Solutions LLC at the mobile number provided, about my support requests and project updates. Message frequency varies. Message & data rates may apply. Reply HELP for help, STOP to opt out. Consent is not a condition of purchase.";
 
 /** The full checkbox label exactly as rendered, links included. */
 export const SMS_CONSENT_TEXT = `${SMS_CONSENT_STATEMENT} Terms · Privacy Policy`;
@@ -33,31 +33,33 @@ export function resolveSmsConsentText(version: unknown): string | null {
     : null;
 }
 
-export const SMS_OPTED_IN_MESSAGE = `Thanks, I got your info and you're set. Save ${SMS_BUSINESS_NUMBER} in your contacts as KYGR Solutions.`;
-export const SMS_NOT_OPTED_IN_MESSAGE =
+/**
+ * Every checked submission gets this same message. It never says whether the
+ * number texted STOP before: the submitter isn't verified, so that stays
+ * server-side (Kyle's email has it).
+ */
+export const SMS_CHECKED_MESSAGE = `Thanks, I got your info. If you ever texted STOP to ${SMS_BUSINESS_NUMBER}, text START to that number to turn texts back on.`;
+export const SMS_UNCHECKED_MESSAGE =
   "Thanks, I got your info. You haven't opted in to text messages.";
-/** A checked form for a number whose latest keyword text was STOP. */
-export const SMS_STOPPED_MESSAGE = `Thanks, I got your info. This number texted STOP earlier, so I won't text it until you text START to ${SMS_BUSINESS_NUMBER}.`;
 export const SMS_STALE_CONSENT_MESSAGE =
   "This page has changed since you opened it. Please reload it and submit again.";
 
 /**
  * Outcomes of an /sms submission. The no-JavaScript post redirects to
- * /sms?status=<one of these>.
+ * /sms?status=<one of these>. "checked" and "unchecked" echo only the box the
+ * visitor submitted, never the number's effective opt-in status.
  */
 export type SmsFormStatus =
-  | "opted-in"
-  | "not-opted-in"
-  | "stopped"
+  | "checked"
+  | "unchecked"
   | "stale"
   | "invalid"
   | "rate-limited"
   | "error";
 
 export const SMS_FORM_STATUSES: readonly SmsFormStatus[] = [
-  "opted-in",
-  "not-opted-in",
-  "stopped",
+  "checked",
+  "unchecked",
   "stale",
   "invalid",
   "rate-limited",

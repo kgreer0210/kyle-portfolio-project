@@ -2,6 +2,7 @@ import { createAdminSupabaseClient } from "@/lib/supabase";
 import {
   createSupabaseRateLimiter,
   ephemeralRateLimitSecret,
+  safeErrorCode,
   withFallback,
   type RateLimiter,
 } from "@/lib/rateLimit";
@@ -42,7 +43,8 @@ export function getSharedRateLimiter(
       (error) =>
         console.error(
           `[${logTag}] Rate limit store failed; using per-instance limits:`,
-          error instanceof Error ? error.message : "unknown error",
+          // A safe code only: provider messages can carry request data.
+          safeErrorCode(error),
         ),
     ),
     hashSecret: secret,

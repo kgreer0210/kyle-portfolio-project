@@ -7,8 +7,12 @@
 --   flag, the exact checkbox text and its version, when it was submitted, IP,
 --   user agent, and page URL.
 -- * method = 'sms_keyword': an opt-out or opt-in keyword texted to the
---   Business number (STOP, UNSUBSCRIBE, ... -> consent false; START, ... ->
---   consent true). The ticket desk writes these.
+--   Business number, stored upper-cased. The keyword family must agree with
+--   consent, and anything else (HELP, INFO, free text) is rejected:
+--     STOP, STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT, REVOKE, OPTOUT -> consent false
+--     START, YES, UNSTOP                                         -> consent true
+--   These are the ticket desk's lists (src/lib/ticketDesk/rules.ts,
+--   CARRIER_KEYWORDS); keep the two in step. The ticket desk writes these.
 --
 -- Rows are never updated or deleted, so the history is the proof. Even the
 -- service role can only select and insert.
@@ -43,14 +47,23 @@ create table if not exists public.sms_consents (
   user_agent text,
   page_url text,
   -- sms_keyword only: the keyword as received, upper-cased (e.g. STOP).
-  keyword text check (keyword is null or char_length(keyword) between 1 and 32),
+  keyword text,
   created_at timestamptz not null default timezone('utc', now()),
   constraint sms_consents_web_form_proof check (
     method <> 'web_form'
     or (name is not null and consent_text is not null and consent_version is not null)
   ),
-  constraint sms_consents_keyword_present check (
-    method <> 'sms_keyword' or keyword is not null
+  -- Keyword rows: a known STOP- or START-family keyword whose family matches
+  -- consent. Web form rows carry no keyword.
+  constraint sms_consents_keyword_matches_consent check (
+    case method
+      when 'sms_keyword' then coalesce(
+        (consent = false and keyword in
+          ('STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT', 'REVOKE', 'OPTOUT'))
+        or (consent = true and keyword in ('START', 'YES', 'UNSTOP')),
+        false)
+      else keyword is null
+    end
   )
 );
 

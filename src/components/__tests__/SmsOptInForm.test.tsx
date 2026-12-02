@@ -24,7 +24,7 @@ function sentBody() {
 describe("SmsOptInForm", () => {
   it("submits with the consent box left unchecked", async () => {
     vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ status: "not-opted-in" }) });
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ status: "unchecked" }) });
     render(<SmsOptInForm />);
 
     const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
@@ -44,12 +44,13 @@ describe("SmsOptInForm", () => {
       consent: false,
       consentVersion: SMS_CONSENT_VERSION,
     });
-    expect(sentBody().pageUrl).toMatch(/^http/);
+    // The server owns the stored page URL; the form doesn't send one.
+    expect(sentBody()).not.toHaveProperty("pageUrl");
   });
 
-  it("sends consent true when the box is checked", async () => {
+  it("sends consent true when the box is checked and shows the one checked message", async () => {
     vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ status: "opted-in" }) });
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ status: "checked" }) });
     render(<SmsOptInForm />);
 
     fill("Pat Client", "4785550123");
@@ -58,26 +59,10 @@ describe("SmsOptInForm", () => {
 
     expect(
       await screen.findByText(
-        "Thanks, I got your info and you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
+        "Thanks, I got your info. If you ever texted STOP to (478) 777-5799, text START to that number to turn texts back on.",
       ),
     ).toBeTruthy();
     expect(sentBody().consent).toBe(true);
-  });
-
-  it("tells a visitor whose number texted STOP to text START", async () => {
-    vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ status: "stopped" }) });
-    render(<SmsOptInForm />);
-
-    fill("Pat Client", "4785550123");
-    fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-
-    expect(
-      await screen.findByText(
-        "Thanks, I got your info. This number texted STOP earlier, so I won't text it until you text START to (478) 777-5799.",
-      ),
-    ).toBeTruthy();
   });
 
   it("asks for a reload when the server says the consent wording is stale", async () => {

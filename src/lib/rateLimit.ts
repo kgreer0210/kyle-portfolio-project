@@ -193,6 +193,40 @@ interface RateLimitRow {
   retry_after_seconds: number;
 }
 
+/**
+ * A rate-limit store failure. It carries only a short code (the PostgREST or
+ * Postgres error code), never the provider's message, which can echo keys,
+ * hosts, or other request data.
+ */
+export class RateLimitStoreError extends Error {
+  readonly code: string;
+
+  constructor(code: unknown) {
+    const safe = safeCode(code);
+    super(`chat_rate_limit_hit failed (${safe})`);
+    this.name = "RateLimitStoreError";
+    this.code = safe;
+  }
+}
+
+const SAFE_CODE = /^[A-Za-z0-9_-]{1,32}$/;
+
+function safeCode(value: unknown): string {
+  return typeof value === "string" && SAFE_CODE.test(value) ? value : "unknown";
+}
+
+/**
+ * A loggable identifier for a rate-limit failure: the error's class name and,
+ * for a store error, its code. Never an error message.
+ */
+export function safeErrorCode(error: unknown): string {
+  if (error instanceof RateLimitStoreError) return `${error.name} ${error.code}`;
+  if (error instanceof Error) {
+    return SAFE_CODE.test(error.name) ? error.name : "Error";
+  }
+  return "unknown";
+}
+
 /** Limiter backed by the atomic `chat_rate_limit_hit` Postgres function. */
 export function createSupabaseRateLimiter(client: SupabaseClient): RateLimiter {
   return {
@@ -204,11 +238,11 @@ export function createSupabaseRateLimiter(client: SupabaseClient): RateLimiter {
           window_seconds: check.windowSeconds,
         })),
       });
-      if (error) throw new Error(`chat_rate_limit_hit failed: ${error.message}`);
+      if (error) throw new RateLimitStoreError(error.code);
 
       const rows = (data ?? []) as RateLimitRow[];
       if (rows.length !== checks.length) {
-        throw new Error("chat_rate_limit_hit returned an unexpected row count");
+        throw new RateLimitStoreError("row_count");
       }
       return [...rows]
         .sort((a, b) => a.ord - b.ord)

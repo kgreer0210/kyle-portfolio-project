@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSmsConsentRecord,
-  cleanPageUrl,
+  smsPageUrlFor,
   normalizeUsMobileNumber,
   parseSmsConsentInput,
 } from "../smsConsent";
@@ -66,15 +66,25 @@ describe("parseSmsConsentInput", () => {
   });
 });
 
-describe("cleanPageUrl", () => {
-  it("keeps absolute http(s) URLs only", () => {
-    expect(cleanPageUrl("https://www.kygrsolutions.com/sms")).toBe(
+describe("smsPageUrlFor", () => {
+  it("uses the production /sms page on the production hosts", () => {
+    expect(smsPageUrlFor("https://www.kygrsolutions.com/api/sms-consent")).toBe(
       "https://www.kygrsolutions.com/sms",
     );
-    expect(cleanPageUrl("javascript:alert(1)")).toBeNull();
-    expect(cleanPageUrl("/sms")).toBeNull();
-    expect(cleanPageUrl(42)).toBeNull();
-    expect(cleanPageUrl(`https://x.com/${"a".repeat(2100)}`)).toBeNull();
+    expect(smsPageUrlFor("https://kygrsolutions.com/api/sms-consent?x=1")).toBe(
+      "https://www.kygrsolutions.com/sms",
+    );
+  });
+
+  it("uses a preview's own origin, without credentials, query, or fragment", () => {
+    expect(
+      smsPageUrlFor("https://user:secret@kygr-git-x.vercel.app:8443/api/sms-consent?token=a#frag"),
+    ).toBe("https://kygr-git-x.vercel.app:8443/sms");
+  });
+
+  it("falls back to the production page for anything unparseable", () => {
+    expect(smsPageUrlFor("not a url")).toBe("https://www.kygrsolutions.com/sms");
+    expect(smsPageUrlFor("ftp://example.com/x")).toBe("https://www.kygrsolutions.com/sms");
   });
 });
 
@@ -105,9 +115,9 @@ describe("buildSmsConsentRecord", () => {
 
   it("stores the checkbox label verbatim", () => {
     expect(SMS_CONSENT_TEXT).toBe(
-      "I agree to receive customer care text messages from KYGR Solutions LLC at the mobile number provided, about my support requests and project updates. Message frequency varies. Message & data rates may apply. Reply HELP for help, STOP to opt out. Consent is not a condition of purchase. Terms · Privacy Policy",
+      "I agree to receive customer care text messages from Kyle at KYGR Solutions LLC at the mobile number provided, about my support requests and project updates. Message frequency varies. Message & data rates may apply. Reply HELP for help, STOP to opt out. Consent is not a condition of purchase. Terms · Privacy Policy",
     );
-    expect(SMS_CONSENT_VERSION).toBe("sms-consent-v1-2026-12-02");
+    expect(SMS_CONSENT_VERSION).toBe("sms-consent-v2-2026-12-02");
   });
 });
 

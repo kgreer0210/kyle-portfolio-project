@@ -72,7 +72,6 @@ function formRequest(
     },
     body: new URLSearchParams({
       consentVersion: SMS_CONSENT_VERSION,
-      pageUrl: `${SITE}/sms`,
       ...fields,
     }).toString(),
   });
@@ -101,7 +100,6 @@ describe("POST /api/sms-consent", () => {
         {
           name: "Pat Client",
           phone: "(478) 555-0123",
-          pageUrl: `${SITE}/sms`,
         },
         { ip: "198.51.100.7" },
       ),
@@ -109,7 +107,7 @@ describe("POST /api/sms-consent", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
-      status: "not-opted-in",
+      status: "unchecked",
       consent: false,
       message: "Thanks, I got your info. You haven't opted in to text messages.",
     });
@@ -131,51 +129,85 @@ describe("POST /api/sms-consent", () => {
     // An unchecked form never changes opt-out status, so there's nothing to check.
     expect(db.rpcCalls).toEqual([]);
     expect(sendSmsConsentEmail).toHaveBeenCalledWith(
-      expect.objectContaining({ phoneE164: "+14785550123", consent: false }),
+      expect.objectContaining({
+        phoneE164: "+14785550123",
+        consent: false,
+        effectiveStatus: "not-checked",
+        consentText: SMS_CONSENT_TEXT,
+        consentVersion: SMS_CONSENT_VERSION,
+      }),
     );
   });
+
+  const CHECKED_MESSAGE =
+    "Thanks, I got your info. If you ever texted STOP to (478) 777-5799, text START to that number to turn texts back on.";
 
   it("stores consent true when the box is checked and the number has no STOP", async () => {
     const response = await POST(
       jsonRequest({ name: "Pat", phone: "4785550123", consent: true }),
     );
     expect(await response.json()).toEqual({
-      status: "opted-in",
+      status: "checked",
       consent: true,
-      message:
-        "Thanks, I got your info and you're set. Save (478) 777-5799 in your contacts as KYGR Solutions.",
+      message: CHECKED_MESSAGE,
     });
     expect(db.inserts[0].row.consent).toBe(true);
     expect(db.rpcCalls).toEqual([
       { fn: "sms_is_opted_out", args: { p_phone_e164: "+14785550123" } },
     ]);
+    expect(sendSmsConsentEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ consent: true, effectiveStatus: "opted-in" }),
+    );
   });
 
-  it("tells a checked visitor to text START when the number is opted out by STOP", async () => {
-    db.optedOut = true;
-    const response = await POST(
+  it("gives a STOPped number the same response; only Kyle's email says it's still opted out", async () => {
+    const clear = await POST(
       jsonRequest({ name: "Pat", phone: "4785550123", consent: true }),
     );
-    const body = await response.json();
-    expect(body.status).toBe("stopped");
-    expect(body.message).toBe(
-      "Thanks, I got your info. This number texted STOP earlier, so I won't text it until you text START to (478) 777-5799.",
+    db.optedOut = true;
+    const stopped = await POST(
+      jsonRequest({ name: "Pat", phone: "4785550123", consent: true }),
     );
+    expect(stopped.status).toBe(clear.status);
+    expect(await stopped.json()).toEqual(await clear.json());
     // The checked row is still stored as proof; it just doesn't clear the STOP.
-    expect(db.inserts[0].row.consent).toBe(true);
-    expect(sendSmsConsentEmail).toHaveBeenCalledWith(
-      expect.objectContaining({ consent: true, optedOutByKeyword: true }),
+    expect(db.inserts[1].row.consent).toBe(true);
+    expect(sendSmsConsentEmail).toHaveBeenLastCalledWith(
+      expect.objectContaining({ consent: true, effectiveStatus: "stopped" }),
     );
   });
 
-  it("falls back to the normal message when the opt-out check fails", async () => {
+  it("gives the same response and tells Kyle the status is unknown when the STOP lookup fails", async () => {
     db.rpcFail = true;
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const response = await POST(
       jsonRequest({ name: "Pat", phone: "4785550123", consent: true }),
     );
-    expect((await response.json()).status).toBe("opted-in");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      status: "checked",
+      consent: true,
+      message: CHECKED_MESSAGE,
+    });
+    expect(db.inserts).toHaveLength(1);
     expect(error).toHaveBeenCalledWith("[sms-consent] Opt-out check failed:", "42883");
+    expect(sendSmsConsentEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ consent: true, effectiveStatus: "unknown" }),
+    );
+  });
+
+  it("stores the server-owned page URL, never the submitted one or the Referer", async () => {
+    await POST(
+      jsonRequest(
+        {
+          name: "Pat",
+          phone: "4785550123",
+          pageUrl: "https://user:pw@evil.example/sms?token=x#y",
+        },
+        { headers: { referer: `${SITE}/sms?utm_source=x#frag` } },
+      ),
+    );
+    expect(db.inserts[0].row.page_url).toBe(`${SITE}/sms`);
   });
 
   it("stores the server's text for the submitted version, not text the browser sends", async () => {
@@ -341,7 +373,7 @@ describe("POST /api/sms-consent", () => {
   it("handles a plain form post without JavaScript and redirects back to /sms", async () => {
     const unchecked = await POST(formRequest({ name: "Pat", phone: "478-555-0123" }));
     expect(unchecked.status).toBe(303);
-    expect(unchecked.headers.get("location")).toBe(`${SITE}/sms?status=not-opted-in`);
+    expect(unchecked.headers.get("location")).toBe(`${SITE}/sms?status=unchecked`);
     expect(db.inserts[0].row).toMatchObject({
       consent: false,
       consent_version: SMS_CONSENT_VERSION,
@@ -352,14 +384,15 @@ describe("POST /api/sms-consent", () => {
     const checked = await POST(
       formRequest({ name: "Pat", phone: "478-555-0123", consent: "yes" }),
     );
-    expect(checked.headers.get("location")).toBe(`${SITE}/sms?status=opted-in`);
+    expect(checked.headers.get("location")).toBe(`${SITE}/sms?status=checked`);
     expect(db.inserts[1].row.consent).toBe(true);
 
+    // A STOPped number gets the very same redirect.
     db.optedOut = true;
     const stopped = await POST(
       formRequest({ name: "Pat", phone: "478-555-0123", consent: "yes" }),
     );
-    expect(stopped.headers.get("location")).toBe(`${SITE}/sms?status=stopped`);
+    expect(stopped.headers.get("location")).toBe(`${SITE}/sms?status=checked`);
 
     const stale = await POST(
       formRequest({ name: "Pat", phone: "478-555-0123", consentVersion: "old" }),
@@ -367,7 +400,7 @@ describe("POST /api/sms-consent", () => {
     expect(stale.headers.get("location")).toBe(`${SITE}/sms?status=stale`);
   });
 
-  it("never stores a null page URL", async () => {
+  it("stores a preview deployment's own /sms URL", async () => {
     const request = new NextRequest(
       "https://preview.example.vercel.app/api/sms-consent",
       {
