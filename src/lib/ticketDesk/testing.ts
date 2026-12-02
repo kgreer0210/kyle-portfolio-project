@@ -122,6 +122,17 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   // Stands in for tickets.updated_at: every write to a Ticket changes it.
   let revisionSeq = 0;
   const nextRevision = () => `rev-${(revisionSeq += 1)}`;
+  // Stands in for gen_random_uuid() on ticket_notion_tasks.reset_pending.
+  let resetSeq = 0;
+
+  /**
+   * A Done Ticket was reopened: in the same fake transaction, mark its
+   * Notion task's reset as pending, as the reopen functions do.
+   */
+  function markNotionResetPending(ticketId: string) {
+    const task = notionTasks.get(ticketId);
+    if (task) notionTasks.set(ticketId, { ...task, resetPending: `reset-${(resetSeq += 1)}` });
+  }
 
   function insertMessage(input: NewMessage): DeskMessage {
     messageSeq += 1;
@@ -288,6 +299,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       });
       const reopen = reopens ? statusAfterReply(ticket.status) : null;
       patchTicket(ticketId, { lastActivityAt: at, ...(reopen ?? {}) });
+      if (reopen && ticket.status === "done") markNotionResetPending(ticketId);
       return { messageId: message.id, duplicate: false, previousStatus: ticket.status, reopened: Boolean(reopen) };
     },
 
@@ -322,10 +334,13 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async listClientEmails(organizationId) {
       const organization = organizations.get(organizationId);
-      return dedupeEmails([
-        ...(organization?.memberEmails ?? []),
-        ...(organization?.primaryContactEmail ? [organization.primaryContactEmail] : []),
-      ]);
+      const portalMembers = dedupeEmails(organization?.memberEmails ?? []);
+      const members = new Set(portalMembers.map((email) => email.toLowerCase()));
+      const primary = organization?.primaryContactEmail?.trim();
+      return {
+        portalMembers,
+        directContacts: primary && !members.has(primary.toLowerCase()) ? [primary] : [],
+      };
     },
 
     async findContactByPhone(phoneE164): Promise<TextContact | null> {
@@ -398,6 +413,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         lastActivityAt: claim.receivedAt,
         ...(reopens ? { status: "open" as const, doneAt: null } : {}),
       });
+      if (ticket.status === "done") markNotionResetPending(ticketId);
       return { messageId: message.id, previousStatus: ticket.status };
     },
 
@@ -456,17 +472,21 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return task ? { ...task } : null;
     },
 
-    async saveTicketNotionTask({ ticketId, taskId, status }) {
+    async saveTicketNotionTask({ ticketId, taskId }) {
       // Mirrors the unique Ticket key: a Ticket has at most one task.
       if (notionTasks.has(ticketId)) throw new Error("Ticket already has a Notion task");
-      notionTasks.set(ticketId, { ticketId, taskId, status });
+      notionTasks.set(ticketId, { ticketId, taskId, status: "To do", resetPending: null });
     },
 
-    async setTicketNotionTaskStatus(ticketId, status, options) {
+    async finishNotionTaskReset(ticketId, resetPending) {
       const task = notionTasks.get(ticketId);
       if (!task) return false;
-      if (options?.expectedStatus && task.status !== options.expectedStatus) return false;
-      notionTasks.set(ticketId, { ...task, status });
+      const matches =
+        resetPending === null
+          ? task.resetPending === null && task.status === "Done"
+          : task.resetPending === resetPending;
+      if (!matches) return false;
+      notionTasks.set(ticketId, { ...task, status: "To do", resetPending: null });
       return true;
     },
 
@@ -474,6 +494,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       // One transaction, like desk_complete_ticket_from_notion.
       const ticket = tickets.get(ticketId);
       if (!ticket || ticket.revision !== expectedRevision || ticket.status === "done") return null;
+      // A reopen whose Notion reset is still pending: the task's Done is old.
+      if (notionTasks.get(ticketId)?.resetPending) return null;
       patchTicket(ticketId, { status: "done", doneAt: at, lastActivityAt: at });
       insertMessage({
         ticketId,
@@ -612,6 +634,36 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async recordRelayReply(claim, outcome) {
       return claimRelayInTransaction(claim, outcome) !== null;
+    },
+
+    async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {
+      // One transaction, like desk_ignore_unmatched_text_by_relay: the
+      // MessageSid is checked before anything is dismissed.
+      if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return "duplicate";
+      }
+      const entry = unmatchedTexts.find((text) => text.id === unmatchedTextId);
+      const result = !entry ? "not_found" : entry.outcome === "assigned" ? "already_assigned" : "ignored";
+      const before = entry ? { ...entry } : null;
+      if (entry?.outcome === "pending") {
+        Object.assign(entry, { outcome: "ignored", resolvedAt: at });
+      }
+      try {
+        // With `interruptNextIntake`, this fails after the dismissal: the
+        // whole transaction rolls back.
+        claimRelayInTransaction(claim, {
+          outcome: result === "ignored" ? "ignored" : "rejected",
+          reason:
+            result === "not_found" ? "unmatched_text" : result === "already_assigned" ? "already_assigned" : null,
+          ticketId: null,
+          messageId: null,
+          unmatchedTextId: entry ? unmatchedTextId : null,
+        });
+      } catch (error) {
+        if (entry && before) Object.assign(entry, before);
+        throw error;
+      }
+      return result;
     },
 
     async recordUnmatchedText(input) {

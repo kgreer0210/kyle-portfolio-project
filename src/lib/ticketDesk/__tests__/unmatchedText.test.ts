@@ -305,14 +305,16 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.sms.sent).toHaveLength(textsBefore);
   });
 
-  it("logs IGNORE once when the log write is interrupted and the webhook replayed", async () => {
+  it("logs IGNORE once when it is interrupted after the dismissal and the webhook replayed", async () => {
     const world = setup();
     const unmatched = await receiveUnmatched(world, "Buy cheap followers");
     const reply = kyleText("IGNORE");
 
+    // The dismissal and the log row are one transaction: both roll back.
     world.store.interruptNextIntake = true;
     await expect(world.desk.receiveRelayReply(reply)).rejects.toThrow();
     expect(world.store.relayReplies).toEqual([]);
+    expect(world.store.unmatchedTexts[0].outcome).toBe("pending");
 
     const retry = await world.desk.receiveRelayReply(reply);
     const again = await world.desk.receiveRelayReply(reply);
@@ -323,6 +325,54 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.store.relayReplies).toEqual([
       expect.objectContaining({ outcome: "ignored", unmatchedTextId: unmatched.id }),
     ]);
+  });
+
+  it("a replayed IGNORE dismisses nothing after a newer [unknown] alert arrived", async () => {
+    const world = setup();
+    const first = await receiveUnmatched(world, "Buy cheap followers");
+    const reply = kyleText("IGNORE");
+    expect(await world.desk.receiveRelayReply(reply)).toEqual({
+      status: "ignored",
+      unmatchedTextId: first.id,
+    });
+
+    // A new stranger texts, so the latest alert is now about them.
+    const second = await receiveUnmatched(world, "Is this Kyle?", "+14785550998");
+    const textsBefore = world.sms.sent.length;
+
+    // Twilio retries Kyle's IGNORE: it is routed to the newer alert, but
+    // its MessageSid is checked before anything is dismissed.
+    const replay = await world.desk.receiveRelayReply(reply);
+
+    expect(replay).toEqual({ status: "duplicate" });
+    expect(world.store.unmatchedTexts.find((entry) => entry.id === second.id)?.outcome).toBe("pending");
+    expect(world.store.relayReplies).toEqual([
+      expect.objectContaining({ outcome: "ignored", unmatchedTextId: first.id }),
+    ]);
+    expect(world.sms.sent).toHaveLength(textsBefore);
+  });
+
+  it("rejects IGNORE once for a text Kyle already assigned, and changes nothing", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "Need a quote");
+    const assigned = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    if (assigned.status !== "assigned") throw new Error(assigned.status);
+    const reply = kyleText("IGNORE");
+
+    const first = await world.desk.receiveRelayReply(reply);
+    const replay = await world.desk.receiveRelayReply(reply);
+
+    expect(first).toEqual({ status: "rejected", reason: "already_assigned" });
+    expect(replay).toEqual({ status: "duplicate" });
+    expect(world.store.unmatchedTexts[0].outcome).toBe("assigned");
+    expect(world.store.relayReplies).toEqual([
+      expect.objectContaining({ outcome: "rejected", reason: "already_assigned", unmatchedTextId: unmatched.id }),
+    ]);
+    expect(alertsToKyle(world.sms).filter((body) => body.startsWith("Not ignored"))).toHaveLength(1);
   });
 
   it("rejects any other reply to an [unknown] alert, so nothing reaches the stranger", async () => {

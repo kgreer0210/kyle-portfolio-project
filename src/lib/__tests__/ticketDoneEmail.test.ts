@@ -9,9 +9,21 @@ vi.mock("resend", () => ({
 }));
 vi.mock("@/lib/supabase", () => ({ createAdminSupabaseClient: vi.fn() }));
 
-import { sendTicketDoneEmail } from "@/lib/crm-notifications";
+import { createAdminSupabaseClient } from "@/lib/supabase";
+import {
+  listClientContactEmails,
+  sendTicketDoneEmail,
+  sendTicketReplyEmail,
+} from "@/lib/crm-notifications";
 
-const done = { to: ["jane@acme.com"], ticketId: "ticket-1", title: "Swap the hero image" };
+const done = {
+  to: ["jane@acme.com"],
+  audience: "portal" as const,
+  ticketId: "ticket-1",
+  title: "Swap the hero image",
+};
+const reply = { ...done, body: "Swapped it." };
+const directContact = "To reply, text me at (478) 777-5799 or email me at kylegreer@kygrsolutions.com.";
 
 function lastEmail() {
   const calls = send.mock.calls as unknown as Array<[{ html: string; text: string; replyTo?: string }]>;
@@ -54,6 +66,52 @@ describe("Done email", () => {
   });
 });
 
+describe("emails to a contact with no portal account", () => {
+  beforeEach(() => {
+    vi.stubEnv("RESEND_API_KEY", "re_test");
+    // Inbound email on: portal members would be invited to reply.
+    vi.stubEnv("INBOUND_REPLY_DOMAIN", "reply.example.com");
+    vi.stubEnv("INBOUND_REPLY_SECRET", "secret");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    send.mockClear();
+  });
+
+  it("sends the Done notice with no reply address or reply invitation, and how to reach Kyle", async () => {
+    await sendTicketDoneEmail({ ...done, audience: "direct" });
+
+    const email = lastEmail();
+    expect(email.replyTo).toBeUndefined();
+    for (const body of [email.html, email.text]) {
+      expect(body).not.toMatch(/reply to this email|reply directly|portal/i);
+      expect(body).toContain("(478) 777-5799");
+      expect(body).toContain("kylegreer@kygrsolutions.com");
+    }
+  });
+
+  it("sends a reply with no reply address or reply invitation, and how to reach Kyle", async () => {
+    await sendTicketReplyEmail({ ...reply, audience: "direct" });
+
+    const email = lastEmail();
+    expect(email.replyTo).toBeUndefined();
+    for (const body of [email.html, email.text]) {
+      expect(body).not.toMatch(/reply to this email|reply directly|portal/i);
+      expect(body).toContain("Swapped it.");
+    }
+    expect(email.text).toContain(directContact);
+  });
+
+  it("keeps the signed reply address and invitation for portal members", async () => {
+    await sendTicketReplyEmail(reply);
+
+    const email = lastEmail();
+    expect(email.replyTo).toBeTruthy();
+    expect(email.text).toContain("You can reply directly to this email");
+    expect(email.text).not.toContain(directContact);
+  });
+});
+
 describe("ticket email diagnostics", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -87,5 +145,52 @@ describe("ticket email diagnostics", () => {
 
     expect(JSON.stringify(warn.mock.calls)).not.toContain("478-555-0101");
     expect(warn.mock.calls[0][1]).toEqual({ operation: "ticket_done" });
+  });
+});
+
+describe("client email recipients", () => {
+  function mockDatabase(
+    members: Array<{ email: string; status: string }>,
+    primaryContactEmail: string | null,
+  ) {
+    const query = (result: unknown) => {
+      const chain = {
+        select: () => chain,
+        eq: () => chain,
+        maybeSingle: async () => result,
+        then: (resolve: (value: unknown) => unknown) => Promise.resolve(result).then(resolve),
+      };
+      return chain;
+    };
+    vi.mocked(createAdminSupabaseClient).mockReturnValue({
+      from: (table: string) =>
+        table === "organization_members"
+          ? query({ data: members.map((profiles) => ({ profiles })), error: null })
+          : query({ data: { primary_contact_email: primaryContactEmail }, error: null }),
+    } as never);
+  }
+
+  it("lists active portal members apart from contacts who can't reply by email", async () => {
+    mockDatabase(
+      [
+        { email: "jane@acme.com", status: "active" },
+        { email: "former@acme.com", status: "disabled" },
+      ],
+      "owner@acme.com",
+    );
+
+    expect(await listClientContactEmails("org-1")).toEqual({
+      portalMembers: ["jane@acme.com"],
+      directContacts: ["former@acme.com", "owner@acme.com"],
+    });
+  });
+
+  it("treats a primary contact that is a member's address as that member, ignoring case", async () => {
+    mockDatabase([{ email: "jane@acme.com", status: "active" }], "Jane@Acme.com");
+
+    expect(await listClientContactEmails("org-1")).toEqual({
+      portalMembers: ["jane@acme.com"],
+      directContacts: [],
+    });
   });
 });

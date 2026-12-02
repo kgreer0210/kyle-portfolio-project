@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Resend } from "resend";
 import { getInboundConfig } from "@/lib/inboundEmail";
-import { handleInboundEmail, type InboundDeps } from "@/lib/inboundReply";
+import { handleInboundEmail, inboundWebhookAnswer, type InboundDeps } from "@/lib/inboundReply";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import type { ProfileRole } from "@/types/crm";
 import { errorSummary } from "@/lib/safeError";
 
 export const runtime = "nodejs";
+
 export const maxDuration = 60;
 
 /**
@@ -106,20 +107,21 @@ export async function POST(request: NextRequest) {
         channel: "email" as const,
         externalMessageId,
       };
-      const result =
-        author.role === "admin"
-          ? await desk.recordKyleReply({ ...reply, visibility: "public" })
-          : await desk.recordClientReply(reply);
-      return { duplicate: result.status === "duplicate" };
+      return author.role === "admin"
+        ? desk.recordKyleReply({ ...reply, visibility: "public" })
+        : desk.recordClientReply(reply);
     },
   };
 
   try {
     const outcome = await handleInboundEmail(event.data, config, deps);
-    if (outcome.status === "ignored") {
-      console.warn("Inbound email ignored:", outcome.reason, { emailId: event.data.email_id });
+    const answer = inboundWebhookAnswer(outcome);
+    if (answer.warning) {
+      console.warn("[inbound-email] reply not fully saved:", answer.warning, {
+        emailId: event.data.email_id,
+      });
     }
-    return NextResponse.json({ ok: true, ...outcome });
+    return NextResponse.json(answer.body, { status: answer.status });
   } catch (error) {
     // Non-2xx lets Resend retry transient failures; duplicates are caught by
     // the unique external_message_id index.

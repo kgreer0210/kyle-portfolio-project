@@ -49,6 +49,7 @@ describe("ticket desk: Notion task for a new Ticket", () => {
       ticketId: ticket.id,
       taskId,
       status: "To do",
+      resetPending: null,
     });
   });
 });
@@ -329,6 +330,113 @@ describe("ticket desk: client message on a Done Ticket", () => {
 
     expect(store.tickets.get(ticket.id)?.status).toBe("done");
     expect(mailer.sentOf("done")).toHaveLength(2);
+  });
+});
+
+/**
+ * Kyle closed the Ticket in the admin, so the desk's task marker is still
+ * To do, and he also ticked the task Done in Notion.
+ */
+async function closedInAdminAndNotion() {
+  const world = await ticketWithTask();
+  await world.desk.setTicketState({ ticketId: world.ticket.id, status: "done", actorId: "admin-1" });
+  world.notion.setStatusInNotion(world.taskId, "Done");
+  expect(world.store.notionTasks.get(world.ticket.id)?.status).toBe("To do");
+  return world;
+}
+
+describe("ticket desk: a Notion sync between a client's reopen and its Notion reset", () => {
+  it("doesn't close a reopened Ticket again while its reply's attachments upload", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await closedInAdminAndNotion();
+    // The sync runs after the reply commits, before the follow-up resets Notion.
+    const attach = store.attachFiles.bind(store);
+    let synced = false;
+    store.attachFiles = async (input) => {
+      expect(store.notionTasks.get(ticket.id)?.resetPending).not.toBeNull();
+      await desk.syncNotionTasks();
+      synced = true;
+      await attach(input);
+    };
+
+    const reply = await desk.recordClientReply({
+      ...clientReply(ticket.id),
+      files: [new File(["x"], "shot.png", { type: "image/png" })],
+    });
+
+    expect(synced).toBe(true);
+    expect(reply).toMatchObject({ status: "posted", attachmentsFailed: false });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    // Only Kyle's own Done sent a notice.
+    expect(mailer.sentOf("done")).toHaveLength(1);
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "To do", resetPending: null });
+
+    // Kyle's real completion later still finishes it.
+    notion.setStatusInNotion(taskId, "Done");
+    await desk.syncNotionTasks();
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(mailer.sentOf("done")).toHaveLength(2);
+  });
+
+  it("doesn't close a Ticket a client text reopened before its Notion reset", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await closedInAdminAndNotion();
+    const janePhone = "+14785550101";
+    store.addContactPhone({ organizationId: "org-1", contactName: "Jane Doe", phoneE164: janePhone });
+    // A text joins the Ticket (Kyle's Done was just now).
+    const append = store.appendClientText.bind(store);
+    store.appendClientText = async (input) => {
+      const appended = await append(input);
+      await desk.syncNotionTasks();
+      return appended;
+    };
+
+    const joined = await desk.receiveClientText({
+      from: janePhone,
+      body: "It's still broken",
+      providerMessageId: "SMgap1",
+      mediaCount: 0,
+    });
+
+    expect(joined).toMatchObject({ status: "joined", ticket: { id: ticket.id } });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(mailer.sentOf("done")).toHaveLength(1);
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(store.notionTasks.get(ticket.id)?.resetPending).toBeNull();
+  });
+
+  it("keeps the reset pending when Notion fails, and the next sync resets instead of closing", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await closedInAdminAndNotion();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    notion.failing = true;
+    await desk.recordClientReply(clientReply(ticket.id));
+    notion.failing = false;
+
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(store.notionTasks.get(ticket.id)?.resetPending).not.toBeNull();
+
+    const result = await desk.syncNotionTasks();
+
+    expect(result).toMatchObject({ done: 0, reopened: 1 });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(mailer.sentOf("done")).toHaveLength(1);
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(store.notionTasks.get(ticket.id)?.resetPending).toBeNull();
+  });
+
+  it("never clears a newer reopen's pending reset", async () => {
+    const { desk, store, ticket } = await closedInAdminAndNotion();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await desk.recordClientReply(clientReply(ticket.id));
+    const stale = "reset-stale";
+
+    // Another reopen marks a new reset while an older reset finishes.
+    store.notionTasks.set(ticket.id, { ...store.notionTasks.get(ticket.id)!, resetPending: "reset-newer" });
+
+    expect(await store.finishNotionTaskReset(ticket.id, stale)).toBe(false);
+    expect(store.notionTasks.get(ticket.id)?.resetPending).toBe("reset-newer");
+    expect(await store.finishNotionTaskReset(ticket.id, "reset-newer")).toBe(true);
+    expect(store.notionTasks.get(ticket.id)?.resetPending).toBeNull();
   });
 });
 

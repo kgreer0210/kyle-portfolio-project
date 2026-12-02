@@ -39,6 +39,15 @@ create table if not exists public.ticket_notion_tasks (
   -- The Status the desk last saw or set in Notion. 'Done' on an unfinished
   -- Ticket means a reopen still has to set the task back to 'To do'.
   notion_status text not null default 'To do' check (notion_status in ('To do', 'Done')),
+  -- Non-null while a client's reopen still has to set the task back to
+  -- 'To do' in Notion. The reopen writes it in the same transaction as the
+  -- Ticket's reopen (desk_post_ticket_reply, desk_append_client_text), so
+  -- the Notion poll never reads a reopened Ticket next to the task's old
+  -- Done and finishes it again. The value identifies that reopen: the
+  -- desk clears it only if it is unchanged, so a newer reopen's marker
+  -- survives. While it is set the poll resets the task instead of
+  -- completing the Ticket.
+  reset_pending uuid,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   constraint ticket_notion_tasks_notion_task_id_key unique (notion_task_id)
@@ -70,7 +79,9 @@ revoke all on table public.ticket_notion_tasks from anon, authenticated;
 -- Ticket's state at write time. So a Done set by the Notion sync just
 -- before the reply is reopened (and previous_status = 'done' tells the desk
 -- to set the Notion task back to To do), and a Done the sync tries after it
--- fails its updated_at fence. A repeated p_external_message_id (an email
+-- fails its updated_at fence. Reopening a Done Ticket also marks its
+-- Notion task's reset as pending (reset_pending) in the same transaction.
+-- A repeated p_external_message_id (an email
 -- retry) saves nothing and returns the existing message with duplicate.
 -- Returns no row when the Ticket doesn't exist.
 create or replace function public.desk_post_ticket_reply(
@@ -128,6 +139,15 @@ begin
       done_at = case when v_reopens then null else t.done_at end
   where t.id = p_ticket_id;
 
+  -- A Done Ticket reopened: its Notion task must go back to To do. Marked
+  -- here, with the reopen, so the poll can't finish the Ticket again from
+  -- the task's old Done before the desk resets it.
+  if v_reopens and v_status = 'done' then
+    update public.ticket_notion_tasks n
+    set reset_pending = gen_random_uuid()
+    where n.ticket_id = p_ticket_id;
+  end if;
+
   return query select v_message_id, false, v_status, v_reopens;
 end;
 $$;
@@ -142,7 +162,8 @@ grant execute on function public.desk_post_ticket_reply(
 -- The Notion sync found a Ticket's task Done: set the Ticket to Done, add
 -- its status note, and record the task as Done (ticket_notion_tasks), in one
 -- transaction fenced on the Ticket's updated_at as the sync read it. A
--- Ticket that changed since (a client reply, say) is left alone: no row.
+-- Ticket that changed since (a client reply, say), or whose task still has
+-- a reset pending from a reopen, is left alone: no row.
 -- Because the task marker commits with the Done, a client reply that lands
 -- after it (while the Done notice is still going out) reopens the Ticket
 -- and sets the marker back to 'To do', and nothing from this run can
@@ -171,6 +192,14 @@ begin
     and t.updated_at = p_expected_revision
   for update;
   if not found or v_status = 'done' then
+    return;
+  end if;
+  -- A reopen whose Notion reset hasn't happened yet: the task's Done is
+  -- the old one, not Kyle finishing the work again.
+  if exists (
+    select 1 from public.ticket_notion_tasks n
+    where n.ticket_id = p_ticket_id and n.reset_pending is not null
+  ) then
     return;
   end if;
 

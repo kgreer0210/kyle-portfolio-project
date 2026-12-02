@@ -5,7 +5,9 @@ import {
   stripQuotedReply,
   type InboundConfig,
 } from "@/lib/inboundEmail";
+import type { ReplyResult } from "@/lib/ticketDesk/desk";
 import type { DeskTicket } from "@/lib/ticketDesk/ports";
+import { errorSummary } from "@/lib/safeError";
 import type { ProfileRole } from "@/types/crm";
 import {
   maxTicketAttachmentBytes,
@@ -48,11 +50,16 @@ export interface InboundDeps {
     body: string;
     files: File[];
     externalMessageId: string;
-  }): Promise<{ duplicate: boolean }>;
+  }): Promise<ReplyResult>;
 }
 
 export type InboundOutcome =
-  | { status: "posted"; ticketId: string; attachments: number }
+  /**
+   * The reply is on the Ticket. `attachments` counts the files saved with
+   * it: 0 when their upload failed after the reply committed
+   * (`attachmentsFailed`).
+   */
+  | { status: "posted"; ticketId: string; attachments: number; attachmentsFailed?: true }
   | { status: "duplicate"; ticketId: string }
   | {
       status: "ignored";
@@ -62,14 +69,18 @@ export type InboundOutcome =
         | "unknown_sender"
         | "sender_not_member"
         | "empty_body";
-    };
+    }
+  /** The desk refused the reply; nothing was saved. */
+  | { status: "rejected"; ticketId: string; reason: "invalid_attachments" };
 
 const MAX_BODY = 5000;
 
 /**
  * Decide whether an inbound email becomes a ticket reply, then post it.
- * Every rejection is "ignored" (HTTP 200 to the webhook) so the provider
- * doesn't retry mail that will never be accepted.
+ * Only `posted` and `duplicate` mean the reply is on the Ticket. Every
+ * other outcome ("ignored" before the desk, "rejected" by it) saved
+ * nothing and never will, so the route still answers 200 (with
+ * `ok: false`) and the provider doesn't retry it.
  */
 export async function handleInboundEmail(
   data: InboundEventData,
@@ -123,7 +134,8 @@ export async function handleInboundEmail(
     try {
       files.push(await deps.downloadAttachment(info));
     } catch (error) {
-      console.error("Inbound attachment download error:", error);
+      // Content-free: a download error can carry the signed URL or filename.
+      console.error("[inbound-email] attachment download failed", errorSummary(error));
     }
   }
 
@@ -135,7 +147,47 @@ export async function handleInboundEmail(
     externalMessageId: data.message_id,
   });
 
-  return result.duplicate
-    ? { status: "duplicate", ticketId }
-    : { status: "posted", ticketId, attachments: files.length };
+  switch (result.status) {
+    case "posted":
+      return result.attachmentsFailed
+        ? { status: "posted", ticketId, attachments: 0, attachmentsFailed: true }
+        : { status: "posted", ticketId, attachments: files.length };
+    case "duplicate":
+      return { status: "duplicate", ticketId };
+    case "not_found":
+      return { status: "ignored", reason: "ticket_not_found" };
+    case "invalid_attachments":
+      return { status: "rejected", ticketId, reason: "invalid_attachments" };
+  }
+}
+
+/**
+ * The webhook's answer for an outcome. Only a reply that is on the Ticket
+ * is `ok`. A refusal is permanent (a retry would be refused the same way),
+ * so it still answers 200 and Resend doesn't retry it; only a thrown error
+ * answers 500. `warning` is a content-free label for the route to log when
+ * the reply, or part of it, wasn't saved.
+ */
+export function inboundWebhookAnswer(outcome: InboundOutcome): {
+  status: 200;
+  body: InboundOutcome & { ok: boolean };
+  warning: string | null;
+} {
+  switch (outcome.status) {
+    case "posted":
+      return {
+        status: 200,
+        body: { ok: true, ...outcome },
+        warning: outcome.attachmentsFailed ? "attachments_failed" : null,
+      };
+    case "duplicate":
+      return { status: 200, body: { ok: true, ...outcome }, warning: null };
+    case "ignored":
+    case "rejected":
+      return {
+        status: 200,
+        body: { ok: false, ...outcome },
+        warning: `${outcome.status}:${outcome.reason}`,
+      };
+  }
 }

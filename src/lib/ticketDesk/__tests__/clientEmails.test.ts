@@ -54,7 +54,7 @@ describe("ticket desk: email fallback for a client with no portal members", () =
     });
 
     expect(world.mailer.sentOf("reply")).toEqual([
-      expect.objectContaining({ to: ["jane@acme.com"], body: "Swapped it" }),
+      expect.objectContaining({ to: ["jane@acme.com"], audience: "direct", body: "Swapped it" }),
     ]);
   });
 
@@ -67,7 +67,7 @@ describe("ticket desk: email fallback for a client with no portal members", () =
 
     expect(result).toMatchObject({ status: "relayed" });
     expect(world.mailer.sentOf("reply")).toEqual([
-      expect.objectContaining({ to: ["jane@acme.com"], body: "On it" }),
+      expect.objectContaining({ to: ["jane@acme.com"], audience: "direct", body: "On it" }),
     ]);
   });
 
@@ -80,7 +80,7 @@ describe("ticket desk: email fallback for a client with no portal members", () =
 
     expect(clientTexts(world)).toHaveLength(1); // only the acknowledgement
     expect(world.mailer.sentOf("done")).toEqual([
-      expect.objectContaining({ to: ["jane@acme.com"] }),
+      expect.objectContaining({ to: ["jane@acme.com"], audience: "direct" }),
     ]);
   });
 
@@ -90,8 +90,34 @@ describe("ticket desk: email fallback for a client with no portal members", () =
 
     await world.desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: kyle.id });
 
+    // The primary contact is a member's address: one portal email.
     expect(world.mailer.sentOf("done")).toEqual([
-      expect.objectContaining({ to: ["jane@acme.com", "bob@acme.com"] }),
+      expect.objectContaining({ to: ["jane@acme.com", "bob@acme.com"], audience: "portal" }),
+    ]);
+  });
+
+  it("emails portal members and a non-member primary contact separately, by audience", async () => {
+    const world = setup("owner@acme.com", ["jane@acme.com"]);
+    const ticket = world.store.seedTicket({ organizationId: "org-1", channel: "portal" });
+
+    await world.desk.recordKyleReply({
+      ticketId: ticket.id,
+      author: kyle,
+      body: "On it",
+      channel: "portal",
+      visibility: "public",
+    });
+    await world.desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: kyle.id });
+
+    // Members may answer by email; the primary contact has no portal
+    // account (inbound email would refuse it), so it gets the direct email.
+    expect(world.mailer.sentOf("reply")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"], audience: "portal", body: "On it" }),
+      expect.objectContaining({ to: ["owner@acme.com"], audience: "direct", body: "On it" }),
+    ]);
+    expect(world.mailer.sentOf("done")).toEqual([
+      expect.objectContaining({ to: ["jane@acme.com"], audience: "portal" }),
+      expect.objectContaining({ to: ["owner@acme.com"], audience: "direct" }),
     ]);
   });
 

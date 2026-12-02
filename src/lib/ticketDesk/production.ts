@@ -357,7 +357,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async getTicketNotionTask(ticketId) {
       const { data, error } = await supabase
         .from("ticket_notion_tasks")
-        .select("ticket_id, notion_task_id, notion_status")
+        .select("ticket_id, notion_task_id, notion_status, reset_pending")
         .eq("ticket_id", ticketId)
         .maybeSingle();
       if (error) throw safeOperationError("getTicketNotionTask", error);
@@ -369,7 +369,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         ticket_id: input.ticketId,
         organization_id: input.organizationId,
         notion_task_id: input.taskId,
-        notion_status: input.status,
+        notion_status: "To do",
       });
       if (error) throw safeOperationError("saveTicketNotionTask", error);
     },
@@ -486,6 +486,26 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data as string | null) ?? null;
     },
 
+    async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {
+      const { data, error } = await supabase.rpc("desk_ignore_unmatched_text_by_relay", {
+        p_provider_message_id: claim.providerMessageId,
+        p_reply_text: claim.body,
+        p_received_at: claim.receivedAt,
+        p_unmatched_text_id: unmatchedTextId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("ignore unmatched text by relay", error);
+      switch (data) {
+        case "ignored":
+        case "already_assigned":
+        case "not_found":
+        case "duplicate":
+          return data;
+        default:
+          throw new SafeOperationError("ignore unmatched text by relay");
+      }
+    },
+
     async recordRelayReply(claim, outcome) {
       // The claim and its outcome in one insert: never a bare claim.
       const { error } = await supabase.from("relay_replies").insert({
@@ -583,16 +603,18 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       }
     },
 
-    async setTicketNotionTaskStatus(ticketId, status, options) {
+    async finishNotionTaskReset(ticketId, resetPending) {
       let query = supabase
         .from("ticket_notion_tasks")
-        .update({ notion_status: status })
+        .update({ notion_status: "To do", reset_pending: null })
         .eq("ticket_id", ticketId);
-      if (options?.expectedStatus) {
-        query = query.eq("notion_status", options.expectedStatus);
-      }
+      // Only the reset that was read: a newer reopen's marker stays.
+      query =
+        resetPending === null
+          ? query.is("reset_pending", null).eq("notion_status", "Done")
+          : query.eq("reset_pending", resetPending);
       const { data, error } = await query.select("ticket_id").maybeSingle();
-      if (error) throw safeOperationError("setTicketNotionTaskStatus", error);
+      if (error) throw safeOperationError("finishNotionTaskReset", error);
       return Boolean(data);
     },
 
@@ -611,7 +633,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async listNotionTasksForUnfinishedTickets() {
       const { data, error } = await supabase
         .from("ticket_notion_tasks")
-        .select("ticket_id, notion_task_id, notion_status, tickets!inner(status, updated_at)")
+        .select("ticket_id, notion_task_id, notion_status, reset_pending, tickets!inner(status, updated_at)")
         .neq("tickets.status", "done");
       if (error) throw safeOperationError("list notion tasks", error);
       return (data ?? []).map((row) => ({
@@ -654,6 +676,7 @@ function toTicketNotionTask(row: Record<string, unknown>): TicketNotionTask {
     ticketId: row.ticket_id as string,
     taskId: row.notion_task_id as string,
     status: row.notion_status as NotionTaskStatus,
+    resetPending: (row.reset_pending as string | null) ?? null,
   };
 }
 
@@ -663,13 +686,19 @@ export const resendMailer: Mailer = {
     if (email.kind === "reply") {
       await sendTicketReplyEmail({
         to: email.to,
+        audience: email.audience,
         ticketId: ticket.id,
         title: ticket.title,
         body: email.body,
       });
       return;
     }
-    await sendTicketDoneEmail({ to: email.to, ticketId: ticket.id, title: ticket.title });
+    await sendTicketDoneEmail({
+      to: email.to,
+      audience: email.audience,
+      ticketId: ticket.id,
+      title: ticket.title,
+    });
   },
 };
 

@@ -435,6 +435,165 @@ begin
   assert (select status from public.tickets where id = v_ticket) = 'open', 'replayed Done: still open';
 end $$;
 
+-- 11. A client's reopen marks the Notion reset as pending in its own
+--     transaction, and the sync can't finish the Ticket until the desk
+--     clears it (only the reset it read: a newer one stays).
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f1'::uuid;
+  v_token uuid;
+  v_revision timestamptz;
+  v_count int;
+begin
+  select reset_pending into v_token from public.ticket_notion_tasks where ticket_id = v_ticket;
+  assert v_token is not null, 'reply reopening a Done Ticket: Notion reset pending';
+
+  -- The sync reads the reopened Ticket's current revision next to the
+  -- task's old Done: it still can't finish it.
+  select updated_at into v_revision from public.tickets where id = v_ticket;
+  select count(*) into v_count from public.desk_complete_ticket_from_notion(
+    v_ticket, v_revision, '2026-12-02 12:03Z', 'Status changed from Open to Done.');
+  assert v_count = 0, 'notion done with a reset pending: no row';
+  assert (select status from public.tickets where id = v_ticket) = 'open', 'reset pending: still open';
+
+  -- Clearing with another reopen's token changes nothing.
+  update public.ticket_notion_tasks
+  set notion_status = 'To do', reset_pending = null
+  where ticket_id = v_ticket and reset_pending = gen_random_uuid();
+  get diagnostics v_count = row_count;
+  assert v_count = 0, 'stale reset: nothing cleared';
+
+  -- The desk reset Notion: it clears the marker it read.
+  update public.ticket_notion_tasks
+  set notion_status = 'To do', reset_pending = null
+  where ticket_id = v_ticket and reset_pending = v_token;
+  get diagnostics v_count = row_count;
+  assert v_count = 1, 'reset done: marker cleared';
+end $$;
+
+-- Once the reset is done, Kyle's real Done in Notion finishes it.
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f1'::uuid;
+  v_count int;
+begin
+  select count(*) into v_count from public.desk_complete_ticket_from_notion(
+    v_ticket, (select updated_at from public.tickets where id = v_ticket), '2026-12-02 12:04Z',
+    'Status changed from Open to Done.');
+  assert v_count = 1, 'notion done after the reset: finishes the Ticket';
+end $$;
+
+-- Kyle closed it in the admin (the marker stays To do); a joined text
+-- reopens it and marks the reset pending in the same transaction.
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f1'::uuid;
+  v_count int;
+begin
+  update public.ticket_notion_tasks set notion_status = 'To do' where ticket_id = v_ticket;
+  update public.tickets set status = 'done', done_at = '2026-12-02 12:05Z' where id = v_ticket;
+  perform public.desk_append_client_text(
+    'SMgap1', '+14785550101', '2026-12-02 12:06Z', v_ticket, 'still broken');
+  assert (select status from public.tickets where id = v_ticket) = 'open', 'joined text: reopened';
+  assert (select reset_pending from public.ticket_notion_tasks where ticket_id = v_ticket) is not null,
+    'joined text reopening a Done Ticket: Notion reset pending';
+  select count(*) into v_count from public.desk_complete_ticket_from_notion(
+    v_ticket, (select updated_at from public.tickets where id = v_ticket), '2026-12-02 12:07Z',
+    'Status changed from Open to Done.');
+  assert v_count = 0, 'joined text reopen: the sync can''t finish it before the reset';
+end $$;
+
+-- A reply that only reopens a Waiting-on-client Ticket marks nothing.
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f1'::uuid;
+begin
+  update public.ticket_notion_tasks set reset_pending = null where ticket_id = v_ticket;
+  update public.tickets set status = 'waiting_on_client' where id = v_ticket;
+  perform public.desk_post_ticket_reply(
+    v_ticket, null, 'public', 'portal', 'here you go', null, '2026-12-02 12:08Z', true);
+  assert (select reset_pending from public.ticket_notion_tasks where ticket_id = v_ticket) is null,
+    'waiting reopen: no Notion reset';
+end $$;
+
+-- 12. IGNORE from Kyle: the dismissal and its relay_replies row are one
+--     transaction keyed by the MessageSid, which is checked first.
+insert into public.unmatched_texts (id, provider_message_id, from_number, body, received_at)
+values
+  ('00000000-0000-0000-0000-0000000000b1', 'SMspam1', '+14785550777', 'cheap followers', '2026-12-02 13:00Z'),
+  ('00000000-0000-0000-0000-0000000000b2', 'SMspam2', '+14785550778', 'is this Kyle?', '2026-12-02 13:05Z'),
+  ('00000000-0000-0000-0000-0000000000b3', 'SMspam3', '+14785550779', 'quote please', '2026-12-02 13:06Z');
+do $$
+declare
+  v_result text;
+begin
+  v_result := public.desk_ignore_unmatched_text_by_relay(
+    'SMig1', 'IGNORE', '2026-12-02 13:01Z', '00000000-0000-0000-0000-0000000000b1', '2026-12-02 13:01Z');
+  assert v_result = 'ignored', 'ignore: ignored';
+  assert (select outcome from public.unmatched_texts where id = '00000000-0000-0000-0000-0000000000b1') = 'ignored',
+    'ignore: text dismissed';
+  assert (select outcome from public.relay_replies where provider_message_id = 'SMig1') = 'ignored',
+    'ignore: logged as ignored';
+
+  -- The webhook is retried after a newer [unknown] alert: the retry is
+  -- routed to that newer text, but the MessageSid stops it.
+  v_result := public.desk_ignore_unmatched_text_by_relay(
+    'SMig1', 'IGNORE', '2026-12-02 13:06Z', '00000000-0000-0000-0000-0000000000b2', '2026-12-02 13:06Z');
+  assert v_result = 'duplicate', 'ignore replay: duplicate';
+  assert (select outcome from public.unmatched_texts where id = '00000000-0000-0000-0000-0000000000b2') = 'pending',
+    'ignore replay: the newer text stays pending';
+  assert (select count(*) from public.relay_replies where provider_message_id = 'SMig1') = 1,
+    'ignore replay: one row';
+end $$;
+
+-- Interrupted after the dismissal: nothing stays, and the replay does it once.
+do $$
+declare
+  v_result text;
+begin
+  begin
+    perform public.desk_ignore_unmatched_text_by_relay(
+      'SMig2', 'IGNORE', '2026-12-02 13:07Z', '00000000-0000-0000-0000-0000000000b3', '2026-12-02 13:07Z');
+    raise exception 'interrupted';
+  exception when raise_exception then
+    null;
+  end;
+  assert (select outcome from public.unmatched_texts where id = '00000000-0000-0000-0000-0000000000b3') = 'pending',
+    'interrupted ignore: dismissal rolled back';
+  assert not exists (select 1 from public.relay_replies where provider_message_id = 'SMig2'),
+    'interrupted ignore: no row';
+
+  v_result := public.desk_ignore_unmatched_text_by_relay(
+    'SMig2', 'IGNORE', '2026-12-02 13:08Z', '00000000-0000-0000-0000-0000000000b3', '2026-12-02 13:08Z');
+  assert v_result = 'ignored', 'ignore after interruption: ignored';
+  v_result := public.desk_ignore_unmatched_text_by_relay(
+    'SMig2', 'IGNORE', '2026-12-02 13:09Z', '00000000-0000-0000-0000-0000000000b3', '2026-12-02 13:09Z');
+  assert v_result = 'duplicate', 'ignore after interruption, replayed: duplicate';
+  assert (select count(*) from public.relay_replies where provider_message_id = 'SMig2') = 1,
+    'ignore after interruption: one row';
+end $$;
+
+-- An assigned text isn't dismissed (rejected), and an unknown one is
+-- rejected; each is logged once.
+do $$
+declare
+  v_result text;
+begin
+  v_result := public.desk_ignore_unmatched_text_by_relay(
+    'SMig3', 'IGNORE', '2026-12-02 13:10Z', '00000000-0000-0000-0000-000000000001', '2026-12-02 13:10Z');
+  assert v_result = 'already_assigned', 'ignore assigned: rejected';
+  assert (select outcome from public.unmatched_texts where id = '00000000-0000-0000-0000-000000000001') = 'assigned',
+    'ignore assigned: unchanged';
+  assert (select reason from public.relay_replies where provider_message_id = 'SMig3') = 'already_assigned',
+    'ignore assigned: logged with its reason';
+
+  v_result := public.desk_ignore_unmatched_text_by_relay(
+    'SMig4', 'IGNORE', '2026-12-02 13:11Z', gen_random_uuid(), '2026-12-02 13:11Z');
+  assert v_result = 'not_found', 'ignore unknown: not found';
+  assert (select reason from public.relay_replies where provider_message_id = 'SMig4') = 'unmatched_text',
+    'ignore unknown: logged as rejected';
+end $$;
+
 reset role;
 
 -- 5. Grants: the signed-in role reads phones and Notion links (RLS picks
@@ -491,6 +650,12 @@ begin
     'public.desk_post_ticket_reply(uuid, uuid, public.ticket_message_visibility, public.ticket_channel, text, text, timestamptz, boolean)',
     'execute'),
     'service_role can post desk replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_ignore_unmatched_text_by_relay(text, text, timestamptz, uuid, timestamptz)', 'execute'),
+    'authenticated cannot ignore unmatched texts by relay';
+  assert has_function_privilege('service_role',
+    'public.desk_ignore_unmatched_text_by_relay(text, text, timestamptz, uuid, timestamptz)', 'execute'),
+    'service_role can ignore unmatched texts by relay';
 end $$;
 
 \o

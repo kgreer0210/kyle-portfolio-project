@@ -226,6 +226,15 @@ recipients, texts sent, Relay alert log, triage result), never which port
 was called. Extend the fakes
 rather than writing new ones.
 
+The inbound email webhook (`/api/email/inbound`, `src/lib/inboundReply.ts`)
+maps each desk outcome explicitly (`inboundWebhookAnswer`): only `posted`
+and `duplicate` are `ok`; an unknown sender, non-member, missing Ticket or
+`invalid_attachments` is `ok: false` (still 200, since a retry would be
+refused the same way); a thrown error is 500 so Resend retries. A posted
+reply whose upload failed reports `attachments: 0` and
+`attachmentsFailed`. Attachment download failures are logged with
+`errorSummary` only.
+
 A portal or email reply's attachments are checked against the per-reply
 limits (`validateAttachmentSelection`) before anything commits. If the
 upload fails after the reply commits, the reply's follow-up (Notion reopen,
@@ -283,7 +292,14 @@ webhook must be configured with exactly that URL. It then calls the desk's
 - Client emails (replies, Done notices, and these fallbacks) go to the
   organization's portal members plus its primary contact email from Client
   setup, deduplicated ignoring case (`listClientEmails`), so a client
-  created without a portal invite still gets them.
+  created without a portal invite still gets them. Inbound email accepts
+  replies only from active portal members, so the desk sends one email per
+  audience (`DeskEmail.audience`): `portal` members get the reply
+  invitation and the signed reply address; `direct` contacts (a primary
+  contact who isn't a member, or a disabled member) get no reply address,
+  no portal link and no "reply to this email", only "text me at
+  (478) 777-5799 or email me at kylegreer@kygrsolutions.com"
+  (`src/lib/crm-notifications.ts`).
 
 ### Relay alerts and Relay replies (ADR-0002)
 
@@ -329,17 +345,20 @@ Kyle's text back to the Business number is a Relay reply:
   retried webhook posts once) with its outcome: relayed, split, ignored, or
   rejected plus the reason. The row is the claim and is only ever written
   with its outcome, never as a bare claim: with Kyle's message
-  (`desk_post_relay_reply`), with the split (`desk_split_text`), or as one
-  insert for a rejected or ignored reply. Routing before that only reads
-  (IGNORE's dismissal is idempotent). So an interrupted request leaves
-  nothing and the retry does the work; a retry after the commit finds the
-  row. Delivery failures after the commit are logged, not retried. A rejected reply also texts Kyle a short notice (not an
+  (`desk_post_relay_reply`), with the split (`desk_split_text`), with the
+  dismissal for IGNORE (`desk_ignore_unmatched_text_by_relay`), or as one
+  insert for a rejected reply. Routing before that only reads. So an
+  interrupted request leaves nothing and the retry does the work; a retry
+  after the commit finds the row. Delivery failures after the commit are logged, not retried. A rejected reply also texts Kyle a short notice (not an
   alert, so it can't be answered).
 - A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
   a keyword (consent row; Twilio sends the reply), never relayed to a
   client.
 - If the latest alert is an "[unknown]" alert, IGNORE dismisses that
-  Unmatched text (outcome `ignored`); any other reply is rejected
+  Unmatched text (outcome `ignored`). The dismissal and the log row are
+  one transaction that checks the MessageSid first, so a retried IGNORE
+  that is now routed to a newer "[unknown]" alert dismisses nothing. Any
+  other reply is rejected
   (`unmatched_text`) so nothing reaches an unknown number, unless Kyle has
   already assigned it, in which case the reply goes to its Ticket.
 
@@ -487,7 +506,15 @@ The Done, its status note and the task's Done marker
 (`ticket_notion_tasks.notion_status`) commit together
 (`desk_complete_ticket_from_notion`) before the notice goes out, so a
 client reply while the notice is sending reopens the Ticket and resets the
-marker, and nothing later in the run overwrites that. The schedule is
+marker, and nothing later in the run overwrites that. A client's reopen of
+a Done Ticket (`desk_post_ticket_reply`, `desk_append_client_text`) marks
+the task's reset as pending (`ticket_notion_tasks.reset_pending`, a token
+for that reopen) in the same transaction. While it is set the sync never
+finishes the Ticket (Kyle may have closed it in the admin with the task
+already Done in Notion): it sets the task back to To do instead. The
+reopen's follow-up does the same reset and clears the marker, only if it
+still holds the token it read, so a newer reopen's marker survives. If
+Notion fails, the marker stays for the next sync or reopen. The schedule is
 daily because Vercel Hobby only allows daily crons; on Pro, change it to e.g.
 `*/15 * * * *`. A portal, email or admin reply is one transaction
 (`desk_post_ticket_reply`: the message, last activity, and the reopen

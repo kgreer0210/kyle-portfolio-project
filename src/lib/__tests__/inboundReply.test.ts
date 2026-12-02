@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildReplyAddress } from "@/lib/inboundEmail";
-import { handleInboundEmail, type InboundDeps } from "@/lib/inboundReply";
+import { handleInboundEmail, inboundWebhookAnswer, type InboundDeps } from "@/lib/inboundReply";
+import type { ReplyResult } from "@/lib/ticketDesk/desk";
 import { createInMemoryTicketStore } from "@/lib/ticketDesk/testing";
 
 const config = { domain: "reply.kygrsolutions.com", secret: "test-secret" };
@@ -25,7 +26,9 @@ function deps(overrides: Partial<InboundDeps> = {}): InboundDeps {
     })),
     listAttachments: vi.fn(async () => []),
     downloadAttachment: vi.fn(async (info) => new File(["x"], info.filename || "file")),
-    postReply: vi.fn(async () => ({ duplicate: false })),
+    postReply: vi.fn(
+      async (): Promise<ReplyResult> => ({ status: "posted", messageId: "m-1", attachmentsFailed: false }),
+    ),
     ...overrides,
   };
 }
@@ -119,7 +122,85 @@ describe("handleInboundEmail", () => {
   });
 
   it("reports duplicates from webhook retries", async () => {
-    const d = deps({ postReply: vi.fn(async () => ({ duplicate: true })) });
+    const d = deps({ postReply: vi.fn(async (): Promise<ReplyResult> => ({ status: "duplicate", messageId: "m-1" })) });
     expect(await handleInboundEmail(event, config, d)).toEqual({ status: "duplicate", ticketId });
+  });
+
+  const withFiles = {
+    listAttachments: vi.fn(async () => [
+      {
+        filename: "shot.png",
+        content_type: "image/png",
+        content_disposition: "attachment",
+        size: 1000,
+        download_url: "https://files/shot.png",
+      },
+    ]),
+  };
+
+  it("reports a desk rejection as rejected, never as posted", async () => {
+    const d = deps({
+      ...withFiles,
+      postReply: vi.fn(
+        async (): Promise<ReplyResult> => ({ status: "invalid_attachments", error: "shot.png is too large" }),
+      ),
+    });
+    const outcome = await handleInboundEmail(event, config, d);
+    expect(outcome).toEqual({ status: "rejected", ticketId, reason: "invalid_attachments" });
+    expect(inboundWebhookAnswer(outcome)).toEqual({
+      status: 200,
+      body: { ok: false, status: "rejected", ticketId, reason: "invalid_attachments" },
+      warning: "rejected:invalid_attachments",
+    });
+  });
+
+  it("reports a Ticket the desk can't find as ignored", async () => {
+    const d = deps({ postReply: vi.fn(async (): Promise<ReplyResult> => ({ status: "not_found" })) });
+    const outcome = await handleInboundEmail(event, config, d);
+    expect(outcome).toEqual({ status: "ignored", reason: "ticket_not_found" });
+    expect(inboundWebhookAnswer(outcome).body.ok).toBe(false);
+  });
+
+  it("counts no attachments when their upload failed after the reply committed", async () => {
+    const d = deps({
+      ...withFiles,
+      postReply: vi.fn(
+        async (): Promise<ReplyResult> => ({ status: "posted", messageId: "m-1", attachmentsFailed: true }),
+      ),
+    });
+    const outcome = await handleInboundEmail(event, config, d);
+    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 0, attachmentsFailed: true });
+    expect(inboundWebhookAnswer(outcome)).toMatchObject({
+      status: 200,
+      body: { ok: true, attachments: 0 },
+      warning: "attachments_failed",
+    });
+  });
+
+  it("answers ok for a posted reply and a duplicate", async () => {
+    expect(inboundWebhookAnswer({ status: "posted", ticketId, attachments: 1 })).toEqual({
+      status: 200,
+      body: { ok: true, status: "posted", ticketId, attachments: 1 },
+      warning: null,
+    });
+    expect(inboundWebhookAnswer({ status: "duplicate", ticketId }).body.ok).toBe(true);
+  });
+
+  it("logs a failed attachment download without its URL, filename or message", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const d = deps({
+      ...withFiles,
+      downloadAttachment: vi.fn(async () => {
+        throw new Error("GET https://files/shot.png?token=secret for jane@acme.com failed");
+      }),
+    });
+    const outcome = await handleInboundEmail(event, config, d);
+    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 0 });
+    const logged = JSON.stringify(error.mock.calls);
+    expect(logged).not.toContain("secret");
+    expect(logged).not.toContain("jane@acme.com");
+    expect(logged).not.toContain("shot.png");
+    expect(error.mock.calls[0][1]).toEqual({ name: "Error" });
+    error.mockRestore();
   });
 });

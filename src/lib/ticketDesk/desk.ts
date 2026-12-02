@@ -363,6 +363,35 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
+   * Email the client contacts, one email per audience: portal members may
+   * reply by email; direct contacts (no portal account) are told to text
+   * or email Kyle instead, since inbound email would refuse their reply.
+   * `exclude` (a reply's author) never gets a copy, whatever its case.
+   */
+  async function emailClients(
+    ticket: DeskTicket,
+    email: { kind: "reply"; authorEmail: string; body: string } | { kind: "done" },
+    exclude?: string,
+  ) {
+    const recipients = await store.listClientEmails(ticket.organizationId);
+    const excluded = exclude?.trim().toLowerCase();
+    const keep = (list: string[]) =>
+      list.filter((address) => address.trim().toLowerCase() !== excluded);
+    const audiences: Array<[DeskEmail["audience"], string[]]> = [
+      ["portal", keep(recipients.portalMembers)],
+      ["direct", keep(recipients.directContacts)],
+    ];
+    for (const [audience, to] of audiences) {
+      if (to.length === 0) continue;
+      await send(
+        email.kind === "reply"
+          ? { ...email, to, audience, ticket }
+          : { kind: "done", to, audience, ticket },
+      );
+    }
+  }
+
+  /**
    * Run triage on a new Ticket and record it: priority and category on the
    * Ticket, the full analysis as an internal note. Returns null on any
    * failure — triage must never block a Ticket.
@@ -484,7 +513,6 @@ export function createTicketDesk(ports: DeskPorts) {
         ticketId: ticket.id,
         organizationId: ticket.organizationId,
         taskId: created.taskId,
-        status: "To do",
       });
     } catch (error) {
       logNotionFailure("task create")(error);
@@ -492,22 +520,24 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * A Done Ticket was reopened: set its Notion task back to To do. If Notion
-   * fails, the task is marked as possibly still Done so the sync retries
-   * the reopen instead of reading the old Done as a new one.
+   * A Done Ticket was reopened: set its Notion task back to To do. The
+   * reopen itself marked the reset as pending (in the same transaction),
+   * so until it is cleared here the sync never finishes the Ticket from the
+   * task's old Done. If Notion fails the marker stays, and the next sync
+   * or reopen does the reset.
    */
   async function reopenNotionTask(ticketId: string) {
     try {
       const task = await store.getTicketNotionTask(ticketId);
-      if (!task) return;
+      // Nothing pending: no task, or a sync already reset it.
+      if (!task || (task.resetPending === null && task.status !== "Done")) return;
       try {
         await notion.setTaskStatus(task.taskId, "To do");
       } catch (error) {
         logNotionFailure("task reopen")(error);
-        await store.setTicketNotionTaskStatus(ticketId, "Done");
         return;
       }
-      await store.setTicketNotionTaskStatus(ticketId, "To do");
+      await store.finishNotionTaskReset(ticketId, task.resetPending);
     } catch (error) {
       logNotionFailure("task reopen")(error);
     }
@@ -572,10 +602,7 @@ export function createTicketDesk(ports: DeskPorts) {
   /** Email a public message to the client contacts, never its author. */
   async function emailClientContacts(ticket: DeskTicket, author: DeskAuthor, body: string) {
     if (!messagesClient(ticket.channel)) return;
-    const clientEmails = await store.listClientEmails(ticket.organizationId);
-    const authorEmail = author.email.trim().toLowerCase();
-    const to = clientEmails.filter((email) => email.trim().toLowerCase() !== authorEmail);
-    await send({ kind: "reply", to, ticket, authorEmail: author.email, body });
+    await emailClients(ticket, { kind: "reply", authorEmail: author.email, body }, author.email);
   }
 
   /**
@@ -731,6 +758,8 @@ export function createTicketDesk(ports: DeskPorts) {
         reason: RelayReplyRejection;
         ticketId: string | null;
         unmatchedTextId?: string;
+        /** Its log row is already written (an IGNORE's transaction). */
+        logged?: boolean;
       }
     | { status: "duplicate" }
     | Exclude<
@@ -742,18 +771,38 @@ export function createTicketDesk(ports: DeskPorts) {
    * Kyle answered an "[unknown]" alert. IGNORE dismisses a pending Unmatched
    * text; once it is assigned, other replies go to its Ticket (returns null);
    * anything else is rejected so nothing reaches an unknown number.
+   *
+   * IGNORE is one transaction keyed by the reply's MessageSid, checked
+   * before anything is dismissed: a retried IGNORE that is now routed to a
+   * newer "[unknown]" alert finds its log row and dismisses nothing.
    */
   async function answerUnmatchedAlert(
     unmatched: UnmatchedText,
-    text: string,
+    claim: RelayReplyClaim,
   ): Promise<RoutedReply | null> {
     const unmatchedTextId = unmatched.id;
-    if (isIgnoreReply(text)) {
-      const ignored = await desk.ignoreUnmatchedText(unmatched.id);
-      if (ignored.status === "ignored" || (ignored.status === "already_resolved" && ignored.outcome === "ignored")) {
-        return { status: "ignored", unmatchedTextId };
+    if (isIgnoreReply(claim.body)) {
+      const ignored = await store.ignoreUnmatchedTextByRelay({
+        claim,
+        unmatchedTextId,
+        at: nowIso(),
+      });
+      switch (ignored) {
+        case "duplicate":
+          return { status: "duplicate" };
+        case "ignored":
+          return { status: "ignored", unmatchedTextId };
+        case "already_assigned":
+          return {
+            status: "rejected",
+            reason: "already_assigned",
+            ticketId: unmatched.ticketId,
+            unmatchedTextId,
+            logged: true,
+          };
+        case "not_found":
+          return { status: "rejected", reason: "unmatched_text", ticketId: null, logged: true };
       }
-      return { status: "rejected", reason: "already_assigned", ticketId: unmatched.ticketId, unmatchedTextId };
     }
     if (unmatched.outcome === "assigned" && unmatched.ticketId) return null;
     return { status: "rejected", reason: "unmatched_text", ticketId: null, unmatchedTextId };
@@ -854,7 +903,7 @@ export function createTicketDesk(ports: DeskPorts) {
           ? await store.getUnmatchedText(alert.unmatchedTextId)
           : null;
         if (!unmatched) return { status: "rejected", reason: "unmatched_text", ticketId: null };
-        const answered = await answerUnmatchedAlert(unmatched, text);
+        const answered = await answerUnmatchedAlert(unmatched, claim);
         if (answered) return answered;
         ticketId = unmatched.ticketId as string;
       }
@@ -934,8 +983,7 @@ export function createTicketDesk(ports: DeskPorts) {
     const texted =
       ticket.channel === "text" && (await textReplyToClient(ticket, doneText(ticket.number)));
     if (texted) return;
-    const to = await store.listClientEmails(ticket.organizationId);
-    await send({ kind: "done", to, ticket: { ...ticket, status: "done" } });
+    await emailClients({ ...ticket, status: "done" }, { kind: "done" });
   }
 
   async function resolvedOutcome(id: string): Promise<Exclude<UnmatchedTextOutcome, "pending">> {
@@ -1034,11 +1082,12 @@ export function createTicketDesk(ports: DeskPorts) {
         return handled.status === "carrier_keyword" ? handled : { status: "duplicate" };
       }
 
-      // Routing only reads (an IGNORE's dismissal is idempotent). The log
-      // row is written only together with the outcome: with the message or
-      // split it caused, or as one insert for a rejected or ignored reply.
-      // So an interrupted request leaves no claim behind and the provider's
-      // retry does the work, while a retry after a commit finds the row.
+      // Routing only reads, except IGNORE, whose dismissal and log row are
+      // one transaction that checks the MessageSid first. The log row is
+      // written only together with the outcome: with the message, split or
+      // dismissal it caused, or as one insert for a rejected reply. So an
+      // interrupted request leaves no claim behind and the provider's retry
+      // does the work, while a retry after a commit finds the row.
       const claim: RelayReplyClaim = {
         providerMessageId: input.providerMessageId,
         body: input.body,
@@ -1049,28 +1098,19 @@ export function createTicketDesk(ports: DeskPorts) {
       if (routed.status === "duplicate") return routed;
 
       if (routed.status === "rejected") {
-        const recorded = await store.recordRelayReply(claim, {
-          outcome: "rejected",
-          reason: routed.reason,
-          ticketId: routed.ticketId,
-          messageId: null,
-          ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
-        });
+        const recorded =
+          routed.logged ||
+          (await store.recordRelayReply(claim, {
+            outcome: "rejected",
+            reason: routed.reason,
+            ticketId: routed.ticketId,
+            messageId: null,
+            ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
+          }));
         if (!recorded) return { status: "duplicate" };
         console.warn(`[ticket-desk] Relay reply rejected: ${routed.reason}`);
         await noticeToKyle(relayRejectionNotices[routed.reason]);
         return { status: "rejected", reason: routed.reason };
-      }
-
-      if (routed.status === "ignored") {
-        const recorded = await store.recordRelayReply(claim, {
-          outcome: "ignored",
-          reason: null,
-          ticketId: null,
-          messageId: null,
-          unmatchedTextId: routed.unmatchedTextId,
-        });
-        return recorded ? routed : { status: "duplicate" };
       }
 
       return routed;
@@ -1262,10 +1302,10 @@ export function createTicketDesk(ports: DeskPorts) {
      * schedule. A task newly Done in Notion sets its Ticket to Done, which
      * sends the single Done notice. Nothing else syncs from Notion.
      *
-     * The stored task status is what the desk last saw or set in Notion.
-     * "Done" on an unfinished Ticket means a reopen couldn't set the task
-     * back to To do yet; that is retried here instead of being read as a
-     * fresh Done, so a stale Done never sends a second notice.
+     * A task with a reset pending (a client reopened its Done Ticket and
+     * the task isn't back to To do yet), or last seen Done on a Ticket
+     * that is no longer Done, is never read as a fresh Done: the reset is
+     * done here instead, so a stale Done never sends a second notice.
      */
     async syncNotionTasks(): Promise<NotionSyncResult> {
       const result: NotionSyncResult = { checked: 0, done: 0, reopened: 0, errors: 0 };
@@ -1282,14 +1322,12 @@ export function createTicketDesk(ports: DeskPorts) {
         try {
           const notionDone = (await notion.getTaskStatus(task.taskId)) === "Done";
 
-          if (task.status === "Done") {
+          if (task.resetPending !== null || task.status === "Done") {
             if (notionDone) {
               await notion.setTaskStatus(task.taskId, "To do");
               result.reopened += 1;
             }
-            await store.setTicketNotionTaskStatus(task.ticketId, "To do", {
-              expectedStatus: "Done",
-            });
+            await store.finishNotionTaskReset(task.ticketId, task.resetPending);
             continue;
           }
 

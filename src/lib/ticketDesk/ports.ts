@@ -169,9 +169,11 @@ export interface TicketStore {
   /**
    * Who client emails go to: the organization's portal members plus its
    * primary contact email (a client never invited to the portal has only
-   * that), deduplicated ignoring case.
+   * that), deduplicated ignoring case. Only portal members can reply by
+   * email (inbound email accepts members alone), so the primary contact
+   * is listed apart unless it is also a member's address.
    */
-  listClientEmails(organizationId: string): Promise<string[]>;
+  listClientEmails(organizationId: string): Promise<ClientEmailRecipients>;
 
   /** The client contact a mobile number (E.164) is saved to, if any. */
   findContactByPhone(phoneE164: string): Promise<TextContact | null>;
@@ -239,24 +241,28 @@ export interface TicketStore {
   /** The organization's Notion Client page ID, if Kyle linked one. */
   getOrganizationNotionClient(organizationId: string): Promise<string | null>;
   getTicketNotionTask(ticketId: string): Promise<TicketNotionTask | null>;
-  /** Record a Ticket's new Notion task. A Ticket has at most one. */
-  saveTicketNotionTask(input: TicketNotionTask & { organizationId: string }): Promise<void>;
+  /** Record a Ticket's new Notion task (Status To do). A Ticket has at most one. */
+  saveTicketNotionTask(input: {
+    ticketId: string;
+    organizationId: string;
+    taskId: string;
+  }): Promise<void>;
   /**
-   * Record the Notion Status the desk last saw or set. With
-   * `expectedStatus`, only applies if the stored status still matches.
+   * The task was set back to To do in Notion: record To do and clear the
+   * pending reset, but only if the marker is still `resetPending` (the
+   * value read before resetting; null for a task marked Done with no
+   * pending reopen). A newer reopen's marker is left for its own reset.
+   * Returns whether it applied.
    */
-  setTicketNotionTaskStatus(
-    ticketId: string,
-    status: NotionTaskStatus,
-    options?: { expectedStatus?: NotionTaskStatus },
-  ): Promise<boolean>;
+  finishNotionTaskReset(ticketId: string, resetPending: string | null): Promise<boolean>;
   /**
    * The Notion sync's Done, in one transaction fenced on `expectedRevision`
    * (the Ticket's revision read with its task): set the Ticket to Done, add
    * the public status note, and record the task as Done. Returns the state
    * before, or null, writing nothing, when the Ticket changed since (a
-   * client reopened it, say) or is already Done. The task marker commits
-   * with the Done so that a reopen landing after it can't be overwritten.
+   * client reopened it, say), its task has a reset pending, or it is
+   * already Done. The task marker commits with the Done so that a reopen
+   * landing after it can't be overwritten.
    */
   completeTicketFromNotion(input: {
     ticketId: string;
@@ -323,14 +329,27 @@ export interface TicketStore {
     at: string;
   }): Promise<string | null>;
   /**
-   * Log a Relay reply that posted nothing (rejected or ignored): its claim
+   * Log a rejected Relay reply (it posted nothing): its claim
    * and outcome in one write, never a bare claim. Returns false, writing
    * nothing, when the reply is already logged (a retried webhook).
    */
   recordRelayReply(
     claim: RelayReplyClaim,
-    outcome: RelayReplyOutcome & { outcome: "rejected" | "ignored" },
+    outcome: RelayReplyOutcome & { outcome: "rejected" },
   ): Promise<boolean>;
+  /**
+   * Kyle's IGNORE to an "[unknown]" alert, in one transaction keyed by the
+   * reply's provider message ID, which is checked first: `duplicate` when
+   * it is already logged (nothing changes, whatever alert the retry was
+   * routed to). Otherwise its log row is written with the outcome and a
+   * pending Unmatched text is dismissed: `ignored` (now or already
+   * ignored), or rejected as `already_assigned` or `not_found`.
+   */
+  ignoreUnmatchedTextByRelay(input: {
+    claim: RelayReplyClaim;
+    unmatchedTextId: string;
+    at: string;
+  }): Promise<"ignored" | "already_assigned" | "not_found" | "duplicate">;
 
   // Unmatched texts (#172). Admin-only data: never shown to clients.
 
@@ -406,6 +425,24 @@ export interface TicketNotionTask {
   ticketId: string;
   taskId: string;
   status: NotionTaskStatus;
+  /**
+   * Non-null while a client's reopen still has to set the task back to To
+   * do. Written with the reopen itself, so the Notion sync never finishes
+   * the reopened Ticket from the task's old Done; it identifies that
+   * reopen, so clearing it never clears a newer one.
+   */
+  resetPending: string | null;
+}
+
+/**
+ * Client email recipients. Portal members can answer by email (inbound
+ * email accepts only members); a direct contact (the primary contact email
+ * of a client never invited to the portal) can't, so their email asks them
+ * to text or email Kyle instead.
+ */
+export interface ClientEmailRecipients {
+  portalMembers: string[];
+  directContacts: string[];
 }
 
 /** A task the Notion sync watches, with its Ticket's revision when read. */
@@ -484,11 +521,19 @@ export type DeskEmail =
       /** Kyle's public reply, emailed to the client contacts. */
       kind: "reply";
       to: string[];
+      audience: EmailAudience;
       ticket: DeskTicket;
       authorEmail: string;
       body: string;
     }
-  | { kind: "done"; to: string[]; ticket: DeskTicket };
+  | { kind: "done"; to: string[]; audience: EmailAudience; ticket: DeskTicket };
+
+/**
+ * Who an email is for. `portal`: portal members, invited to reply by email
+ * or in the portal. `direct`: contacts with no portal account, whose email
+ * replies would be refused, so the email asks them to text or email Kyle.
+ */
+export type EmailAudience = "portal" | "direct";
 
 export interface Mailer {
   send(email: DeskEmail): Promise<void>;

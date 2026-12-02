@@ -17,7 +17,12 @@
 --    Assignments are serialized per sender number (an advisory lock taken
 --    before any row lock), so two assignments of texts from one number
 --    can't deadlock on each other's pending rows.
--- 5. desk_record_unmatched_text claims the text's MessageSid and records it
+-- 5. desk_ignore_unmatched_text_by_relay is Kyle's IGNORE Relay reply as
+--    one transaction keyed by its MessageSid: the relay_replies row and
+--    the dismissal commit together, and the MessageSid is checked first,
+--    so a retried IGNORE (even after a newer "[unknown]" alert arrived)
+--    changes nothing.
+-- 6. desk_record_unmatched_text claims the text's MessageSid and records it
 --    in one transaction, so an interrupted request never leaves a claim
 --    with no Unmatched text (which a retry would skip as a duplicate).
 --
@@ -253,4 +258,86 @@ $$;
 revoke execute on function public.desk_record_unmatched_text(text, text, text, timestamptz)
   from public, anon, authenticated;
 grant execute on function public.desk_record_unmatched_text(text, text, text, timestamptz)
+  to service_role;
+
+-- Kyle's IGNORE Relay reply to an "[unknown]" alert, as one transaction
+-- keyed by its MessageSid: when that MessageSid is already logged (a
+-- retried webhook, which may now be routed to a newer alert) nothing
+-- changes and the result is 'duplicate'. Otherwise the reply's
+-- relay_replies row is written with its outcome and, only then, the
+-- Unmatched text is dismissed:
+--   'ignored'          pending (now ignored) or already ignored;
+--   'already_assigned' Kyle assigned it to a client (rejected, unchanged);
+--   'not_found'        no such Unmatched text (rejected).
+-- An interrupted call leaves neither the row nor the dismissal.
+create or replace function public.desk_ignore_unmatched_text_by_relay(
+  p_provider_message_id text,
+  p_reply_text text,
+  p_received_at timestamptz,
+  p_unmatched_text_id uuid,
+  p_at timestamptz
+)
+returns text
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_outcome text;
+  v_claim_id uuid;
+  v_result text;
+begin
+  -- The MessageSid first: a replay must not dismiss anything.
+  if exists (
+    select 1 from public.relay_replies r where r.provider_message_id = p_provider_message_id
+  ) then
+    return 'duplicate';
+  end if;
+
+  select u.outcome into v_outcome
+  from public.unmatched_texts u
+  where u.id = p_unmatched_text_id
+  for update;
+
+  v_result := case
+    when v_outcome is null then 'not_found'
+    when v_outcome = 'assigned' then 'already_assigned'
+    else 'ignored'
+  end;
+
+  -- The row and its outcome; a concurrent duplicate loses here, before
+  -- anything is dismissed.
+  insert into public.relay_replies
+    (provider_message_id, body, received_at, outcome, reason, unmatched_text_id)
+  values (
+    p_provider_message_id,
+    p_reply_text,
+    p_received_at,
+    case when v_result = 'ignored' then 'ignored' else 'rejected' end,
+    case v_result
+      when 'not_found' then 'unmatched_text'
+      when 'already_assigned' then 'already_assigned'
+    end,
+    case when v_outcome is null then null else p_unmatched_text_id end
+  )
+  on conflict (provider_message_id) do nothing
+  returning id into v_claim_id;
+  if v_claim_id is null then
+    return 'duplicate';
+  end if;
+
+  if v_outcome = 'pending' then
+    update public.unmatched_texts u
+    set outcome = 'ignored',
+        resolved_at = p_at
+    where u.id = p_unmatched_text_id;
+  end if;
+
+  return v_result;
+end;
+$$;
+
+revoke execute on function public.desk_ignore_unmatched_text_by_relay(text, text, timestamptz, uuid, timestamptz)
+  from public, anon, authenticated;
+grant execute on function public.desk_ignore_unmatched_text_by_relay(text, text, timestamptz, uuid, timestamptz)
   to service_role;

@@ -108,6 +108,16 @@ begin
       done_at = case when t.status in ('waiting_on_client', 'done') then null else t.done_at end
   where t.id = p_ticket_id;
 
+  -- A Done Ticket reopened: mark its Notion task's reset as pending, with
+  -- the reopen, so the Notion poll can't finish it again from the task's
+  -- old Done (ticket_notion_tasks.reset_pending, added by
+  -- 20261202170000_notion_sync.sql; PL/pgSQL resolves it when this runs).
+  if v_status = 'done' then
+    update public.ticket_notion_tasks n
+    set reset_pending = gen_random_uuid()
+    where n.ticket_id = p_ticket_id;
+  end if;
+
   return query select v_message_id, v_status;
 end;
 $$;

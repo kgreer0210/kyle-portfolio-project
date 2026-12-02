@@ -1,11 +1,12 @@
 import { Resend } from "resend";
-import { BUSINESS_EMAIL } from "@/data/contact";
+import { BUSINESS_EMAIL, LEGAL_CONTACT_EMAIL, SMS_BUSINESS_NUMBER } from "@/data/contact";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
 import { dedupeEmails } from "@/lib/emailAddresses";
 import { errorSummary } from "@/lib/safeError";
+import type { ClientEmailRecipients, EmailAudience } from "@/lib/ticketDesk/ports";
 
 /**
  * Ticket titles are client-supplied and only trimmed/length-capped on the way in,
@@ -54,6 +55,14 @@ function ticketCallToActionText(url: string, label: string) {
   }
   return `${label}: ${url}\n\nReplying to this email won't add your message to the ticket - please use the link above so everything stays in one place.`;
 }
+
+/**
+ * For contacts with no portal account: inbound email accepts replies only
+ * from portal members, so their emails never invite a reply or carry the
+ * signed reply address. They reach Kyle directly instead.
+ */
+const DIRECT_CONTACT_TEXT = `To reply, text me at ${SMS_BUSINESS_NUMBER} or email me at ${LEGAL_CONTACT_EMAIL}.`;
+const DIRECT_CONTACT_HTML = `<p>To reply, text me at <strong>${escapeHtml(SMS_BUSINESS_NUMBER)}</strong> or email me at <a href="mailto:${escapeHtml(LEGAL_CONTACT_EMAIL)}">${escapeHtml(LEGAL_CONTACT_EMAIL)}</a>.</p>`;
 
 function getResendClient() {
   const apiKey = process.env.RESEND_API_KEY;
@@ -118,29 +127,31 @@ async function sendEmail(args: {
   return true;
 }
 
+/**
+ * The organization's portal members' emails. A disabled profile can't
+ * reply by email (inbound email refuses it), so it is listed apart.
+ */
 async function getOrganizationMemberEmails(organizationId: string) {
   const supabase = createAdminSupabaseClient();
   const { data, error } = await supabase
     .from("organization_members")
-    .select("profiles(email)")
+    .select("profiles(email, status)")
     .eq("organization_id", organizationId);
 
+  const active: string[] = [];
+  const disabled: string[] = [];
   if (error || !data) {
-    return [];
+    return { active, disabled };
   }
 
-  const emails = new Set<string>();
-
   data.forEach((row) => {
-    const email = (row as { profiles?: { email?: string | null } | null })
-      .profiles?.email;
-
-    if (email) {
-      emails.add(email);
-    }
+    const profile = (row as { profiles?: { email?: string | null; status?: string | null } | null })
+      .profiles;
+    if (!profile?.email) return;
+    (profile.status === "disabled" ? disabled : active).push(profile.email);
   });
 
-  return [...emails];
+  return { active, disabled };
 }
 
 export async function sendInviteSentNotification(args: {
@@ -186,15 +197,35 @@ export async function sendInviteAcceptedNotification(args: {
   });
 }
 
-/** A public reply on a Ticket, emailed to the client contacts (Kyle gets Relay alerts). */
+/**
+ * A public reply on a Ticket, emailed to the client contacts (Kyle gets
+ * Relay alerts). `direct` contacts have no portal account: no portal link,
+ * no reply invitation or reply address, just how to reach Kyle.
+ */
 export async function sendTicketReplyEmail(args: {
   to: string[];
+  audience: EmailAudience;
   ticketId: string;
   title: string;
   body: string;
 }) {
   const excerpt = args.body.slice(0, 500);
   const subject = toEmailSubject(`New reply on ticket: ${args.title}`);
+
+  if (args.audience === "direct") {
+    await sendEmail({
+      operation: "ticket_reply",
+      to: args.to,
+      subject,
+      html: `
+      <p>There&rsquo;s a new reply on your ticket <strong>${escapeHtml(args.title)}</strong>.</p>
+      <p>${escapeHtml(excerpt)}</p>
+      ${DIRECT_CONTACT_HTML}
+    `,
+      text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${DIRECT_CONTACT_TEXT}`,
+    });
+    return;
+  }
 
   const portalUrl = getPortalTicketUrl(args.ticketId);
   await sendEmail({
@@ -214,9 +245,14 @@ export async function sendTicketReplyEmail(args: {
 /**
  * Everyone a client email goes to: the organization's portal members and
  * its primary contact email from Client setup (a client created without a
- * portal invite has only that). Deduplicated case-insensitively.
+ * portal invite has only that). Deduplicated case-insensitively. Only
+ * active portal members can reply by email, so everyone else (the primary
+ * contact, unless a member uses that address, and disabled members) is a
+ * direct contact.
  */
-export async function listClientContactEmails(organizationId: string) {
+export async function listClientContactEmails(
+  organizationId: string,
+): Promise<ClientEmailRecipients> {
   const supabase = createAdminSupabaseClient();
   const [members, { data: organization, error }] = await Promise.all([
     getOrganizationMemberEmails(organizationId),
@@ -232,7 +268,12 @@ export async function listClientContactEmails(organizationId: string) {
   const primary = String(
     (organization as { primary_contact_email?: string | null } | null)?.primary_contact_email ?? "",
   ).trim();
-  return dedupeEmails([...members, ...(primary ? [primary] : [])]);
+  const portalMembers = dedupeEmails(members.active);
+  const memberKeys = new Set(portalMembers.map((email) => email.toLowerCase()));
+  const directContacts = dedupeEmails([...members.disabled, ...(primary ? [primary] : [])]).filter(
+    (email) => !memberKeys.has(email.toLowerCase()),
+  );
+  return { portalMembers, directContacts };
 }
 
 
@@ -242,10 +283,25 @@ export async function listClientContactEmails(organizationId: string) {
  */
 export async function sendTicketDoneEmail(args: {
   to: string[];
+  audience: EmailAudience;
   ticketId: string;
   title: string;
 }) {
   if (args.to.length === 0) return;
+  if (args.audience === "direct") {
+    // No portal account: no reply address, no portal link.
+    await sendEmail({
+      operation: "ticket_done",
+      to: args.to,
+      subject: toEmailSubject(`Done: ${args.title}`),
+      html: `
+      <p>Your ticket <strong>${escapeHtml(args.title)}</strong> is done.</p>
+      <p>Something not right? Text me at <strong>${escapeHtml(SMS_BUSINESS_NUMBER)}</strong> or email me at <a href="mailto:${escapeHtml(LEGAL_CONTACT_EMAIL)}">${escapeHtml(LEGAL_CONTACT_EMAIL)}</a>.</p>
+    `,
+      text: `Your ticket "${args.title}" is done. Something not right? Text me at ${SMS_BUSINESS_NUMBER} or email me at ${LEGAL_CONTACT_EMAIL}.`,
+    });
+    return;
+  }
   const portalUrl = getPortalTicketUrl(args.ticketId);
   const replyTo = getTicketReplyTo(args.ticketId);
   // Only promise an email reply reopens the Ticket when one can reach it.
