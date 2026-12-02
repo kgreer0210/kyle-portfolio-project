@@ -5,6 +5,8 @@ import { parseLoggedTicketInput } from "@/lib/loggedTicketSuggestion";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import type { BillingType } from "@/types/crm";
+import { errorSummary } from "@/lib/safeError";
+import { MAX_SHARE_CHUNKS, shareCookieName, shareCookieOptions } from "@/lib/sharedTextHandoff";
 
 // Triage (an LLM call) runs after the response.
 export const maxDuration = 60;
@@ -46,9 +48,14 @@ export async function POST(request: NextRequest) {
     // Triage and the Notion task run after the response.
     after(created.followUp);
 
-    return NextResponse.json({ ticketId: created.ticket.id }, { status: 201 });
+    const response = NextResponse.json({ ticketId: created.ticket.id }, { status: 201 });
+    // The shared text is logged now: drop its handoff cookies.
+    for (let index = 0; index < MAX_SHARE_CHUNKS; index += 1) {
+      response.cookies.set(shareCookieName(index), "", { ...shareCookieOptions, maxAge: 0 });
+    }
+    return response;
   } catch (error) {
-    console.error("Logged ticket create route error:", error);
+    console.error("Logged ticket create route error:", errorSummary(error));
     return jsonError("Unable to log the ticket.", 500);
   }
 }

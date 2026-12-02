@@ -3,6 +3,7 @@ import { requireApiClientUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { maxTicketAttachmentsPerSubmission } from "@/lib/crm";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
+import { errorSummary } from "@/lib/safeError";
 
 // Triage (an LLM call) runs after the response; the default serverless
 // timeout is too tight once that's added.
@@ -60,7 +61,7 @@ export async function POST(request: NextRequest) {
         files,
       });
     } catch (ticketError) {
-      console.error("Ticket creation error:", ticketError);
+      console.error("Ticket creation error:", errorSummary(ticketError));
       return jsonError("Unable to create ticket.", 500);
     }
 
@@ -70,7 +71,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ ticketId: created.ticket.id }, { status: 201 });
   } catch (error) {
-    console.error("Ticket create route error:", error);
+    console.error("Ticket create route error:", errorSummary(error));
     return jsonError("An unexpected error occurred while creating the ticket.", 500);
   }
 }

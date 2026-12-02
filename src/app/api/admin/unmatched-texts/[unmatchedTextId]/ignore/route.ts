@@ -3,6 +3,7 @@ import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { isRowId } from "@/lib/adminRouteInput";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
+import { errorSummary } from "@/lib/safeError";
 
 interface RouteParams {
   params: Promise<{ unmatchedTextId: string }>;
@@ -29,7 +30,7 @@ export async function POST(_request: Request, { params }: RouteParams) {
         return jsonError(`That text was already ${result.outcome}.`, 409);
     }
   } catch (error) {
-    console.error("Unmatched text ignore route error:", error);
+    console.error("Unmatched text ignore route error:", errorSummary(error));
     return jsonError("Unable to ignore the text.", 500);
   }
 }

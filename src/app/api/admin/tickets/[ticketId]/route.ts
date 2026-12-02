@@ -9,6 +9,7 @@ import {
   ticketPriorityLabels,
 } from "@/lib/crm";
 import { createAdminSupabaseClient } from "@/lib/supabase";
+import { errorSummary } from "@/lib/safeError";
 
 interface RouteParams {
   params: Promise<{
@@ -91,7 +92,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       .maybeSingle();
 
     if (ticketLookupError) {
-      console.error("Ticket lookup error:", ticketLookupError);
+      console.error("Ticket lookup error:", errorSummary(ticketLookupError));
       return jsonError("Unable to load the ticket.", 500);
     }
 
@@ -105,7 +106,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       .eq("id", ticket.id);
 
     if (updateError) {
-      console.error("Ticket meta update error:", updateError);
+      console.error("Ticket meta update error:", errorSummary(updateError));
       return jsonError("Unable to update the ticket.", 500);
     }
 
@@ -158,13 +159,13 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
         });
 
       if (noteError) {
-        console.error("Ticket meta audit note error:", noteError);
+        console.error("Ticket meta audit note error:", errorSummary(noteError));
       }
     }
 
     return NextResponse.json({ ok: true });
   } catch (error) {
-    console.error("Ticket meta route error:", error);
+    console.error("Ticket meta route error:", errorSummary(error));
     return jsonError("An unexpected error occurred while updating the ticket.", 500);
   }
 }

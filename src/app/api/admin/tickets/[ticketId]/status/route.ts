@@ -4,6 +4,7 @@ import { isRowId, parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
+import { errorSummary } from "@/lib/safeError";
 
 interface RouteParams {
   params: Promise<{
@@ -46,7 +47,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
         return NextResponse.json({ ok: true });
     }
   } catch (error) {
-    console.error("Ticket status route error:", error);
+    console.error("Ticket status route error:", errorSummary(error));
     return jsonError("An unexpected error occurred while updating the ticket.", 500);
   }
 }

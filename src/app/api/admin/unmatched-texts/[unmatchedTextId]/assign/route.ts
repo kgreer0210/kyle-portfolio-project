@@ -6,6 +6,7 @@ import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import type { BillingType } from "@/types/crm";
+import { errorSummary } from "@/lib/safeError";
 
 // Triage (an LLM call) runs after the response.
 export const maxDuration = 60;
@@ -74,7 +75,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         return jsonError("That number is already saved to another client.", 409);
     }
   } catch (error) {
-    console.error("Unmatched text assign route error:", error);
+    console.error("Unmatched text assign route error:", errorSummary(error));
     return jsonError("Unable to assign the text.", 500);
   }
 }

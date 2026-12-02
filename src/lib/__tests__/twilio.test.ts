@@ -122,6 +122,9 @@ describe("createTwilioSmsGateway", () => {
     expect(result).toEqual({ providerMessageId: null });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(info).toHaveBeenCalled();
+    // Logs never name the recipient, even in part.
+    const logged = info.mock.calls.flat().map(String).join(" ");
+    expect(logged).not.toMatch(/0101|4785/);
     info.mockRestore();
   });
 
@@ -162,13 +165,25 @@ describe("createTwilioSmsGateway", () => {
     info.mockRestore();
   });
 
-  it("throws when Twilio refuses the send", async () => {
-    const fetchImpl = vi.fn<typeof fetch>(async () => new Response("blocked", { status: 400 }));
-    await expect(
-      createTwilioSmsGateway({ ...config, smsMode: "live" }, fetchImpl).send({
-        to: "+14785550101",
-        body: "Got it",
-      }),
-    ).rejects.toThrow(/Twilio send failed \(400\)/);
+  it("throws with only the status and Twilio's error code, never the response body", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      Response.json(
+        {
+          code: 21610,
+          message: "Attempt to send to unsubscribed recipient +14785550101: Got it",
+          more_info: "https://www.twilio.com/docs/errors/21610",
+        },
+        { status: 400 },
+      ),
+    );
+    const sending = createTwilioSmsGateway({ ...config, smsMode: "live" }, fetchImpl).send({
+      to: "+14785550101",
+      body: "Got it",
+    });
+    await expect(sending).rejects.toMatchObject({ operation: "twilio send", status: 400, code: "21610" });
+    const error = await sending.catch((caught: unknown) => caught);
+    expect(JSON.stringify({ ...(error as object), message: (error as Error).message })).not.toMatch(
+      /4785550101|Got it/,
+    );
   });
 });

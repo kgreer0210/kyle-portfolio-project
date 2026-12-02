@@ -163,15 +163,17 @@ task, request, update, or SOW storage; project work lives in Notion.
 
 ### Client setup
 
-Creating a client (`/api/admin/clients`, and the project-create path) never
-sends a portal invite. "Send portal invite" on the client record
+Creating a client (`/api/admin/clients`) never sends a portal invite. "Send portal invite" on the client record
 (`/api/admin/clients/[organizationId]/invite`) is the only invite path, and it
 is optional.
 
 Each client contact can have mobile numbers in `contact_phone_numbers`:
 stored in E.164, unique across all clients so a text matches one contact.
 Admins manage them; organization members can only read their own
-organization's numbers (RLS). Normalization and duplicate detection are pure
+organization's numbers (RLS). The signed-in role has an explicit `select`
+grant on `contact_phone_numbers` and `organization_notion_links` (RLS picks
+the rows); writes go through the service role. Pages that read them throw on
+a failed query instead of showing an empty list Kyle might save over. Normalization and duplicate detection are pure
 in `src/lib/contactPhones.ts` (numbers without `+` are read as US/NANP);
 `src/lib/contactPhoneStore.ts` checks stored numbers and replaces an
 organization's list through the `replace_contact_phones` database function
@@ -224,8 +226,14 @@ webhook must be configured with exactly that URL. It then calls the desk's
   (see "Unmatched texts" below). Carrier keywords (STOP,
   START, HELP, ...) never create or join Tickets; see "Texting opt-out" below.
 - Each Twilio `MessageSid` is claimed in `inbound_texts` (service-role only,
-  never client-readable) before the desk acts, so a retried webhook does
-  nothing. A failure releases the claim so Twilio's retry can succeed.
+  never client-readable), so a retried webhook does nothing. A text that
+  joins a Ticket is written in one transaction
+  (`desk_append_client_text`: the claim, the client message, its
+  `inbound_texts.message_id` link, and the Ticket's last activity and
+  reopen), so a failure leaves nothing and a replay never posts twice. Steps
+  after that commit (the Notion reopen, Kyle's alert) are logged on failure,
+  never thrown. A text that opens a Ticket is claimed first and the claim is
+  released if creating the Ticket fails.
 - The 3-day join rule: a text joins the organization's most recently active
   Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
   reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
@@ -234,8 +242,10 @@ webhook must be configured with exactly that URL. It then calls the desk's
   Tickets.
 - Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
-  number, instead of a client email (or by email if that number opted out).
-  The Done notice does the same (`doneText`, emailed if the text isn't sent).
+  number, instead of a client email. The number must still be saved to the
+  Ticket's client with texting on; a former contact, a number now saved to
+  another client, an opted-out number, or any send failure gets the client
+  email instead. The Done notice does the same (`doneText`).
 
 ### Relay alerts and Relay replies (ADR-0002)
 
@@ -250,14 +260,22 @@ after triage and carries its triage flags (`⚠ likely out of scope`,
 `⚠ urgent`, `⚠ major work`, `⚠ missing info`); later alerts don't. Format and
 flags live in `src/lib/ticketDesk/rules.ts`. Each alert is logged in
 `relay_alerts` (Ticket, message, text, time sent, Twilio SID; admins read,
-service role writes). Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
+service role writes). Only an alert Twilio accepted (a non-null SID) can be
+answered: one the gateway didn't send (`SMS_GATEWAY_MODE` not `live`) is
+logged for the record, but reply routing and the 7-day guard skip it.
+Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
 
 Kyle's text back to the Business number is a Relay reply:
 
 - A plain reply goes to the Ticket in his most recent alert; `#12 …` goes to
-  Ticket 12; `#new …` splits the client's latest text (one that joined the
-  alerted Text Ticket) into a new Text Ticket, replies there if text follows,
-  and alerts Kyle with the new number.
+  Ticket 12; `#new …` splits the client's latest Business-number text that
+  joined the alerted Ticket (any Channel; never the text that opened a Text
+  Ticket) into a new Text Ticket. The text's message moves to the new Ticket
+  with its `inbound_texts` link (found by `inbound_texts.message_id`), both
+  Tickets get an internal note, and it replies there if text follows. The
+  split and the reply's log row commit together (`desk_split_text`), so it
+  happens once. The new Ticket is triaged after the response, then Kyle's
+  alert with its number and triage flags goes out, then its Notion task.
 - It is accepted only if it answers an alert from the last 7 days (for `#12`,
   an alert about Ticket 12). This guards against caller-ID spoofing. Never
   log or treat any other text as an alert.
@@ -268,7 +286,9 @@ Kyle's text back to the Business number is a Relay reply:
   instead.
 - Every reply is logged in `relay_replies` by Twilio `MessageSid` (so a
   retried webhook posts once) with its outcome: relayed, split, or rejected
-  plus the reason. A rejected reply also texts Kyle a short notice (not an
+  plus the reason. Kyle's message and the row's `message_id` commit together
+  (`desk_post_relay_reply`); once a reply has posted or split, a later
+  failure keeps its claim, and delivery failures are logged, not retried. A rejected reply also texts Kyle a short notice (not an
   alert, so it can't be answered).
 - A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
   a keyword (consent row; Twilio sends the reply), never relayed to a
@@ -292,12 +312,13 @@ to the sender.
   (`[unknown] +14785550999: …`, `formatUnmatchedAlert` in `rules.ts`), logged
   in `relay_alerts` with `unmatched_text_id` instead of `ticket_id`.
 - Kyle assigns it to a client from `/admin/tickets/unmatched`
-  (`POST /api/admin/unmatched-texts/[id]/assign`, with the contact name):
-  the desk saves the number to `contact_phone_numbers` (refused if another
-  client has it), opens a Text Ticket from the text (other pending texts from
-  the same number join that Ticket), links the inbound texts so replies go
-  back by SMS, and after the response runs triage, the Notion task and the
-  welcome text. No acknowledgement or Relay alert: Kyle acted himself. The
+  (`POST /api/admin/unmatched-texts/[id]/assign`, with the contact name).
+  One transaction (`desk_assign_unmatched_texts`) saves the number to
+  `contact_phone_numbers` (refused if another client has it), opens a Text
+  Ticket from the oldest pending text from that number (the rest join it),
+  and links the inbound texts so replies go back by SMS; a failure leaves
+  nothing, and a repeat finds it already assigned. After the response the
+  desk runs triage, the Notion task and the welcome text. No acknowledgement or Relay alert: Kyle acted himself. The
   next text from that number matches the client automatically.
 - Ignoring one (the admin list's Ignore button,
   `POST /api/admin/unmatched-texts/[id]/ignore`, or an IGNORE Relay reply)
@@ -411,7 +432,9 @@ sets the task back to To do. Nothing else syncs.
 Done comes back by polling, not a webhook: `GET /api/cron/notion-sync`
 (Vercel Cron in `vercel.json`, `Authorization: Bearer $CRON_SECRET`, checked by
 `src/lib/cronAuth.ts`) runs the desk's `syncNotionTasks`, which sets a Ticket
-whose task is Done to Done and sends the single Done notice. The schedule is
+whose task is Done to Done and sends the single Done notice. The Done is
+fenced on the Ticket's `updated_at` read with the task: a Ticket that
+changed since (reopened by a client message, say) is left for the next run. The schedule is
 daily because Vercel Hobby only allows daily crons; on Pro, change it to e.g.
 `*/15 * * * *`. `ticket_notion_tasks.notion_status` records what the desk last
 saw or set, so a repeated or stale Done never sends a second notice.
@@ -421,7 +444,17 @@ page through `PUT /api/admin/clients/[organizationId]/notion`) and Ticket task
 IDs (`ticket_notion_tasks`) are admin-only tables with no member RLS policy;
 never move them onto client-readable rows. A Notion failure never blocks a
 Ticket or its emails, and is logged without content (status and error code
-only). With `NOTION_API_TOKEN` or `NOTION_TASKS_DATABASE_ID` unset, Notion sync
+only).
+
+#### Logging
+
+Desk, Twilio and ticket-route logs carry no personal data: an operation
+name, the error's class name, and an allowlisted HTTP status or error code
+(`errorSummary` and `safeOperationError` in `src/lib/safeError.ts`). Never
+log a raw Supabase error (its `message`/`details` can echo a phone number or
+message text), a Twilio response body, a phone number or part of one, or a
+message body. The Twilio gateway throws only its status and numeric error
+code. With `NOTION_API_TOKEN` or `NOTION_TASKS_DATABASE_ID` unset, Notion sync
 is off.
 
 ### Authentication and passkeys
@@ -435,7 +468,20 @@ log secrets, challenges, magic links, or full authentication assertions.
 
 Use a new timestamped file in `supabase/migrations/` for schema changes. Do not
 rewrite an applied migration. Preserve RLS and grants, and consider both admin
-and organization-member access for CRM tables.
+and organization-member access for CRM tables. Grant table privileges
+explicitly (`grant select ... to authenticated` next to the RLS policies for
+anything the signed-in connection reads); new tables don't get default
+grants on every project.
+
+`supabase/tests/run-ticket-desk-tests.sh` (Docker; `sg docker -c '...'` if
+needed) applies every migration in order to a throwaway Supabase Postgres
+and runs `sms_consents.test.sql` and `ticket_desk.test.sql` (the desk's
+transactional functions and grants). Run it after changing a migration.
+Never point it at a real project.
+
+`retell_calls` is deliberately retained (#163): the Retell voice agent is
+retired, but that table was never created by a migration in this repo, so
+none drops it.
 
 ## Client workspace
 
@@ -457,9 +503,12 @@ keyboard navigation and retains mounted form state when changing tabs. New
 clients are created contact-only at `/admin/clients/new`.
 The admin layout alone links the installable web-app manifest
 (`/admin.webmanifest`, defined in `src/lib/adminManifest.ts`; icons in
-`public/icons/`). Its GET Web Share Target opens the quick-add screen
-`/admin/tickets/new` with the shared text in the query string; the middleware
-keeps the query string through the login redirect. The screen asks
+`public/icons/`). Its Web Share Target is a POST to `/api/share-target`,
+which puts the shared text in short-lived httpOnly cookies scoped to
+`/admin/tickets/new` and redirects there with only an opaque `?share=`
+reference (`src/lib/sharedTextHandoff.ts`); the middleware keeps that query
+string through the login redirect. Client text never goes in a URL. Logging
+the Ticket clears the cookies. The screen asks
 `/api/admin/tickets/logged/suggest` for an AI client and title
 (`src/lib/loggedTicketSuggestion.ts`), which Kyle can change before confirming.
 Keep admin surface styles scoped under `.admin-workspace` or `.admin-panel`;

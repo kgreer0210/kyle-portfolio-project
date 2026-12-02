@@ -64,8 +64,8 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly relayReplies: Array<RelayReplyClaim & Partial<RelayReplyOutcome>>;
   /** Kyle's admin profile, the author of his Relay replies; null to remove it. */
   adminAuthor: { id: string; email: string } | null;
-  /** Claimed inbound texts, with the Ticket each was linked to. */
-  readonly inboundTexts: Array<InboundTextClaim & { ticketId: string | null }>;
+  /** Claimed inbound texts, with the Ticket and client message each was linked to. */
+  readonly inboundTexts: Array<InboundTextClaim & { ticketId: string | null; messageId: string | null }>;
   /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
   readonly smsConsents: TextKeywordConsent[];
   /** Contact numbers that got their Client setup welcome text, with when. */
@@ -101,6 +101,33 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   let ticketSeq = 0;
   let unmatchedSeq = 0;
   let messageSeq = 0;
+  // Stands in for tickets.updated_at: every write to a Ticket changes it.
+  let revisionSeq = 0;
+  const nextRevision = () => `rev-${(revisionSeq += 1)}`;
+
+  function insertMessage(input: NewMessage): DeskMessage {
+    messageSeq += 1;
+    const message: DeskMessage = {
+      id: `message-${messageSeq}`,
+      ticketId: input.ticketId,
+      organizationId: input.organizationId,
+      authorId: input.authorId,
+      visibility: input.visibility,
+      channel: input.channel,
+      body: input.body,
+      isSystem: input.isSystem,
+      externalMessageId: input.externalMessageId ?? null,
+      createdAt: input.createdAt,
+    };
+    messages.push(message);
+    return message;
+  }
+
+  function patchTicket(ticketId: string, patch: TicketPatch) {
+    const ticket = tickets.get(ticketId);
+    if (!ticket) throw new Error(`No ticket ${ticketId}`);
+    tickets.set(ticketId, { ...ticket, ...patch, revision: nextRevision() });
+  }
 
   function organizationName(organizationId: string) {
     return organizations.get(organizationId)?.name ?? "Unknown organization";
@@ -118,6 +145,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       aiTriagedAt: null,
       ...input,
       ...overrides,
+      revision: nextRevision(),
     };
     tickets.set(ticket.id, ticket);
     return { ...ticket };
@@ -188,21 +216,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
           return { message: { ...existing }, duplicate: true };
         }
       }
-      messageSeq += 1;
-      const message: DeskMessage = {
-        id: `message-${messageSeq}`,
-        ticketId: input.ticketId,
-        organizationId: input.organizationId,
-        authorId: input.authorId,
-        visibility: input.visibility,
-        channel: input.channel,
-        body: input.body,
-        isSystem: input.isSystem,
-        externalMessageId: input.externalMessageId ?? null,
-        createdAt: input.createdAt,
-      };
-      messages.push(message);
-      return { message: { ...message }, duplicate: false };
+      return { message: { ...insertMessage(input) }, duplicate: false };
     },
 
     async attachFiles({ files, ...rest }) {
@@ -215,7 +229,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (options?.expectedStatus && ticket.status !== options.expectedStatus) {
         return false;
       }
-      tickets.set(ticketId, { ...ticket, ...patch });
+      if (options?.expectedRevision && ticket.revision !== options.expectedRevision) {
+        return false;
+      }
+      patchTicket(ticketId, patch);
       return true;
     },
 
@@ -247,8 +264,34 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
         return false;
       }
-      inboundTexts.push({ ...claim, ticketId: null });
+      inboundTexts.push({ ...claim, ticketId: null, messageId: null });
       return true;
+    },
+
+    async appendClientText({ claim, ticketId, body }) {
+      // One transaction, like desk_append_client_text: all or nothing.
+      if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return null;
+      }
+      const ticket = tickets.get(ticketId);
+      if (!ticket) throw new Error(`No ticket ${ticketId}`);
+      const message = insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId: null,
+        visibility: "public",
+        channel: "text",
+        body,
+        isSystem: false,
+        createdAt: claim.receivedAt,
+      });
+      inboundTexts.push({ ...claim, ticketId, messageId: message.id });
+      const reopens = ticket.status === "waiting_on_client" || ticket.status === "done";
+      patchTicket(ticketId, {
+        lastActivityAt: claim.receivedAt,
+        ...(reopens ? { status: "open" as const, doneAt: null } : {}),
+      });
+      return { messageId: message.id, previousStatus: ticket.status };
     },
 
     async linkInboundText(providerMessageId, ticketId) {
@@ -333,7 +376,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async listNotionTasksForUnfinishedTickets() {
       return [...notionTasks.values()]
         .filter((task) => tickets.get(task.ticketId)?.status !== "done")
-        .map((task) => ({ ...task }));
+        .map((task) => ({ ...task, ticketRevision: tickets.get(task.ticketId)?.revision ?? "" }));
     },
 
     async recordRelayAlert(alert) {
@@ -344,6 +387,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       // Latest sent wins; among equal times, the one recorded last.
       let latest: RelayAlert | null = null;
       for (const alert of relayAlerts) {
+        // Only alerts Twilio accepted can be answered.
+        if (alert.providerMessageId === null) continue;
         if (alert.sentAt < since) continue;
         if (ticketId !== undefined && alert.ticketId !== ticketId) continue;
         if (!latest || alert.sentAt >= latest.sentAt) latest = alert;
@@ -361,24 +406,81 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async findLatestJoinedText(ticketId) {
-      const message = messages
-        .filter(
-          (entry) =>
-            entry.ticketId === ticketId &&
-            entry.channel === "text" &&
-            entry.authorId === null &&
-            !entry.isSystem &&
-            entry.visibility === "public",
-        )
-        .at(-1);
-      const inbound = inboundTexts.filter((entry) => entry.ticketId === ticketId).at(-1);
-      if (!message || !inbound) return null;
-      return {
+      // Through the inbound text's direct link to its message.
+      let latest: (typeof inboundTexts)[number] | null = null;
+      for (const text of inboundTexts) {
+        if (text.ticketId !== ticketId || !text.messageId) continue;
+        if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
+      }
+      const message = latest && messages.find((entry) => entry.id === latest.messageId);
+      if (!latest || !message) return null;
+      return { messageId: message.id, body: message.body, fromNumber: latest.fromNumber };
+    },
+
+    async splitText({ relayProviderMessageId, messageId, fromTicketId, title, at }) {
+      // One transaction, like desk_split_text: all or nothing.
+      const reply = relayReplies.find((entry) => entry.providerMessageId === relayProviderMessageId);
+      if (!reply || reply.outcome || reply.messageId) return null;
+      const from = tickets.get(fromTicketId);
+      const inbound = inboundTexts.find(
+        (entry) => entry.messageId === messageId && entry.ticketId === fromTicketId,
+      );
+      const message = messages.find((entry) => entry.id === messageId && entry.ticketId === fromTicketId);
+      if (!from || !inbound || !message) return null;
+
+      const ticket = insertTicket({
+        organizationId: from.organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title,
+        description: message.body,
+        createdAt: at,
+      });
+      message.ticketId = ticket.id;
+      inbound.ticketId = ticket.id;
+      const note = (ticketId: string, body: string) =>
+        insertMessage({
+          ticketId,
+          organizationId: from.organizationId,
+          authorId: null,
+          visibility: "internal",
+          channel: "text",
+          body,
+          isSystem: true,
+          createdAt: at,
+        });
+      note(from.id, `Split into #${ticket.number}.`);
+      note(ticket.id, `Split from #${from.number}.`);
+      Object.assign(reply, { outcome: "split", ticketId: ticket.id });
+      return { ticketId: ticket.id };
+    },
+
+    async postRelayReplyMessage({ providerMessageId, ticketId, authorId, body, at }) {
+      // One transaction, like desk_post_relay_reply.
+      const reply = relayReplies.find((entry) => entry.providerMessageId === providerMessageId);
+      if (!reply || reply.messageId) return null;
+      const ticket = tickets.get(ticketId);
+      if (!ticket) throw new Error(`No ticket ${ticketId}`);
+      const message = insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId,
+        visibility: "public",
+        channel: "text",
+        body,
+        isSystem: false,
+        createdAt: at,
+      });
+      Object.assign(reply, {
         messageId: message.id,
-        body: message.body,
-        providerMessageId: inbound.providerMessageId,
-        fromNumber: inbound.fromNumber,
-      };
+        ticketId: reply.ticketId ?? ticketId,
+        outcome: reply.outcome ?? "relayed",
+      });
+      patchTicket(ticketId, { lastActivityAt: at });
+      return message.id;
     },
 
     async claimRelayReply(claim) {
@@ -395,7 +497,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async releaseRelayReply(providerMessageId) {
-      const index = relayReplies.findIndex((reply) => reply.providerMessageId === providerMessageId);
+      // A reply that already posted or split keeps its claim.
+      const index = relayReplies.findIndex(
+        (reply) => reply.providerMessageId === providerMessageId && !reply.outcome && !reply.messageId,
+      );
       if (index >= 0) relayReplies.splice(index, 1);
     },
 
@@ -436,11 +541,51 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return true;
     },
 
-    async saveContactPhone(phone) {
-      // Mirrors the global unique number.
-      if (contactPhones.some((entry) => entry.phoneE164 === phone.phoneE164)) return false;
-      contactPhones.push({ ...phone });
-      return true;
+    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, titles, at }) {
+      // One transaction, like desk_assign_unmatched_texts: all or nothing.
+      const clicked = unmatchedTexts.find((entry) => entry.id === unmatchedTextId);
+      if (!clicked) return { status: "not_found" };
+      if (clicked.outcome !== "pending") {
+        return { status: "already_resolved", outcome: clicked.outcome };
+      }
+      const owner = contactPhones.find((entry) => entry.phoneE164 === clicked.fromNumber);
+      if (owner && owner.organizationId !== organizationId) return { status: "number_taken" };
+
+      const pending = unmatchedTexts
+        .filter((entry) => entry.fromNumber === clicked.fromNumber && entry.outcome === "pending")
+        .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+      const first = pending[0];
+      const ticket = insertTicket({
+        organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title: titles[first.id] || "Text message",
+        description: first.body,
+        createdAt: at,
+      });
+      if (!owner) contactPhones.push({ organizationId, contactName, phoneE164: clicked.fromNumber });
+      for (const text of pending) {
+        const message =
+          text === first
+            ? null
+            : insertMessage({
+                ticketId: ticket.id,
+                organizationId,
+                authorId: null,
+                visibility: "public",
+                channel: "text",
+                body: text.body,
+                isSystem: false,
+                createdAt: text.receivedAt,
+              });
+        const inbound = inboundTexts.find((entry) => entry.providerMessageId === text.providerMessageId);
+        if (inbound) Object.assign(inbound, { ticketId: ticket.id, messageId: message?.id ?? null });
+        Object.assign(text, { outcome: "assigned", organizationId, ticketId: ticket.id, resolvedAt: at });
+      }
+      return { status: "assigned", ticketId: ticket.id, savedContact: !owner };
     },
   };
 }

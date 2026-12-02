@@ -60,8 +60,8 @@ export async function middleware(request: NextRequest) {
   if (!user && (requiresPortalAuth || requiresAdminAuth)) {
     const loginUrl = request.nextUrl.clone();
     loginUrl.pathname = "/login";
-    // Keep the query string: a share to the quick-add screen carries the
-    // shared text there (GET share_target).
+    // Keep the query string: a share to the quick-add screen carries its
+    // opaque `share` reference there (never the text itself).
     loginUrl.search = "";
     loginUrl.searchParams.set("next", `${pathname}${request.nextUrl.search}`);
     return NextResponse.redirect(loginUrl);

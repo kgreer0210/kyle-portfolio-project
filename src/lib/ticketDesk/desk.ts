@@ -39,6 +39,7 @@ import {
   textJoinsTicket,
   textTicketTitle,
 } from "@/lib/ticketDesk/rules";
+import { errorSummary } from "@/lib/safeError";
 import { planTicketStatusChange } from "@/lib/ticketStatus";
 import {
   assessBillability,
@@ -109,6 +110,11 @@ export interface SetTicketStateInput {
   status: unknown;
   /** Who changed it; null for a change that came from Notion. */
   actorId: string | null;
+  /**
+   * The Ticket's revision when the caller read it. If the Ticket changed
+   * since (a client reopened it, say), nothing is applied: `conflict`.
+   */
+  expectedRevision?: string;
 }
 
 export type SetTicketStateResult =
@@ -263,28 +269,19 @@ export interface NotionSyncResult {
 
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
+/**
+ * Failures are logged without content: the operation, the error's name and
+ * any allowlisted status or code (`errorSummary`), never a message, a
+ * database detail or a provider response that could echo a number or text.
+ */
 function logFailure(what: string) {
   return (error: unknown) => {
-    console.error(`[ticket-desk] ${what}:`, error);
+    console.error(`[ticket-desk] ${what}:`, errorSummary(error));
   };
 }
 
-/**
- * Notion failures are logged without content: only the error's name and any
- * HTTP status or API code, never a message that could echo Ticket text.
- */
 function logNotionFailure(what: string) {
-  return (error: unknown) => {
-    const detail: Record<string, unknown> = {
-      name: error instanceof Error ? error.name : typeof error,
-    };
-    if (error && typeof error === "object") {
-      const { status, code } = error as { status?: unknown; code?: unknown };
-      if (typeof status === "number") detail.status = status;
-      if (typeof code === "string") detail.code = code;
-    }
-    console.error(`[ticket-desk] Notion ${what} failed:`, detail);
-  };
+  return logFailure(`Notion ${what} failed`);
 }
 
 /**
@@ -439,13 +436,23 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * Kyle's reply (or the Done notice) on a Text Ticket goes to the client as
-   * a text from the Business number, to whoever last texted about it.
-   * Returns false when it wasn't sent, so the caller can email instead.
+   * a text from the Business number, to whoever last texted about it, but
+   * only while that number is still saved to the Ticket's client: a former
+   * contact, or a number now saved to another client, gets nothing. Texting
+   * off and opt-outs are checked by `sendText`. Returns false when it
+   * wasn't sent, so the caller can email instead.
    */
   async function textReplyToClient(ticket: DeskTicket, body: string): Promise<boolean> {
     const to = await store.findTextNumberForTicket(ticket.id);
     if (!to) {
       console.warn(`[ticket-desk] no number to text for ticket #${ticket.number}; emailing`);
+      return false;
+    }
+    const contact = await store.findContactByPhone(to);
+    if (contact?.organizationId !== ticket.organizationId) {
+      console.info(
+        `[ticket-desk] last texting number is no longer saved to ticket #${ticket.number}'s client; emailing`,
+      );
       return false;
     }
     const sent = await sendText({ to, body });
@@ -575,6 +582,7 @@ export function createTicketDesk(ports: DeskPorts) {
     ticket: DeskTicket,
     billingType: BillingType | null,
     attachmentNames: string[],
+    alertText: string = newTicketAlertText(ticket),
   ) {
     const summary = await runTriage(ticket, billingType, attachmentNames);
     const triaged = summary
@@ -582,7 +590,7 @@ export function createTicketDesk(ports: DeskPorts) {
       : ticket;
     await Promise.all([
       // The first alert for a Ticket carries its triage flags; later ones don't.
-      relayToKyle(ticket, newTicketAlertText(ticket), null, relayTriageFlags(summary)),
+      relayToKyle(ticket, alertText, null, relayTriageFlags(summary)),
       startNotionTask(triaged, summary?.summary ?? null),
     ]);
   }
@@ -639,34 +647,39 @@ export function createTicketDesk(ports: DeskPorts) {
     return { status: "posted", messageId: message.id };
   }
 
-  async function handleClientText(
+  /**
+   * A saved client's text joins their latest Ticket. The claim, the message
+   * and the Ticket update commit together (`appendClientText`), so a retried
+   * webhook finds the claim and posts nothing; what follows (the Notion
+   * reopen, Kyle's Relay alert) never throws.
+   */
+  async function joinClientText(
+    input: ClientTextInput,
+    contact: TextContact,
+    latest: DeskTicket,
+    receivedAt: string,
+  ): Promise<ClientTextResult> {
+    const body = textBodyWithMedia(input.body, input.mediaCount);
+    const appended = await store.appendClientText({
+      claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt },
+      ticketId: latest.id,
+      body,
+    });
+    if (!appended) return { status: "duplicate" };
+
+    if (appended.previousStatus === "done") {
+      await reopenNotionTask(latest.id);
+    }
+    await relayToKyle(latest, body, appended.messageId, [], "text");
+    return { status: "joined", ticket: latest, messageId: appended.messageId };
+  }
+
+  async function openTextTicket(
     input: ClientTextInput,
     contact: TextContact,
     receivedAt: string,
-  ): Promise<Extract<ClientTextResult, { status: "opened" | "joined" }>> {
+  ): Promise<Extract<ClientTextResult, { status: "opened" }>> {
     const body = textBodyWithMedia(input.body, input.mediaCount);
-    const latest = await store.findLatestTicket(contact.organizationId);
-
-    if (latest && textJoinsTicket(latest, clock.now())) {
-      const { message } = await store.addMessage({
-        ticketId: latest.id,
-        organizationId: latest.organizationId,
-        authorId: null,
-        visibility: "public",
-        channel: "text",
-        body,
-        isSystem: false,
-        createdAt: receivedAt,
-      });
-      const reopen = statusAfterReply(latest.status);
-      await store.updateTicket(latest.id, { lastActivityAt: receivedAt, ...(reopen ?? {}) });
-      if (reopen && latest.status === "done") {
-        await reopenNotionTask(latest.id);
-      }
-      await relayToKyle(latest, body, message.id, [], "text");
-      return { status: "joined", ticket: latest, messageId: message.id };
-    }
-
     const ticket = await store.createTicket({
       organizationId: contact.organizationId,
       createdBy: null,
@@ -697,6 +710,7 @@ export function createTicketDesk(ports: DeskPorts) {
         ticketId: string | null;
         unmatchedTextId?: string;
       }
+    | { status: "duplicate" }
     | Exclude<
         RelayReplyResult,
         { status: "rejected" } | { status: "duplicate" } | { status: "carrier_keyword" }
@@ -723,58 +737,69 @@ export function createTicketDesk(ports: DeskPorts) {
     return { status: "rejected", reason: "unmatched_text", ticketId: null, unmatchedTextId };
   }
 
-  /** Split the client's latest text on `from` into its own Text Ticket. */
+  /**
+   * Post Kyle's Relay reply on a Ticket and deliver it. The post commits
+   * with the reply's log row (`postRelayReplyMessage`), so a retried webhook
+   * never posts twice; delivery after that is logged on failure, never
+   * thrown, because the reply is already saved. Returns null if this reply
+   * already posted.
+   */
+  async function postRelayReply(
+    ticket: DeskTicket,
+    author: DeskAuthor,
+    body: string,
+    providerMessageId: string,
+  ): Promise<string | null> {
+    const messageId = await store.postRelayReplyMessage({
+      providerMessageId,
+      ticketId: ticket.id,
+      authorId: author.id,
+      body,
+      at: nowIso(),
+    });
+    if (!messageId) return null;
+    await deliverKyleReply(ticket, author, body).catch(logFailure("Relay reply delivery failed"));
+    return messageId;
+  }
+
+  /**
+   * `#new`: split the latest Business-number text that joined `from` (any
+   * Channel) into its own Text Ticket. The split commits with the reply's
+   * log row, so it happens once. The new Ticket's triage runs after the
+   * response and before Kyle's alert about it, so the alert carries its
+   * flags.
+   */
   async function splitLatestText(
     from: DeskTicket,
     author: DeskAuthor,
     body: string,
+    providerMessageId: string,
   ): Promise<RoutedReply> {
-    const latest = from.channel === "text" ? await store.findLatestJoinedText(from.id) : null;
+    const latest = await store.findLatestJoinedText(from.id);
     if (!latest) return { status: "rejected", reason: "nothing_to_split", ticketId: from.id };
 
-    const now = nowIso();
-    const ticket = await store.createTicket({
-      organizationId: from.organizationId,
-      createdBy: null,
-      type: "request",
-      channel: "text",
-      priority: "normal",
-      category: null,
+    const split = await store.splitText({
+      relayProviderMessageId: providerMessageId,
+      messageId: latest.messageId,
+      fromTicketId: from.id,
       title: textTicketTitle(latest.body),
-      description: latest.body,
-      createdAt: now,
+      at: nowIso(),
     });
-    // Replies about the new Ticket text whoever sent that text.
-    await store.linkInboundText(latest.providerMessageId, ticket.id);
-
-    const note = (ticketId: string, text: string) =>
-      store
-        .addMessage({
-          ticketId,
-          organizationId: from.organizationId,
-          authorId: null,
-          visibility: "internal",
-          channel: "text",
-          isSystem: true,
-          body: text,
-          createdAt: now,
-        })
-        .catch(logFailure("split note insert failed"));
-    await note(from.id, `Split into #${ticket.number}.`);
-    await note(ticket.id, `Split from #${from.number}.`);
+    if (!split) return { status: "rejected", reason: "nothing_to_split", ticketId: from.id };
+    const ticket = await store.getTicket(split.ticketId);
+    if (!ticket) throw new Error("Split Ticket not found after commit.");
 
     let messageId: string | null = null;
     if (body) {
-      const posted = await postReply(
-        { ticketId: ticket.id, author, body, channel: "text" },
-        "public",
-        false,
+      // The split is committed: a failed reply is logged, never retried as a
+      // second split.
+      messageId = await postRelayReply(ticket, author, body, providerMessageId).catch(
+        (error: unknown) => {
+          logFailure("Relay reply after split failed")(error);
+          return null;
+        },
       );
-      if (posted.status === "posted") messageId = posted.messageId;
     }
-
-    // Confirms the new number to Kyle; plain replies now reach the new Ticket.
-    await relayToKyle(ticket, `Split from #${from.number}: ${latest.body}`, null);
 
     return {
       status: "split",
@@ -782,17 +807,17 @@ export function createTicketDesk(ports: DeskPorts) {
       from,
       messageId,
       followUp: async () => {
-        const contact = await store
-          .findContactByPhone(latest.fromNumber)
-          .catch(() => null);
-        const summary = await runTriage(ticket, contact?.billingType ?? null, []);
-        await startNotionTask(ticket, summary?.summary ?? null);
+        const contact = await store.findContactByPhone(latest.fromNumber).catch(() => null);
+        const billingType =
+          contact?.organizationId === ticket.organizationId ? contact.billingType : null;
+        // Confirms the new number to Kyle; plain replies now reach the new Ticket.
+        await announceNewTicket(ticket, billingType, [], `Split from #${from.number}: ${latest.body}`);
       },
     };
   }
 
   /** Route one of Kyle's texts to a Ticket and deliver it (ADR-0002). */
-  async function routeRelayReply(text: string): Promise<RoutedReply> {
+  async function routeRelayReply(text: string, providerMessageId: string): Promise<RoutedReply> {
     const route = parseRelayReply(text);
     const since = new Date(clock.now().getTime() - RELAY_REPLY_WINDOW_MS).toISOString();
 
@@ -825,17 +850,11 @@ export function createTicketDesk(ports: DeskPorts) {
     const author = await store.findAdminAuthor();
     if (!author) return { status: "rejected", reason: "no_admin_profile", ticketId: ticket.id };
 
-    if (route.kind === "new") return splitLatestText(ticket, author, route.body);
+    if (route.kind === "new") return splitLatestText(ticket, author, route.body, providerMessageId);
 
-    const posted = await postReply(
-      { ticketId: ticket.id, author, body: route.body, channel: "text" },
-      "public",
-      false,
-    );
-    if (posted.status === "not_found") {
-      return { status: "rejected", reason: "unknown_ticket", ticketId: null };
-    }
-    return { status: "relayed", ticket, messageId: posted.messageId };
+    const messageId = await postRelayReply(ticket, author, route.body, providerMessageId);
+    if (!messageId) return { status: "duplicate" };
+    return { status: "relayed", ticket, messageId };
   }
 
   /** Text Kyle an "[unknown]" Relay alert and log it. Never throws. */
@@ -895,8 +914,6 @@ export function createTicketDesk(ports: DeskPorts) {
     await relayUnmatchedToKyle(unmatchedText);
     return { status: "unmatched", unmatchedText };
   }
-
-  const unassign = { outcome: "pending", organizationId: null, ticketId: null, resolvedAt: null } as const;
 
   async function resolvedOutcome(id: string): Promise<Exclude<UnmatchedTextOutcome, "pending">> {
     const current = await store.getUnmatchedText(id);
@@ -963,6 +980,11 @@ export function createTicketDesk(ports: DeskPorts) {
       if (!contact) return receiveUnmatchedText(input);
 
       const receivedAt = nowIso();
+      const latest = await store.findLatestTicket(contact.organizationId);
+      if (latest && textJoinsTicket(latest, clock.now())) {
+        return joinClientText(input, contact, latest, receivedAt);
+      }
+
       const claimed = await store.claimInboundText({
         providerMessageId: input.providerMessageId,
         fromNumber: contact.phoneE164,
@@ -971,7 +993,7 @@ export function createTicketDesk(ports: DeskPorts) {
       if (!claimed) return { status: "duplicate" };
 
       try {
-        const result = await handleClientText(input, contact, receivedAt);
+        const result = await openTextTicket(input, contact, receivedAt);
         await store
           .linkInboundText(input.providerMessageId, result.ticket.id)
           .catch(logFailure("inbound text link failed"));
@@ -1017,14 +1039,17 @@ export function createTicketDesk(ports: DeskPorts) {
 
       let routed: RoutedReply;
       try {
-        routed = await routeRelayReply(input.body);
+        routed = await routeRelayReply(input.body, input.providerMessageId);
       } catch (error) {
-        // Let the provider's retry try again rather than lose the reply.
+        // Let the provider's retry try again rather than lose the reply. A
+        // reply that already posted or split keeps its claim (see the port).
         await store
           .releaseRelayReply(input.providerMessageId)
           .catch(logFailure("Relay reply release failed"));
         throw error;
       }
+
+      if (routed.status === "duplicate") return routed;
 
       if (routed.status === "rejected") {
         console.warn(`[ticket-desk] Relay reply rejected: ${routed.reason}`);
@@ -1144,93 +1169,40 @@ export function createTicketDesk(ports: DeskPorts) {
       if (unmatched.outcome !== "pending") {
         return { status: "already_resolved", outcome: unmatched.outcome };
       }
+
+      // Every pending text from the number joins; the oldest opens the Ticket.
+      const pending = await store.listPendingUnmatchedTexts(unmatched.fromNumber);
+      const titles: Record<string, string> = {};
+      for (const text of [unmatched, ...pending]) titles[text.id] = textTicketTitle(text.body);
+
+      // One transaction: the number, the Ticket, the texts and their links.
+      const assigned = await store.assignUnmatchedTexts({
+        unmatchedTextId: unmatched.id,
+        organizationId: input.organization.id,
+        contactName: input.contactName,
+        titles,
+        at: nowIso(),
+      });
+      if (assigned.status !== "assigned") return assigned;
+
+      const ticket = await store.getTicket(assigned.ticketId);
+      if (!ticket) throw new Error("Assigned Ticket not found after commit.");
       const phoneE164 = unmatched.fromNumber;
-      const organizationId = input.organization.id;
-      const existing = await store.findContactByPhone(phoneE164);
-      if (existing && existing.organizationId !== organizationId) return { status: "number_taken" };
 
-      const now = nowIso();
-      const assignment = { outcome: "assigned", organizationId, resolvedAt: now } as const;
-      // Claimed first, so a concurrent assign or ignore can't also win.
-      if (!(await store.updateUnmatchedText(unmatched.id, assignment, { expectedOutcome: "pending" }))) {
-        return { status: "already_resolved", outcome: await resolvedOutcome(unmatched.id) };
-      }
-      const claimed: UnmatchedText[] = [unmatched];
-
-      try {
-        if (!existing) {
-          const saved = await store.saveContactPhone({
-            organizationId,
-            contactName: input.contactName,
-            phoneE164,
-          });
-          if (!saved) {
-            await store.updateUnmatchedText(unmatched.id, unassign, { expectedOutcome: "assigned" });
-            return { status: "number_taken" };
+      return {
+        status: "assigned",
+        ticket,
+        // After the commit: nothing here can leave a partial assignment.
+        followUp: async () => {
+          const summary = await runTriage(ticket, input.organization.billingType, []);
+          await startNotionTask(ticket, summary?.summary ?? null);
+          if (assigned.savedContact) {
+            await desk
+              .welcomeContactNumber(phoneE164)
+              .catch(logFailure("welcome text failed"));
           }
-        }
-
-        for (const other of await store.listPendingUnmatchedTexts(phoneE164)) {
-          if (await store.updateUnmatchedText(other.id, assignment, { expectedOutcome: "pending" })) {
-            claimed.push(other);
-          }
-        }
-        claimed.sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
-        const [first, ...rest] = claimed;
-
-        const ticket = await store.createTicket({
-          organizationId,
-          createdBy: null,
-          type: "request",
-          channel: "text",
-          priority: "normal",
-          category: null,
-          title: textTicketTitle(first.body),
-          description: first.body,
-          createdAt: now,
-        });
-        for (const text of rest) {
-          await store.addMessage({
-            ticketId: ticket.id,
-            organizationId,
-            authorId: null,
-            visibility: "public",
-            channel: "text",
-            body: text.body,
-            isSystem: false,
-            createdAt: text.receivedAt,
-          });
-        }
-        for (const text of claimed) {
-          await store.updateUnmatchedText(text.id, { ticketId: ticket.id }, { expectedOutcome: "assigned" });
-          // Kyle's replies on the Ticket text this number.
-          await store
-            .linkInboundText(text.providerMessageId, ticket.id)
-            .catch(logFailure("inbound text link failed"));
-        }
-
-        return {
-          status: "assigned",
-          ticket,
-          followUp: async () => {
-            const summary = await runTriage(ticket, input.organization.billingType, []);
-            await startNotionTask(ticket, summary?.summary ?? null);
-            if (!existing) {
-              await desk
-                .welcomeContactNumber(phoneE164)
-                .catch(logFailure("welcome text failed"));
-            }
-          },
-        };
-      } catch (error) {
-        // Leave them pending so Kyle can try again.
-        for (const text of claimed) {
-          await store
-            .updateUnmatchedText(text.id, unassign, { expectedOutcome: "assigned" })
-            .catch(logFailure("Unmatched text release failed"));
-        }
-        throw error;
-      }
+        },
+      };
     },
 
     /** Kyle ignored an Unmatched text (admin list or IGNORE reply). Nothing else happens. */
@@ -1260,6 +1232,9 @@ export function createTicketDesk(ports: DeskPorts) {
     async setTicketState(input: SetTicketStateInput): Promise<SetTicketStateResult> {
       const ticket = await store.getTicket(input.ticketId);
       if (!ticket) return { status: "not_found" };
+      if (input.expectedRevision !== undefined && ticket.revision !== input.expectedRevision) {
+        return { status: "conflict" };
+      }
 
       const now = nowIso();
       const plan = planTicketStatusChange(ticket.status, input.status, now);
@@ -1273,7 +1248,7 @@ export function createTicketDesk(ports: DeskPorts) {
           doneAt: plan.update.done_at,
           lastActivityAt: plan.update.last_activity_at,
         },
-        { expectedStatus: ticket.status },
+        { expectedStatus: ticket.status, expectedRevision: ticket.revision },
       );
       if (!applied) return { status: "conflict" };
 
@@ -1342,11 +1317,16 @@ export function createTicketDesk(ports: DeskPorts) {
           }
 
           if (!notionDone) continue;
+          // Fenced on the revision read with the task: a Ticket that changed
+          // since (reopened by a client message, say) is left alone, and the
+          // next run sees its current state.
           const changed = await desk.setTicketState({
             ticketId: task.ticketId,
             status: "done",
             actorId: null,
+            expectedRevision: task.ticketRevision,
           });
+          if (changed.status === "conflict") continue;
           await store.setTicketNotionTaskStatus(task.ticketId, "Done", {
             expectedStatus: "To do",
           });

@@ -13,6 +13,7 @@ import { activeTicketStatuses, formatDateTime } from "@/lib/crm";
 import { getOrganizationActivity } from "@/lib/crm-activity";
 import { requireAdminUser } from "@/lib/auth";
 import type { BillingType, TicketStatus } from "@/types/crm";
+import { safeOperationError } from "@/lib/safeError";
 
 interface ClientDetailPageProps {
   params: Promise<{
@@ -34,8 +35,8 @@ export default async function AdminClientDetailPage({
     { count: openTicketCount },
     { count: totalTicketCount },
     { data: notes },
-    { data: phoneRows },
-    { data: notionLink },
+    { data: phoneRows, error: phoneError },
+    { data: notionLink, error: notionLinkError },
     activity,
   ] = await Promise.all([
     supabase
@@ -89,6 +90,10 @@ export default async function AdminClientDetailPage({
   if (!organization) {
     notFound();
   }
+  // Fail loudly rather than show an empty number list or Notion link that
+  // Kyle might "fix" by saving over the real ones.
+  if (phoneError) throw safeOperationError("load client phone numbers", phoneError);
+  if (notionLinkError) throw safeOperationError("load client Notion link", notionLinkError);
 
   const organizationMembers = (members || []) as Array<{
     role: string;

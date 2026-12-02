@@ -11,6 +11,7 @@ import {
   buildReplyDraftPrompt,
   type DraftThreadMessage,
 } from "@/lib/ticketReplyDraft";
+import { errorSummary } from "@/lib/safeError";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -112,7 +113,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     return result.toTextStreamResponse();
   } catch (error) {
-    console.error("Reply draft error:", error);
+    console.error("Reply draft error:", errorSummary(error));
     return jsonError("Couldn't draft a reply right now.", 500);
   }
 }

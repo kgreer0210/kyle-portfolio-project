@@ -3,25 +3,33 @@ import Link from "next/link";
 import LoggedTicketForm from "@/components/crm/LoggedTicketForm";
 import { requireAdminUser } from "@/lib/auth";
 import { listQuickAddClients } from "@/lib/loggedTicketClients";
-import { sharedTextFromParams } from "@/lib/loggedTicketSuggestion";
+import { cookies } from "next/headers";
+import { unpackSharedText } from "@/lib/sharedTextHandoff";
 
 export const metadata: Metadata = { title: "Log a ticket" };
 
-type ShareParams = { title?: string | string[]; text?: string | string[]; url?: string | string[] };
+type ShareParams = { share?: string | string[] };
 
 /**
  * Quick-add: log a text a client sent to Kyle's personal phone as a silent
- * Logged ticket. Android's share sheet opens this page (the web-app
- * manifest's share_target) with the shared text in the query string; Kyle
- * can also open it directly and paste.
+ * Logged ticket. Android's share sheet opens this page through the web-app
+ * manifest's POST share_target: the URL carries only an opaque `share`
+ * reference, and the text comes from short-lived cookies
+ * (src/lib/sharedTextHandoff.ts). Kyle can also open it directly and paste.
  */
 export default async function LogTicketPage({
   searchParams,
 }: {
   searchParams: Promise<ShareParams>;
 }) {
-  const sharedText = sharedTextFromParams(await searchParams);
   const { supabase } = await requireAdminUser();
+  const { share } = await searchParams;
+  const cookieStore = await cookies();
+  const shared = unpackSharedText(
+    typeof share === "string" ? share : undefined,
+    (name) => cookieStore.get(name)?.value,
+    new Date(),
+  );
   const clients = await listQuickAddClients(supabase);
 
   return (
@@ -36,10 +44,15 @@ export default async function LogTicketPage({
           but they never get a message about it.
         </p>
       </div>
+      {shared?.truncated ? (
+        <p className="admin-panel p-4 text-sm leading-6 text-text-secondary">
+          The shared text was long, so only the start came through. Paste the rest below.
+        </p>
+      ) : null}
       <div className="admin-panel p-5 sm:p-6">
         <LoggedTicketForm
           clients={clients.map(({ id, name }) => ({ id, name }))}
-          initialText={sharedText}
+          initialText={shared?.text ?? ""}
         />
       </div>
     </main>

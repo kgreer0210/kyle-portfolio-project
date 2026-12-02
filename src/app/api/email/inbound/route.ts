@@ -5,6 +5,7 @@ import { handleInboundEmail, type InboundDeps } from "@/lib/inboundReply";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import type { ProfileRole } from "@/types/crm";
+import { errorSummary } from "@/lib/safeError";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -122,7 +123,7 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     // Non-2xx lets Resend retry transient failures; duplicates are caught by
     // the unique external_message_id index.
-    console.error("Inbound email processing error:", error);
+    console.error("Inbound email processing error:", errorSummary(error));
     return NextResponse.json({ error: "Processing failed" }, { status: 500 });
   }
 }

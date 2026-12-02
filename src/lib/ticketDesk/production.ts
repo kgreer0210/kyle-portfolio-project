@@ -12,6 +12,7 @@ import {
 import { createNotionTasks, getNotionConfig } from "@/lib/notionTasks";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
+import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
 import { createTicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   Clock,
@@ -44,7 +45,7 @@ import type {
 type AdminSupabase = ReturnType<typeof createAdminSupabaseClient>;
 
 const ticketColumns =
-  "id, number, organization_id, created_by, type, channel, status, priority, category, title, description, done_at, last_activity_at, ai_triaged_at, created_at, organizations(name)";
+  "id, number, organization_id, created_by, type, channel, status, priority, category, title, description, done_at, last_activity_at, ai_triaged_at, created_at, updated_at, organizations(name)";
 
 const messageColumns =
   "id, ticket_id, organization_id, author_id, visibility, channel, body, is_system, external_message_id, created_at";
@@ -68,6 +69,7 @@ function toDeskTicket(row: Record<string, unknown>): DeskTicket {
     lastActivityAt: row.last_activity_at as string,
     aiTriagedAt: (row.ai_triaged_at as string | null) ?? null,
     createdAt: row.created_at as string,
+    revision: row.updated_at as string,
   };
 }
 
@@ -117,7 +119,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select(ticketColumns)
         .single();
       if (error || !data) {
-        throw error || new Error("Unable to create the ticket.");
+        throw safeOperationError("createTicket", error);
       }
       return toDeskTicket(data);
     },
@@ -128,7 +130,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select(ticketColumns)
         .eq("id", ticketId)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("getTicket", error);
       return data ? toDeskTicket(data) : null;
     },
 
@@ -160,7 +162,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
             return { message: toDeskMessage(existing), duplicate: true };
           }
         }
-        throw error || new Error("Unable to save the message.");
+        throw safeOperationError("addMessage", error);
       }
       return { message: toDeskMessage(data), duplicate: false };
     },
@@ -174,8 +176,11 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (options?.expectedStatus) {
         query = query.eq("status", options.expectedStatus);
       }
+      if (options?.expectedRevision) {
+        query = query.eq("updated_at", options.expectedRevision);
+      }
       const { data, error } = await query.select("id").maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("updateTicket", error);
       return Boolean(data);
     },
 
@@ -189,7 +194,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select("organization_id, contact_name, phone_e164, organizations(name, billing_type)")
         .eq("phone_e164", phoneE164)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("findContactByPhone", error);
       if (!data) return null;
       const organization = data.organizations as unknown as {
         name?: string | null;
@@ -212,7 +217,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .order("last_activity_at", { ascending: false })
         .limit(1)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("findLatestTicket", error);
       return data ? toDeskTicket(data) : null;
     },
 
@@ -225,7 +230,20 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (!error) return true;
       // Unique violation on provider_message_id: a retried webhook.
       if (error.code === "23505") return false;
-      throw error;
+      throw safeOperationError("claimInboundText", error);
+    },
+
+    async appendClientText({ claim, ticketId, body }) {
+      const { data, error } = await supabase.rpc("desk_append_client_text", {
+        p_provider_message_id: claim.providerMessageId,
+        p_from_number: claim.fromNumber,
+        p_received_at: claim.receivedAt,
+        p_ticket_id: ticketId,
+        p_body: body,
+      });
+      if (error) throw safeOperationError("append client text", error);
+      const row = ((data ?? []) as Array<{ message_id: string; previous_status: TicketStatus }>)[0];
+      return row ? { messageId: row.message_id, previousStatus: row.previous_status } : null;
     },
 
     async linkInboundText(providerMessageId, ticketId) {
@@ -233,7 +251,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .from("inbound_texts")
         .update({ ticket_id: ticketId })
         .eq("provider_message_id", providerMessageId);
-      if (error) throw error;
+      if (error) throw safeOperationError("linkInboundText", error);
     },
 
     async releaseInboundText(providerMessageId) {
@@ -241,7 +259,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .from("inbound_texts")
         .delete()
         .eq("provider_message_id", providerMessageId);
-      if (error) throw error;
+      if (error) throw safeOperationError("releaseInboundText", error);
     },
 
     async findTextNumberForTicket(ticketId) {
@@ -253,7 +271,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("findTextNumberForTicket", error);
       return (data?.from_number as string | undefined) ?? null;
     },
 
@@ -263,7 +281,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select("texting_enabled")
         .eq("phone_e164", phoneE164)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("isTextingDisabled", error);
       return data?.texting_enabled === false;
     },
 
@@ -272,7 +290,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       const { data, error } = await supabase.rpc("sms_is_opted_out", {
         p_phone_e164: phoneE164,
       });
-      if (error) throw error;
+      if (error) throw safeOperationError("isTextOptedOut", error);
       return data === true;
     },
 
@@ -285,7 +303,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         keyword: event.keyword,
         occurred_at: event.occurredAt,
       });
-      if (error) throw error;
+      if (error) throw safeOperationError("recordTextKeywordConsent", error);
     },
 
     async claimWelcomeText(phoneE164, at) {
@@ -295,7 +313,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (!error) return true;
       // Unique violation: this number already got its welcome text.
       if (error.code === "23505") return false;
-      throw error;
+      throw safeOperationError("claimWelcomeText", error);
     },
 
     async releaseWelcomeText(phoneE164) {
@@ -303,7 +321,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .from("contact_phone_welcome_texts")
         .delete()
         .eq("phone_e164", phoneE164);
-      if (error) throw error;
+      if (error) throw safeOperationError("releaseWelcomeText", error);
     },
 
     async getOrganizationNotionClient(organizationId) {
@@ -312,7 +330,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select("notion_client_page_id")
         .eq("organization_id", organizationId)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("getOrganizationNotionClient", error);
       return (data?.notion_client_page_id as string | undefined) ?? null;
     },
 
@@ -322,7 +340,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select("ticket_id, notion_task_id, notion_status")
         .eq("ticket_id", ticketId)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("getTicketNotionTask", error);
       return data ? toTicketNotionTask(data) : null;
     },
 
@@ -333,7 +351,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         notion_task_id: input.taskId,
         notion_status: input.status,
       });
-      if (error) throw error;
+      if (error) throw safeOperationError("saveTicketNotionTask", error);
     },
 
     async recordRelayAlert(alert) {
@@ -345,13 +363,15 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         sent_at: alert.sentAt,
         provider_message_id: alert.providerMessageId,
       });
-      if (error) throw error;
+      if (error) throw safeOperationError("recordRelayAlert", error);
     },
 
     async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
+      // Only alerts Twilio accepted (a provider SID) can be answered.
       let query = supabase
         .from("relay_alerts")
         .select("ticket_id, unmatched_text_id, message_id, body, sent_at, provider_message_id")
+        .not("provider_message_id", "is", null)
         .gte("sent_at", since);
       if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
       const { data, error } = await query
@@ -359,7 +379,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("findLatestRelayAlert", error);
       if (!data) return null;
       return {
         ticketId: (data.ticket_id as string | null) ?? null,
@@ -377,7 +397,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select(ticketColumns)
         .eq("number", number)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("findTicketByNumber", error);
       return data ? toDeskTicket(data) : null;
     },
 
@@ -388,7 +408,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .eq("role", "admin")
         .order("created_at", { ascending: true })
         .limit(20);
-      if (error) throw error;
+      if (error) throw safeOperationError("findAdminAuthor", error);
       const admins = (data ?? []) as Array<{ id: string; email: string }>;
       const kyleEmails = getAdminNotificationEmails();
       const admin =
@@ -397,36 +417,45 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     },
 
     async findLatestJoinedText(ticketId) {
-      const [message, inbound] = await Promise.all([
-        supabase
-          .from("ticket_messages")
-          .select("id, body")
-          .eq("ticket_id", ticketId)
-          .eq("channel", "text")
-          .eq("visibility", "public")
-          .eq("is_system", false)
-          .is("author_id", null)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle(),
-        supabase
-          .from("inbound_texts")
-          .select("provider_message_id, from_number")
-          .eq("ticket_id", ticketId)
-          .order("received_at", { ascending: false })
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle(),
-      ]);
-      if (message.error) throw message.error;
-      if (inbound.error) throw inbound.error;
-      if (!message.data || !inbound.data) return null;
-      return {
-        messageId: message.data.id as string,
-        body: message.data.body as string,
-        providerMessageId: inbound.data.provider_message_id as string,
-        fromNumber: inbound.data.from_number as string,
-      };
+      // The inbound text's direct link to the message it became.
+      const { data, error } = await supabase
+        .from("inbound_texts")
+        .select("from_number, message_id, ticket_messages(id, body)")
+        .eq("ticket_id", ticketId)
+        .not("message_id", "is", null)
+        .order("received_at", { ascending: false })
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (error) throw safeOperationError("find joined text", error);
+      const message = data?.ticket_messages as unknown as { id: string; body: string } | null;
+      if (!data || !message) return null;
+      return { messageId: message.id, body: message.body, fromNumber: data.from_number as string };
+    },
+
+    async splitText({ relayProviderMessageId, messageId, fromTicketId, title, at }) {
+      const { data, error } = await supabase.rpc("desk_split_text", {
+        p_relay_provider_message_id: relayProviderMessageId,
+        p_message_id: messageId,
+        p_from_ticket_id: fromTicketId,
+        p_title: title,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("split text", error);
+      const row = ((data ?? []) as Array<{ ticket_id: string }>)[0];
+      return row ? { ticketId: row.ticket_id } : null;
+    },
+
+    async postRelayReplyMessage({ providerMessageId, ticketId, authorId, body, at }) {
+      const { data, error } = await supabase.rpc("desk_post_relay_reply", {
+        p_provider_message_id: providerMessageId,
+        p_ticket_id: ticketId,
+        p_author_id: authorId,
+        p_body: body,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("post relay reply", error);
+      return (data as string | null) ?? null;
     },
 
     async claimRelayReply(claim) {
@@ -438,7 +467,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (!error) return true;
       // Unique violation on provider_message_id: a retried webhook.
       if (error.code === "23505") return false;
-      throw error;
+      throw safeOperationError("claimRelayReply", error);
     },
 
     async finishRelayReply(providerMessageId, outcome) {
@@ -452,15 +481,18 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           unmatched_text_id: outcome.unmatchedTextId ?? null,
         })
         .eq("provider_message_id", providerMessageId);
-      if (error) throw error;
+      if (error) throw safeOperationError("finishRelayReply", error);
     },
 
     async releaseRelayReply(providerMessageId) {
+      // A reply that already posted or split keeps its claim.
       const { error } = await supabase
         .from("relay_replies")
         .delete()
-        .eq("provider_message_id", providerMessageId);
-      if (error) throw error;
+        .eq("provider_message_id", providerMessageId)
+        .is("outcome", null)
+        .is("message_id", null);
+      if (error) throw safeOperationError("releaseRelayReply", error);
     },
 
     async recordUnmatchedText(input) {
@@ -474,7 +506,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         })
         .select(unmatchedTextColumns)
         .single();
-      if (error || !data) throw error || new Error("Unable to record the Unmatched text.");
+      if (error || !data) throw safeOperationError("recordUnmatchedText", error);
       return toUnmatchedText(data);
     },
 
@@ -484,7 +516,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select(unmatchedTextColumns)
         .eq("id", id)
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("getUnmatchedText", error);
       return data ? toUnmatchedText(data) : null;
     },
 
@@ -495,7 +527,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .eq("from_number", fromNumber)
         .eq("outcome", "pending")
         .order("received_at", { ascending: true });
-      if (error) throw error;
+      if (error) throw safeOperationError("listPendingUnmatchedTexts", error);
       return (data ?? []).map(toUnmatchedText);
     },
 
@@ -507,20 +539,42 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .eq("outcome", expectedOutcome)
         .select("id")
         .maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("updateUnmatchedText", error);
       return Boolean(data);
     },
 
-    async saveContactPhone(input) {
-      const { error } = await supabase.from("contact_phone_numbers").insert({
-        organization_id: input.organizationId,
-        contact_name: input.contactName,
-        phone_e164: input.phoneE164,
+    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, titles, at }) {
+      const { data, error } = await supabase.rpc("desk_assign_unmatched_texts", {
+        p_unmatched_text_id: unmatchedTextId,
+        p_organization_id: organizationId,
+        p_contact_name: contactName,
+        p_titles: titles,
+        p_at: at,
       });
-      if (!error) return true;
-      // Unique violation: the number is already saved to a client.
-      if (error.code === "23505") return false;
-      throw error;
+      if (error) throw safeOperationError("assign unmatched texts", error);
+      const row = ((data ?? []) as Array<{
+        out_status: string;
+        out_ticket_id: string | null;
+        out_saved_contact: boolean;
+      }>)[0];
+      switch (row?.out_status) {
+        case "assigned":
+          return {
+            status: "assigned",
+            ticketId: row.out_ticket_id as string,
+            savedContact: row.out_saved_contact,
+          };
+        case "assigned_already":
+          return { status: "already_resolved", outcome: "assigned" };
+        case "ignored_already":
+          return { status: "already_resolved", outcome: "ignored" };
+        case "number_taken":
+          return { status: "number_taken" };
+        case "not_found":
+          return { status: "not_found" };
+        default:
+          throw new SafeOperationError("assign unmatched texts");
+      }
     },
 
     async setTicketNotionTaskStatus(ticketId, status, options) {
@@ -532,17 +586,21 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         query = query.eq("notion_status", options.expectedStatus);
       }
       const { data, error } = await query.select("ticket_id").maybeSingle();
-      if (error) throw error;
+      if (error) throw safeOperationError("setTicketNotionTaskStatus", error);
       return Boolean(data);
     },
 
     async listNotionTasksForUnfinishedTickets() {
       const { data, error } = await supabase
         .from("ticket_notion_tasks")
-        .select("ticket_id, notion_task_id, notion_status, tickets!inner(status)")
+        .select("ticket_id, notion_task_id, notion_status, tickets!inner(status, updated_at)")
         .neq("tickets.status", "done");
-      if (error) throw error;
-      return (data ?? []).map(toTicketNotionTask);
+      if (error) throw safeOperationError("list notion tasks", error);
+      return (data ?? []).map((row) => ({
+        ...toTicketNotionTask(row),
+        // The fence for the Done transition (see the desk's syncNotionTasks).
+        ticketRevision: (row.tickets as unknown as { updated_at: string }).updated_at,
+      }));
     },
   };
 }
@@ -652,6 +710,6 @@ export async function welcomeContactNumbers(phones: string[]): Promise<void> {
       }
     }
   } catch (error) {
-    console.error("[ticket-desk] welcome texts failed:", error);
+    console.error("[ticket-desk] welcome texts failed:", errorSummary(error));
   }
 }

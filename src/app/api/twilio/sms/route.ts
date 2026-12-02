@@ -3,6 +3,7 @@ import { getSiteUrl } from "@/lib/crm";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import { emptyTwimlResponse, getTwilioConfig } from "@/lib/twilio";
 import { handleInboundSms } from "@/lib/twilioInbound";
+import { errorSummary } from "@/lib/safeError";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -41,8 +42,9 @@ export async function POST(request: NextRequest) {
     }
     return emptyTwimlResponse();
   } catch (error) {
-    // The claim was released, so Twilio's retry can try again.
-    console.error("[twilio] inbound SMS failed:", error);
+    // Nothing half-done was committed (each text's writes are one
+    // transaction), so Twilio's retry can try again safely.
+    console.error("[twilio] inbound SMS failed:", errorSummary(error));
     return NextResponse.json({ error: "Unable to process the text." }, { status: 500 });
   }
 }

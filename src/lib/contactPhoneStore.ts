@@ -6,6 +6,7 @@ import {
   type ContactPhoneNumber,
   type ContactPhoneValidation,
 } from "@/lib/contactPhones";
+import { safeOperationError } from "@/lib/safeError";
 
 export interface StoredContactPhone {
   id: string;
@@ -63,7 +64,7 @@ export async function checkContactPhones(
       .from("contact_phone_numbers")
       .select("phone_e164, organization_id")
       .in("phone_e164", candidates);
-    if (error) throw new Error(`Unable to check phone numbers: ${error.message}`);
+    if (error) throw safeOperationError("check phone numbers", error);
     takenNumbers = ((data || []) as Array<Pick<PhoneRow, "phone_e164" | "organization_id">>).map(
       (row) => ({ phoneE164: row.phone_e164, organizationId: row.organization_id }),
     );
@@ -120,7 +121,7 @@ export async function listContactPhones(
     .select("id, organization_id, contact_name, phone_e164, texting_enabled")
     .eq("organization_id", organizationId)
     .order("created_at", { ascending: true });
-  if (error) throw new Error(`Unable to load phone numbers: ${error.message}`);
+  if (error) throw safeOperationError("load phone numbers", error);
   return ((data || []) as PhoneRow[]).map((row) => ({
     id: row.id,
     contactName: row.contact_name,

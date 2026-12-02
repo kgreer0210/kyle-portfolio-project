@@ -292,6 +292,74 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
     expect(store.messagesFor(opened.ticket.id).map((message) => message.body)).toContain("On it.");
   });
 
+  it("emails instead when the number that texted is no longer saved to the client", async () => {
+    const { desk, store, sms, mailer } = setup();
+    const opened = await desk.receiveClientText(text("The contact form is broken again"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    // Jane leaves Acme; Kyle removes her number in Client setup.
+    store.contactPhones.splice(store.contactPhones.findIndex((p) => p.phoneE164 === janePhone), 1);
+    sms.sent.length = 0;
+
+    await desk.recordKyleReply({
+      ticketId: opened.ticket.id,
+      author: kyle,
+      body: "On it.",
+      channel: "portal",
+      visibility: "public",
+    });
+    await desk.setTicketState({ ticketId: opened.ticket.id, status: "done", actorId: kyle.id });
+
+    expect(sms.sent).toEqual([]);
+    expect(mailer.sentOf("reply")).toEqual([expect.objectContaining({ to: ["jane@acme.com"], body: "On it." })]);
+    expect(mailer.sentOf("done")).toEqual([expect.objectContaining({ to: ["jane@acme.com"] })]);
+  });
+
+  it("never texts a number that is now saved to another client", async () => {
+    const { desk, store, sms, mailer } = setup();
+    store.addOrganization({ id: "org-2", name: "Globex", memberEmails: ["ops@globex.com"] });
+    const opened = await desk.receiveClientText(text("The contact form is broken again"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    // The number now belongs to a Globex contact.
+    const saved = store.contactPhones.find((p) => p.phoneE164 === janePhone);
+    if (!saved) throw new Error("expected Jane's number");
+    saved.organizationId = "org-2";
+    sms.sent.length = 0;
+
+    await desk.recordKyleReply({
+      ticketId: opened.ticket.id,
+      author: kyle,
+      body: "Acme's fix is live.",
+      channel: "portal",
+      visibility: "public",
+    });
+    await desk.setTicketState({ ticketId: opened.ticket.id, status: "done", actorId: kyle.id });
+
+    expect(sms.sent).toEqual([]);
+    // Acme's contacts hear about Acme's Ticket; Globex hears nothing.
+    expect(mailer.sent.flatMap((email) => email.to)).toEqual(["jane@acme.com", "jane@acme.com"]);
+  });
+
+  it("emails instead when texting is turned off for the number", async () => {
+    const { desk, store, sms, mailer } = setup();
+    const opened = await desk.receiveClientText(text("The contact form is broken again"));
+    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const saved = store.contactPhones.find((p) => p.phoneE164 === janePhone);
+    if (!saved) throw new Error("expected Jane's number");
+    saved.textingEnabled = false;
+    sms.sent.length = 0;
+
+    await desk.recordKyleReply({
+      ticketId: opened.ticket.id,
+      author: kyle,
+      body: "On it.",
+      channel: "portal",
+      visibility: "public",
+    });
+
+    expect(sms.sent).toEqual([]);
+    expect(mailer.sentOf("reply")).toHaveLength(1);
+  });
+
   it("still emails replies on Portal Tickets", async () => {
     const { desk, store, sms, mailer } = setup();
     const portal = store.seedTicket({ organizationId: "org-1", channel: "portal" });

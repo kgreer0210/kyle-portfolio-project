@@ -3,6 +3,8 @@ import { getPrimaryOrganizationMembership } from "@/lib/auth";
 import { getApiAuthContext } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { maxTicketAttachmentsPerSubmission } from "@/lib/crm";
+import { isRowId } from "@/lib/adminRouteInput";
+import { errorSummary } from "@/lib/safeError";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 
 interface RouteParams {
@@ -41,16 +43,26 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       );
     }
 
-    const desk = createProductionTicketDesk();
-    const ticket = await desk.getTicket(ticketId);
+    const isAdmin = context.profile.role === "admin";
+    // A client sees the same 404 for a Ticket that doesn't exist and for one
+    // outside their organization: the lookup is scoped to their membership.
+    const membership = isAdmin
+      ? null
+      : await getPrimaryOrganizationMembership(context.user.id, context.supabase);
+    if (!isAdmin && !membership) {
+      return jsonError("Ticket not found.", 404);
+    }
 
-    if (!ticket) {
+    const desk = createProductionTicketDesk();
+    const ticket = isRowId(ticketId) ? await desk.getTicket(ticketId) : null;
+
+    if (!ticket || (membership && membership.organization_id !== ticket.organizationId)) {
       return jsonError("Ticket not found.", 404);
     }
 
     const author = { id: context.user.id, email: context.profile.email };
 
-    if (context.profile.role === "admin") {
+    if (isAdmin) {
       await desk.recordKyleReply({
         ticketId: ticket.id,
         author,
@@ -60,15 +72,6 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         files,
       });
     } else {
-      const membership = await getPrimaryOrganizationMembership(
-        context.user.id,
-        context.supabase,
-      );
-
-      if (!membership || membership.organization_id !== ticket.organizationId) {
-        return jsonError("You do not have access to this ticket.", 403);
-      }
-
       await desk.recordClientReply({
         ticketId: ticket.id,
         author,
@@ -86,7 +89,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return authResponse;
     }
 
-    console.error("Ticket reply route error:", error);
+    console.error("Ticket reply route error:", errorSummary(error));
     return jsonError("An unexpected error occurred while saving the reply.", 500);
   }
 }

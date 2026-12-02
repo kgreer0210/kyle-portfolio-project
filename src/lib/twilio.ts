@@ -9,6 +9,7 @@
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { normalizePhoneNumber } from "@/lib/contactPhones";
+import { SafeOperationError } from "@/lib/safeError";
 import type { SmsGateway } from "@/lib/ticketDesk/ports";
 
 export type SmsGatewayMode = "disabled" | "live";
@@ -83,8 +84,8 @@ export function emptyTwimlResponse(): Response {
   });
 }
 
-function maskNumber(phone: string) {
-  return phone.length > 4 ? `…${phone.slice(-4)}` : phone;
+function safeTwilioCode(code: unknown): string | undefined {
+  return typeof code === "number" && Number.isInteger(code) ? String(code) : undefined;
 }
 
 /**
@@ -109,9 +110,8 @@ export function createTwilioSmsGateway(
         if (config?.smsMode === "live") {
           console.warn("[twilio] SMS_GATEWAY_MODE is live but Twilio is not fully configured");
         }
-        console.info(
-          `[twilio] SMS gateway disabled; not sending ${body.length} chars to ${maskNumber(to)}`,
-        );
+        // No number, suffix or body: logs never carry who was texted or what.
+        console.info("[twilio] SMS gateway disabled; text not sent");
         return { providerMessageId: null };
       }
 
@@ -133,8 +133,10 @@ export function createTwilioSmsGateway(
         },
       );
       if (!response.ok) {
-        const detail = await response.text().catch(() => "");
-        throw new Error(`Twilio send failed (${response.status}): ${detail.slice(0, 300)}`);
+        // Keep only Twilio's numeric error code (e.g. 21610, opted out): the
+        // response body echoes the recipient and can quote the message.
+        const error = (await response.json().catch(() => null)) as { code?: unknown } | null;
+        throw new SafeOperationError("twilio send", safeTwilioCode(error?.code), response.status);
       }
       const data = (await response.json().catch(() => null)) as { sid?: string } | null;
       return { providerMessageId: data?.sid ?? null };

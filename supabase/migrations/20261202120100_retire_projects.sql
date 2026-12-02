@@ -10,6 +10,10 @@
 --
 -- Legacy onboarding history (client_onboardings, onboarding_step_responses)
 -- is unrelated and stays.
+--
+-- retell_calls also stays, deliberately (#163): the Retell voice agent is
+-- retired, but that table was never created by a migration in this repo, so
+-- no migration here drops it.
 
 do $$
 declare

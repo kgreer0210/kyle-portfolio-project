@@ -125,6 +125,33 @@ describe("ticket desk: Done in Notion", () => {
     });
   });
 
+  it("leaves a Ticket alone if it changed after the sync read it", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await ticketWithTask();
+    notion.setStatusInNotion(taskId, "Done");
+    // Between the sync's read and its Done, Kyle marks it Done and the
+    // client's reply reopens it (which also sets the task back to To do).
+    const list = store.listNotionTasksForUnfinishedTickets.bind(store);
+    store.listNotionTasksForUnfinishedTickets = async () => {
+      const tasks = await list();
+      await desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: "admin-1" });
+      await desk.recordClientReply({
+        ticketId: ticket.id,
+        author: client,
+        body: "Actually, one more thing",
+        channel: "portal",
+      });
+      return tasks;
+    };
+
+    const result = await desk.syncNotionTasks();
+
+    expect(result).toMatchObject({ done: 0, errors: 0 });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    // Only Kyle's own Done sent a notice; the stale Notion Done sent none.
+    expect(mailer.sentOf("done")).toHaveLength(1);
+    expect(store.notionTasks.get(ticket.id)?.status).toBe("To do");
+  });
+
   it("does nothing while the task isn't Done", async () => {
     const { desk, store, notion, mailer, ticket, taskId } = await ticketWithTask();
     notion.setStatusInNotion(taskId, "Doing");

@@ -1,14 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { adminManifest, adminManifestPath, quickAddPath } from "@/lib/adminManifest";
+import {
+  adminManifest,
+  adminManifestPath,
+  quickAddPath,
+  shareTargetPath,
+} from "@/lib/adminManifest";
 import { sharedTextFromParams } from "@/lib/loggedTicketSuggestion";
 
 describe("admin web-app manifest", () => {
-  it("shares text to the quick-add screen with GET, so it survives the login redirect", () => {
+  it("shares text with a POST, so the client's text never lands in a URL", () => {
     expect(adminManifest.share_target).toEqual({
-      action: quickAddPath,
-      method: "GET",
+      action: shareTargetPath,
+      method: "POST",
+      enctype: "application/x-www-form-urlencoded",
       params: { title: "title", text: "text", url: "url" },
     });
+    expect(shareTargetPath).toBe("/api/share-target");
     expect(quickAddPath).toBe("/admin/tickets/new");
   });
 

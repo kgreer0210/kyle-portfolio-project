@@ -43,6 +43,11 @@ export interface DeskTicket {
   lastActivityAt: string;
   aiTriagedAt: string | null;
   createdAt: string;
+  /**
+   * Changes whenever the Ticket row does (production: `updated_at`). A
+   * change made from an earlier read can require it to be unchanged.
+   */
+  revision: string;
 }
 
 export interface DeskMessage {
@@ -128,13 +133,14 @@ export interface TicketStore {
   attachFiles(input: AttachFilesInput): Promise<void>;
   /**
    * Apply a patch. With `expectedStatus`, only applies if the Ticket is still
-   * in that state (so a race can't apply a change twice); returns whether
-   * the patch was applied.
+   * in that state (so a race can't apply a change twice); with
+   * `expectedRevision`, only if the Ticket hasn't changed at all since it
+   * was read. Returns whether the patch was applied.
    */
   updateTicket(
     ticketId: string,
     patch: TicketPatch,
-    options?: { expectedStatus?: TicketStatus },
+    options?: { expectedStatus?: TicketStatus; expectedRevision?: string },
   ): Promise<boolean>;
   /** Email addresses of everyone in the client organization. */
   listOrganizationMemberEmails(organizationId: string): Promise<string[]>;
@@ -148,11 +154,26 @@ export interface TicketStore {
    * already recorded, so a retried webhook is ignored.
    */
   claimInboundText(claim: InboundTextClaim): Promise<boolean>;
-  /** Link a claimed inbound text to the Ticket it opened or joined. */
+  /** Link a claimed inbound text to the Ticket it opened. */
   linkInboundText(providerMessageId: string, ticketId: string): Promise<void>;
+  /**
+   * A client text joins a Ticket, in one transaction: claim its provider
+   * message ID, save it as a public client message linked to the claim,
+   * bump the Ticket's last activity and reopen it if it was Waiting on
+   * client or Done (`statusAfterReply`). Returns null, writing nothing, when
+   * the ID was already claimed, so a retried webhook never posts twice.
+   */
+  appendClientText(input: {
+    claim: InboundTextClaim;
+    ticketId: string;
+    body: string;
+  }): Promise<{ messageId: string; previousStatus: TicketStatus } | null>;
   /** Forget a claim whose processing failed, so the provider's retry can succeed. */
   releaseInboundText(providerMessageId: string): Promise<void>;
-  /** The number that most recently texted about this Ticket, for SMS replies. */
+  /**
+   * The number that most recently texted about this Ticket. Callers must
+   * check it is still saved to the Ticket's client before texting it.
+   */
   findTextNumberForTicket(ticketId: string): Promise<string | null>;
 
   /**
@@ -194,14 +215,19 @@ export interface TicketStore {
     status: NotionTaskStatus,
     options?: { expectedStatus?: NotionTaskStatus },
   ): Promise<boolean>;
-  /** Notion tasks whose Ticket isn't Done: the ones the sync watches. */
-  listNotionTasksForUnfinishedTickets(): Promise<TicketNotionTask[]>;
+  /**
+   * Notion tasks whose Ticket isn't Done: the ones the sync watches, each
+   * with the Ticket's revision when it was read.
+   */
+  listNotionTasksForUnfinishedTickets(): Promise<WatchedNotionTask[]>;
 
   /** Log a Relay alert sent to Kyle's phone (admin-only). */
   recordRelayAlert(alert: RelayAlert): Promise<void>;
   /**
-   * The most recent Relay alert sent at or after `since`, optionally only
-   * alerts about one Ticket.
+   * The most recent routable Relay alert sent at or after `since`,
+   * optionally only alerts about one Ticket. Only alerts Twilio accepted
+   * (a non-null `providerMessageId`) count: an alert that was never
+   * delivered can't be answered.
    */
   findLatestRelayAlert(query: { since: string; ticketId?: string }): Promise<RelayAlert | null>;
 
@@ -210,20 +236,52 @@ export interface TicketStore {
   /** Kyle's admin profile, the author of his Relay replies. */
   findAdminAuthor(): Promise<{ id: string; email: string } | null>;
   /**
-   * The client's latest text that joined this Ticket (not the one that
-   * opened it), with the inbound text it came from. For `#new` splits.
+   * The latest Business-number text that joined this Ticket as a client
+   * message (never the text that opened a Text Ticket), found through the
+   * inbound text's direct link to its message. For `#new` splits.
    */
   findLatestJoinedText(
     ticketId: string,
-  ): Promise<{ messageId: string; body: string; providerMessageId: string; fromNumber: string } | null>;
+  ): Promise<{ messageId: string; body: string; fromNumber: string } | null>;
+  /**
+   * `#new`, in one transaction with the Relay reply's log row: open a Text
+   * Ticket from the joined text, move its message and inbound link onto it,
+   * note the split on both Tickets, and record the reply as split. Returns
+   * null, writing nothing, when the reply was already handled or the text
+   * is no longer on that Ticket.
+   */
+  splitText(input: {
+    relayProviderMessageId: string;
+    messageId: string;
+    fromTicketId: string;
+    title: string;
+    at: string;
+  }): Promise<{ ticketId: string } | null>;
   /**
    * Log a Relay reply by its provider message ID before acting on it.
    * Returns false when it was already logged, so a retried webhook is ignored.
    */
   claimRelayReply(claim: RelayReplyClaim): Promise<boolean>;
+  /**
+   * Post Kyle's Relay reply on a Ticket, in one transaction with its log
+   * row: his public message (Channel `text`), the Ticket's last activity,
+   * and the row's `messageId` (outcome `relayed` unless it split). Returns
+   * null when this reply already posted a message.
+   */
+  postRelayReplyMessage(input: {
+    providerMessageId: string;
+    ticketId: string;
+    authorId: string;
+    body: string;
+    at: string;
+  }): Promise<string | null>;
   /** Record what became of a claimed Relay reply. */
   finishRelayReply(providerMessageId: string, outcome: RelayReplyOutcome): Promise<void>;
-  /** Forget a claim whose processing failed, so the provider's retry can succeed. */
+  /**
+   * Forget a claim whose processing failed, so the provider's retry can
+   * succeed. A reply that already posted or split keeps its claim, so a
+   * retry can't do it again.
+   */
   releaseRelayReply(providerMessageId: string): Promise<void>;
 
   // Unmatched texts (#172). Admin-only data: never shown to clients.
@@ -234,8 +292,8 @@ export interface TicketStore {
   /** Pending Unmatched texts from one number, oldest first. */
   listPendingUnmatchedTexts(fromNumber: string): Promise<UnmatchedText[]>;
   /**
-   * Resolve (or, with outcome "pending", reopen) an Unmatched text. Only
-   * applies if its outcome is still `expectedOutcome`; returns whether it did.
+   * Resolve an Unmatched text. Only applies if its outcome is still
+   * `expectedOutcome`; returns whether it did.
    */
   updateUnmatchedText(
     id: string,
@@ -243,15 +301,27 @@ export interface TicketStore {
     options: { expectedOutcome: UnmatchedTextOutcome },
   ): Promise<boolean>;
   /**
-   * Save a contact's mobile number (E.164). Returns false when the number
-   * is already saved to any client.
+   * Assign a pending Unmatched text, in one transaction: save its number to
+   * a contact of the client (unless already saved there), open a Text
+   * Ticket from the oldest pending text from that number (`titles` gives
+   * each text's Ticket title), add the rest as client messages, link their
+   * inbound texts, and mark them all assigned. Writes nothing unless it
+   * returns `assigned`.
    */
-  saveContactPhone(input: {
+  assignUnmatchedTexts(input: {
+    unmatchedTextId: string;
     organizationId: string;
     contactName: string;
-    phoneE164: string;
-  }): Promise<boolean>;
+    titles: Record<string, string>;
+    at: string;
+  }): Promise<AssignUnmatchedTextsOutcome>;
 }
+
+export type AssignUnmatchedTextsOutcome =
+  | { status: "assigned"; ticketId: string; savedContact: boolean }
+  | { status: "not_found" }
+  | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> }
+  | { status: "number_taken" };
 
 export type UnmatchedTextOutcome = "pending" | "assigned" | "ignored";
 
@@ -284,6 +354,11 @@ export interface TicketNotionTask {
   ticketId: string;
   taskId: string;
   status: NotionTaskStatus;
+}
+
+/** A task the Notion sync watches, with its Ticket's revision when read. */
+export interface WatchedNotionTask extends TicketNotionTask {
+  ticketRevision: string;
 }
 
 /** A text from Kyle's personal phone to the Business number. */
@@ -329,7 +404,11 @@ export interface RelayAlert {
   messageId: string | null;
   body: string;
   sentAt: string;
-  /** Provider message ID (Twilio SID); null when the gateway is disabled. */
+  /**
+   * Provider message ID (Twilio SID); null when nothing was sent (texting
+   * off or the gateway disabled). Such an alert is logged but can't be
+   * answered.
+   */
   providerMessageId: string | null;
 }
 

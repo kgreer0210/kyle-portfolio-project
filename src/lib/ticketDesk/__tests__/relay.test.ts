@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createTestDesk, testAdminEmail, testKylePhone, triageResult } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
@@ -248,7 +248,7 @@ describe("ticket desk: Kyle's Relay replies", () => {
     expect(thread(world, second.id)).toEqual([]);
   });
 
-  it("`#new` splits the client's latest text into a new Ticket, and replies on it", async () => {
+  it("`#new` moves the client's latest text onto a new Ticket, and replies on it", async () => {
     const world = setup();
     const original = await textTicket(world, "can you swap the hero image?", "SMin1");
     world.clock.set("2026-12-02T16:00:00.000Z");
@@ -264,16 +264,15 @@ describe("ticket desk: Kyle's Relay replies", () => {
       description: "Separate thing: our domain renews next week",
     });
     expect(result.ticket.id).not.toBe(original.id);
-    // Kyle's reply goes out on the new Ticket, to the client who texted.
+    // The client's text moves with it: it's no longer on the original Ticket.
+    expect(thread(world, original.id)).toEqual([]);
     expect(thread(world, result.ticket.id)).toEqual([
+      expect.objectContaining({ authorId: null, body: "Separate thing: our domain renews next week" }),
       expect.objectContaining({ authorId: kyle.id, body: "I'll handle the renewal", visibility: "public" }),
     ]);
+    // Kyle's reply goes out on the new Ticket, to the client who texted.
     expect(world.sms.sent.filter((m) => m.to === janePhone).at(-1)?.body).toBe(
       "I'll handle the renewal",
-    );
-    // Kyle is told the new number, and that alert is what plain replies answer next.
-    expect(alertsToKyle(world.sms).at(-1)).toBe(
-      `[#${result.ticket.number} Acme] Split from #${original.number}: Separate thing: our domain renews next week`,
     );
     // Later replies to the client about the new Ticket go to the same number.
     expect(await world.store.findTextNumberForTicket(result.ticket.id)).toBe(janePhone);
@@ -283,9 +282,83 @@ describe("ticket desk: Kyle's Relay replies", () => {
       isSystem: true,
       body: `Split into #${result.ticket.number}.`,
     });
+    expect(world.store.relayReplies.at(-1)).toMatchObject({
+      outcome: "split",
+      ticketId: result.ticket.id,
+      messageId: expect.any(String),
+    });
+
+    // Triage runs before Kyle hears the new number, so the alert carries its flags.
+    world.triage.next = { triage: triageResult({ suggested_priority: "urgent" }), hasScope: false };
+    await result.followUp();
+    expect(world.store.tickets.get(result.ticket.id)?.aiTriagedAt).not.toBeNull();
+    expect(alertsToKyle(world.sms).at(-1)).toBe(
+      `[#${result.ticket.number} Acme] Split from #${original.number}: Separate thing: our domain renews next week\n⚠ urgent`,
+    );
+    expect(world.notion.taskFor(result.ticket.id)).not.toBeNull();
     // A plain reply now goes to the new Ticket.
     const next = await world.desk.receiveRelayReply(kyleText("Renewed."));
     expect(next).toMatchObject({ status: "relayed", ticket: { id: result.ticket.id } });
+  });
+
+  it("`#new` splits a Business-number text that joined a Portal Ticket", async () => {
+    const world = setup();
+    const portal = await portalTicket(world, "Swap the hero image");
+    world.clock.set("2026-12-02T16:00:00.000Z");
+    const joined = await world.desk.receiveClientText({
+      from: janePhone,
+      body: "Also, the domain renews next week",
+      providerMessageId: "SMjoin",
+      mediaCount: 0,
+    });
+    expect(joined).toMatchObject({ status: "joined", ticket: { id: portal.id } });
+
+    const result = await world.desk.receiveRelayReply(kyleText("#new"));
+
+    if (result.status !== "split") throw new Error(`expected a split, got ${result.status}`);
+    expect(result.ticket).toMatchObject({ channel: "text", description: "Also, the domain renews next week" });
+    expect(thread(world, portal.id)).toEqual([]);
+    expect(thread(world, result.ticket.id).map((m) => m.body)).toEqual([
+      "Also, the domain renews next week",
+    ]);
+    expect(await world.store.findTextNumberForTicket(result.ticket.id)).toBe(janePhone);
+  });
+
+  it("`#new` never splits the text that opened a Text Ticket", async () => {
+    const world = setup();
+    await textTicket(world, "can you swap the hero image?", "SMin1");
+
+    expect(await world.desk.receiveRelayReply(kyleText("#new"))).toEqual({
+      status: "rejected",
+      reason: "nothing_to_split",
+    });
+    expect(world.store.tickets.size).toBe(1);
+  });
+
+  it("`#new` splits once when the webhook is retried after a failure", async () => {
+    const world = setup();
+    await textTicket(world, "can you swap the hero image?", "SMin1");
+    world.clock.set("2026-12-02T16:00:00.000Z");
+    await textTicket(world, "Also: the domain", "SMin2");
+    await textTicket(world, "And the footer", "SMin3");
+    const reply = kyleText("#new On it");
+
+    // The split commits, then posting Kyle's reply fails.
+    const post = world.store.postRelayReplyMessage;
+    world.store.postRelayReplyMessage = async () => {
+      throw new Error("database went away");
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = await world.desk.receiveRelayReply(reply);
+    world.store.postRelayReplyMessage = post;
+    const retry = await world.desk.receiveRelayReply(reply);
+    error.mockRestore();
+
+    expect(first).toMatchObject({ status: "split", messageId: null });
+    expect(retry).toEqual({ status: "duplicate" });
+    // One new Ticket, holding only the latest text; the earlier one stays put.
+    expect(world.store.tickets.size).toBe(2);
+    expect(world.store.relayReplies).toHaveLength(1);
   });
 
   it("rejects and logs a reply when no alert was sent in the last 7 days", async () => {
@@ -456,5 +529,134 @@ describe("ticket desk: Kyle's reply when the text can't be sent", () => {
     expect(world.mailer.sentOf("reply")).toEqual([
       expect.objectContaining({ to: [client.email], body: "On it" }),
     ]);
+  });
+});
+
+describe("ticket desk: only delivered alerts can be answered", () => {
+  it("logs an alert the gateway didn't send, but a reply to it is rejected", async () => {
+    const world = setup();
+    world.sms.disabled = true;
+    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    world.sms.disabled = false;
+
+    expect(world.store.relayAlerts).toEqual([
+      expect.objectContaining({ ticketId: ticket.id, providerMessageId: null }),
+    ]);
+    const plain = await world.desk.receiveRelayReply(kyleText("On it"));
+    const numbered = await world.desk.receiveRelayReply(kyleText(`#${ticket.number} On it`));
+
+    expect(plain).toEqual({ status: "rejected", reason: "no_recent_alert" });
+    expect(numbered).toEqual({ status: "rejected", reason: "no_recent_alert" });
+    expect(thread(world, ticket.id)).toEqual([]);
+  });
+
+  it("routes a plain reply past a newer unsent alert to the last delivered one", async () => {
+    const world = setup();
+    const delivered = await portalTicket(world, "Delivered alert");
+    world.sms.disabled = true;
+    const unsent = await portalTicket(world, "Unsent alert");
+    world.sms.disabled = false;
+
+    const result = await world.desk.receiveRelayReply(kyleText("On it"));
+
+    expect(result).toMatchObject({ status: "relayed", ticket: { id: delivered.id } });
+    expect(thread(world, unsent.id)).toEqual([]);
+  });
+
+  it("rejects a reply once the only delivered alert is over 7 days old, even with a newer unsent one", async () => {
+    const world = setup();
+    const old = await portalTicket(world, "Old alert");
+    world.clock.set("2026-12-09T15:00:00.000Z");
+    world.sms.disabled = true;
+    await portalTicket(world, "Unsent alert");
+    world.sms.disabled = false;
+    world.clock.set("2026-12-09T15:00:01.000Z");
+
+    expect(await world.desk.receiveRelayReply(kyleText("On it"))).toEqual({
+      status: "rejected",
+      reason: "no_recent_alert",
+    });
+    expect(await world.desk.receiveRelayReply(kyleText(`#${old.number} On it`))).toEqual({
+      status: "rejected",
+      reason: "no_recent_alert",
+    });
+  });
+});
+
+describe("ticket desk: retried webhooks after a failure", () => {
+  it("posts a joined text once when the webhook is replayed after a failure", async () => {
+    const world = setup();
+    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    const text = { from: janePhone, body: "the one on the home page", providerMessageId: "SMin2", mediaCount: 0 };
+
+    // The text is saved, then Kyle's alert fails to be logged.
+    const record = world.store.recordRelayAlert;
+    world.store.recordRelayAlert = async () => {
+      throw new Error("database went away");
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = await world.desk.receiveClientText(text);
+    world.store.recordRelayAlert = record;
+    const retry = await world.desk.receiveClientText(text);
+    error.mockRestore();
+
+    expect(first).toMatchObject({ status: "joined", ticket: { id: ticket.id } });
+    expect(retry).toEqual({ status: "duplicate" });
+    expect(thread(world, ticket.id).map((m) => m.body)).toEqual(["the one on the home page"]);
+  });
+
+  it("writes nothing when saving a joined text fails, so the replay posts it once", async () => {
+    const world = setup();
+    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    const text = { from: janePhone, body: "the one on the home page", providerMessageId: "SMin2", mediaCount: 0 };
+
+    const append = world.store.appendClientText;
+    world.store.appendClientText = async () => {
+      throw new Error("database went away");
+    };
+    await expect(world.desk.receiveClientText(text)).rejects.toThrow();
+    world.store.appendClientText = append;
+    const retry = await world.desk.receiveClientText(text);
+
+    expect(retry).toMatchObject({ status: "joined" });
+    expect(thread(world, ticket.id).map((m) => m.body)).toEqual(["the one on the home page"]);
+  });
+
+  it("posts Kyle's Relay reply once when delivery fails and the webhook is replayed", async () => {
+    const world = setup();
+    const ticket = await portalTicket(world, "Swap the hero image");
+    const reply = kyleText("On it");
+
+    // The reply is saved, then emailing the client fails.
+    const emails = world.store.listOrganizationMemberEmails;
+    world.store.listOrganizationMemberEmails = async () => {
+      throw new Error("database went away");
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = await world.desk.receiveRelayReply(reply);
+    world.store.listOrganizationMemberEmails = emails;
+    const retry = await world.desk.receiveRelayReply(reply);
+    error.mockRestore();
+
+    expect(first).toMatchObject({ status: "relayed", ticket: { id: ticket.id } });
+    expect(retry).toEqual({ status: "duplicate" });
+    expect(thread(world, ticket.id).map((m) => m.body)).toEqual(["On it"]);
+  });
+
+  it("releases a Relay reply that failed before posting, so the replay delivers it", async () => {
+    const world = setup();
+    const ticket = await portalTicket(world, "Swap the hero image");
+    const reply = kyleText("On it");
+
+    const findAuthor = world.store.findAdminAuthor;
+    world.store.findAdminAuthor = async () => {
+      throw new Error("database went away");
+    };
+    await expect(world.desk.receiveRelayReply(reply)).rejects.toThrow();
+    world.store.findAdminAuthor = findAuthor;
+    const retry = await world.desk.receiveRelayReply(reply);
+
+    expect(retry).toMatchObject({ status: "relayed" });
+    expect(thread(world, ticket.id).map((m) => m.body)).toEqual(["On it"]);
   });
 });

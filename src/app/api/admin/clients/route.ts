@@ -9,6 +9,7 @@ import {
 } from "@/lib/contactPhoneStore";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { welcomeContactNumbers } from "@/lib/ticketDesk/production";
+import { errorSummary } from "@/lib/safeError";
 
 function isValidEmail(email: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -99,7 +100,7 @@ export async function POST(request: NextRequest) {
       .single();
 
     if (organizationError || !organization) {
-      console.error("Organization creation error:", organizationError);
+      console.error("Organization creation error:", errorSummary(organizationError));
       return jsonError(
         organizationError?.message || "Unable to create the client organization.",
         400,
@@ -124,7 +125,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ organizationId: organization.id }, { status: 201 });
   } catch (error) {
-    console.error("Create client route error:", error);
+    console.error("Create client route error:", errorSummary(error));
     return jsonError("An unexpected error occurred while creating the client.", 500);
   }
 }

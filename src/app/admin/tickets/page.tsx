@@ -12,6 +12,7 @@ import { requireAdminUser } from "@/lib/auth";
 import { firstParam } from "@/lib/searchParams";
 import { isTicketStatus } from "@/lib/ticketStatus";
 import type { TicketCategory, TicketPriority, TicketStatus } from "@/types/crm";
+import { safeOperationError } from "@/lib/safeError";
 
 const pageSize = 20;
 
@@ -73,7 +74,7 @@ export default async function AdminTicketsPage({
     query = query.ilike("title", `%${escapeIlikePattern(q)}%`);
   }
 
-  const [{ data, count }, { data: organizationsData }, { count: unmatchedCount }] =
+  const [{ data, count }, { data: organizationsData }, { count: unmatchedCount, error: unmatchedError }] =
     await Promise.all([
       query,
       supabase.from("organizations").select("id, name").order("name"),
@@ -82,6 +83,9 @@ export default async function AdminTicketsPage({
         .select("id", { count: "exact", head: true })
         .eq("outcome", "pending"),
     ]);
+
+  // A failed count must not read as "no Unmatched texts waiting".
+  if (unmatchedError) throw safeOperationError("count unmatched texts", unmatchedError);
 
   const tickets = (data || []) as Array<{
     id: string;

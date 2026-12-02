@@ -197,6 +197,55 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.store.unmatchedTexts[0].outcome).toBe("pending");
   });
 
+  it("leaves nothing behind when the assignment fails, so Kyle can try again", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "hello");
+    const assign = world.store.assignUnmatchedTexts;
+    world.store.assignUnmatchedTexts = async () => {
+      throw new Error("database went away");
+    };
+
+    await expect(
+      world.desk.assignUnmatchedText({ unmatchedTextId: unmatched.id, organization: acme, contactName: "Bob" }),
+    ).rejects.toThrow();
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.contactPhones.some((p) => p.phoneE164 === strangerPhone)).toBe(false);
+    expect(world.store.unmatchedTexts[0].outcome).toBe("pending");
+
+    world.store.assignUnmatchedTexts = assign;
+    const retry = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    expect(retry.status).toBe("assigned");
+    expect(world.store.tickets.size).toBe(1);
+  });
+
+  it("sends the welcome text only after the assignment commits, and never on a repeat", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "hello");
+
+    const result = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    if (result.status !== "assigned") throw new Error(result.status);
+    // Nothing is texted before the follow-up runs.
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toEqual([]);
+    await result.followUp();
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toHaveLength(1);
+
+    const again = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    expect(again).toEqual({ status: "already_resolved", outcome: "assigned" });
+    expect(world.store.tickets.size).toBe(1);
+  });
+
   it("can't assign or ignore one twice", async () => {
     const world = setup();
     const unmatched = await receiveUnmatched(world, "hello");

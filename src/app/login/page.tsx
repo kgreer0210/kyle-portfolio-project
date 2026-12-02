@@ -28,19 +28,19 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
               </span>
               <div className="space-y-4">
                 <h1 className="text-4xl font-semibold text-white md:text-5xl">
-                  Your project and support in one place.
+                  Your requests and support in one place.
                 </h1>
                 <p className="max-w-xl text-base leading-7 text-text-secondary">
-                  Follow your project&apos;s progress, send the files and access
-                  it needs, and track requests without jumping between email
-                  threads.
+                  See every request you&apos;ve sent me, by text, email, or
+                  here, and follow each one until it&apos;s done, without
+                  digging through old threads.
                 </p>
               </div>
             </div>
 
             <div className="grid gap-4 pt-10 text-sm text-text-secondary md:grid-cols-2">
               <div className="rounded-3xl border border-penn-blue bg-rich-black/50 p-4 flex items-center justify-center">
-                Live project progress
+                Text, email, or portal
               </div>
               <div className="rounded-3xl border border-penn-blue bg-rich-black/50 p-4 flex items-center justify-center">
                 Centralized ticket history

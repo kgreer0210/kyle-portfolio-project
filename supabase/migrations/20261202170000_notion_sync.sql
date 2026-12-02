@@ -27,7 +27,10 @@ create policy "organization_notion_links_admin_manage"
 on public.organization_notion_links for all to authenticated
 using (public.is_admin()) with check (public.is_admin());
 
-revoke all on table public.organization_notion_links from anon;
+-- The admin client page reads the link through the signed-in connection
+-- (RLS: admins only). Saves go through the service role.
+revoke all on table public.organization_notion_links from anon, authenticated;
+grant select on table public.organization_notion_links to authenticated;
 
 create table if not exists public.ticket_notion_tasks (
   ticket_id uuid primary key references public.tickets (id) on delete cascade,
@@ -56,4 +59,6 @@ create policy "ticket_notion_tasks_admin_manage"
 on public.ticket_notion_tasks for all to authenticated
 using (public.is_admin()) with check (public.is_admin());
 
-revoke all on table public.ticket_notion_tasks from anon;
+-- Only the service role (the desk) reads or writes task links; no
+-- signed-in page reads them.
+revoke all on table public.ticket_notion_tasks from anon, authenticated;

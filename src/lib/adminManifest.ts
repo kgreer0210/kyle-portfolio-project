@@ -6,10 +6,15 @@ export const quickAddPath = "/admin/tickets/new";
 /** Linked only from admin pages (src/app/admin/layout.tsx). */
 export const adminManifestPath = "/admin.webmanifest";
 
+/** Receives shares (POST) and hands them to the quick-add screen. */
+export const shareTargetPath = "/api/share-target";
+
 /**
  * Kyle's installable admin web app. Installing it on Android adds "KYGR" to
- * the share sheet; sharing text opens the quick-add screen. GET keeps the
- * shared text in the query string, which the login redirect preserves.
+ * the share sheet; sharing text opens the quick-add screen. The share is a
+ * POST, so the client's text never lands in a URL, browser history or log:
+ * `/api/share-target` passes it on through short-lived cookies and an
+ * opaque reference that survives sign-in (src/lib/sharedTextHandoff.ts).
  * Static: no env vars or Supabase (it is served to anyone who asks; the
  * pages it points at are admin-only).
  */
@@ -30,8 +35,9 @@ export const adminManifest: MetadataRoute.Manifest = {
     { src: "/icons/icon-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
   ],
   share_target: {
-    action: quickAddPath,
-    method: "GET",
+    action: shareTargetPath,
+    method: "POST",
+    enctype: "application/x-www-form-urlencoded",
     params: { title: "title", text: "text", url: "url" },
   },
 };

@@ -26,6 +26,7 @@ const ticket: DeskTicket = {
   lastActivityAt: "2026-12-02T15:00:00.000Z",
   aiTriagedAt: null,
   createdAt: "2026-12-02T15:00:00.000Z",
+  revision: "2026-12-02T15:00:00.000Z",
 };
 
 interface Call {

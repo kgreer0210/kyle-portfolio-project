@@ -5,6 +5,7 @@ import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { listQuickAddClients } from "@/lib/loggedTicketClients";
 import { sharedTextMaxLength, suggestLoggedTicket } from "@/lib/loggedTicketSuggestion";
+import { errorSummary } from "@/lib/safeError";
 
 /** Suggest a client and title for a text Kyle is about to log. Admin only. */
 export async function POST(request: NextRequest) {
@@ -27,7 +28,7 @@ export async function POST(request: NextRequest) {
     const suggestion = await suggestLoggedTicket(text, clients);
     return NextResponse.json(suggestion);
   } catch (error) {
-    console.error("Logged ticket suggestion route error:", error);
+    console.error("Logged ticket suggestion route error:", errorSummary(error));
     return jsonError("Couldn't suggest a client and title.", 500);
   }
 }

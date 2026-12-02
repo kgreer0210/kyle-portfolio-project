@@ -34,3 +34,10 @@ drop policy if exists "contact_phone_numbers_member_select" on public.contact_ph
 create policy "contact_phone_numbers_member_select"
 on public.contact_phone_numbers for select to authenticated
 using (public.is_organization_member(organization_id));
+
+-- The signed-in connection reads this table (the admin client page, the
+-- quick-add screen); RLS above decides which rows. Writes go through the
+-- service role (replace_contact_phones). Grant explicitly: new tables don't
+-- get default grants on every project.
+revoke all on table public.contact_phone_numbers from anon, authenticated;
+grant select on table public.contact_phone_numbers to authenticated;
