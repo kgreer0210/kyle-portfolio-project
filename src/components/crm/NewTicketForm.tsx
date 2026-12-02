@@ -63,16 +63,21 @@ export default function NewTicketForm() {
       const payload = (await response.json()) as {
         error?: string;
         ticketId?: string;
+        attachmentError?: string;
       };
 
       if (!response.ok || !payload.ticketId) {
         throw new Error(payload.error || "Unable to create ticket.");
       }
 
+      // The Ticket exists even if its files didn't upload: go to it (so a
+      // resubmit can't duplicate it) and let that page say so.
       formRef.current?.reset();
       setTitle("");
       setDescription("");
-      router.push(`/portal/tickets/${payload.ticketId}`);
+      router.push(
+        `/portal/tickets/${payload.ticketId}${payload.attachmentError ? "?attachments=failed" : ""}`,
+      );
       router.refresh();
     } catch (submitError) {
       setError(

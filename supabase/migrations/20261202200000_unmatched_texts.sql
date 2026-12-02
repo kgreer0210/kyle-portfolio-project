@@ -24,7 +24,11 @@
 --    changes nothing.
 -- 6. desk_record_unmatched_text claims the text's MessageSid and records it
 --    in one transaction, so an interrupted request never leaves a claim
---    with no Unmatched text (which a retry would skip as a duplicate).
+--    with no Unmatched text (which a retry would skip as a duplicate). It
+--    takes the assignment's per-number lock and re-checks whether the
+--    number is now saved to a client ('matched': nothing written, the desk
+--    routes it as a client text), so a text arriving during an assignment
+--    is never left behind as pending.
 --
 -- Admin-only data (notes/decisions 4): admins may read unmatched_texts; only
 -- the service role (the ticket desk) writes. Clients never see it.
@@ -227,31 +231,60 @@ grant execute on function public.desk_assign_unmatched_texts(uuid, uuid, text, j
 
 -- A text from a number not saved to any client, as one transaction: claim
 -- its MessageSid in inbound_texts and record it as a pending Unmatched
--- text. Returns no row when the MessageSid was already claimed (a retried
--- webhook), so it is recorded and alerted once.
+-- text. out_status is:
+--   'recorded'  claimed and recorded; out_unmatched_text is the new row;
+--   'duplicate' the MessageSid was already claimed (a retried webhook), so
+--               it is recorded and alerted once;
+--   'matched'   the number is now saved to a client, so nothing is written
+--               and the desk routes the text as a client text.
+-- The desk looks the number up before calling this, and an assignment can
+-- save the number and move that number's pending texts in between. So this
+-- takes the same per-number lock as desk_assign_unmatched_texts and checks
+-- contact_phone_numbers again under it: a text either lands before the
+-- assignment (which then moves it) or sees the saved number.
 create or replace function public.desk_record_unmatched_text(
   p_provider_message_id text,
   p_from_number text,
   p_body text,
   p_received_at timestamptz
 )
-returns setof public.unmatched_texts
+returns table (out_status text, out_unmatched_text jsonb)
 language plpgsql
 security invoker
 set search_path = ''
 as $$
+declare
+  v_row public.unmatched_texts%rowtype;
 begin
+  perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || p_from_number, 0));
+
+  if exists (
+    select 1 from public.inbound_texts i where i.provider_message_id = p_provider_message_id
+  ) then
+    return query select 'duplicate'::text, null::jsonb;
+    return;
+  end if;
+
+  if exists (
+    select 1 from public.contact_phone_numbers c where c.phone_e164 = p_from_number
+  ) then
+    return query select 'matched'::text, null::jsonb;
+    return;
+  end if;
+
   insert into public.inbound_texts (provider_message_id, from_number, received_at)
   values (p_provider_message_id, p_from_number, p_received_at)
   on conflict (provider_message_id) do nothing;
   if not found then
+    return query select 'duplicate'::text, null::jsonb;
     return;
   end if;
 
-  return query
   insert into public.unmatched_texts (provider_message_id, from_number, body, received_at)
   values (p_provider_message_id, p_from_number, p_body, p_received_at)
-  returning *;
+  returning * into v_row;
+
+  return query select 'recorded'::text, to_jsonb(v_row);
 end;
 $$;
 

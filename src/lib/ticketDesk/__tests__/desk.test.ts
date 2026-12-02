@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const kyle = { id: "admin-1", email: testAdminEmail };
@@ -29,7 +29,7 @@ describe("ticket desk: Portal Ticket created", () => {
   it("opens a Portal Ticket, then triages it and alerts Kyle with the result", async () => {
     const { desk, store, mailer, sms, clock } = setup();
 
-    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    const { ticket, followUp } = created(await desk.createPortalTicket(portalTicket()));
 
     expect(store.tickets.get(ticket.id)).toMatchObject({
       status: "open",
@@ -62,7 +62,7 @@ describe("ticket desk: Portal Ticket created", () => {
   it("records the triage analysis only as an internal note", async () => {
     const { desk, store } = setup();
 
-    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    const { ticket, followUp } = created(await desk.createPortalTicket(portalTicket()));
     await followUp();
 
     const notes = store.messagesFor(ticket.id);
@@ -76,7 +76,7 @@ describe("ticket desk: Portal Ticket created", () => {
     triage.next = new Error("OpenRouter is down");
     vi.spyOn(console, "error").mockImplementation(() => {});
 
-    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    const { ticket, followUp } = created(await desk.createPortalTicket(portalTicket()));
     await expect(followUp()).resolves.toBeUndefined();
 
     expect(store.tickets.get(ticket.id)).toMatchObject({
@@ -91,10 +91,10 @@ describe("ticket desk: Portal Ticket created", () => {
   it("saves attachments on the new Ticket", async () => {
     const { desk, store } = setup();
 
-    const { ticket } = await desk.createPortalTicket({
+    const { ticket } = created(await desk.createPortalTicket({
       ...portalTicket(),
       files: [new File(["x"], "screenshot.png")],
-    });
+    }));
 
     expect(store.attachments).toMatchObject([
       { ticketId: ticket.id, visibility: "public", fileNames: ["screenshot.png"] },

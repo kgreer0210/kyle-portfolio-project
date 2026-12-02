@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { relayRejectionNotices } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testAdminEmail, testKylePhone, triageResult } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone, triageResult, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const janePhone = "+14785550101";
@@ -36,12 +36,12 @@ describe("ticket desk: Relay alerts", () => {
       hasScope: true,
     };
 
-    const { ticket, followUp } = await desk.createPortalTicket({
+    const { ticket, followUp } = created(await desk.createPortalTicket({
       organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
       author: client,
       title: "Swap the hero image",
       description: "can you swap the hero image?",
-    });
+    }));
     await followUp();
 
     expect(alertsToKyle(sms)).toEqual([
@@ -137,12 +137,12 @@ describe("ticket desk: Relay alerts", () => {
   it("sends no alert when Kyle's phone isn't configured, and Kyle's own replies never alert him", async () => {
     const unconfigured = createTestDesk({ kylePersonalPhone: null });
     unconfigured.store.addOrganization({ id: "org-1", name: "Acme", memberEmails: [client.email] });
-    const { followUp } = await unconfigured.desk.createPortalTicket({
+    const { followUp } = created(await unconfigured.desk.createPortalTicket({
       organization: { id: "org-1", name: "Acme", billingType: null },
       author: client,
       title: "Hi",
       description: "Hello",
-    });
+    }));
     await followUp();
     expect(unconfigured.sms.sent).toEqual([]);
 
@@ -177,12 +177,12 @@ async function textTicket(world: ReturnType<typeof setup>, body: string, sid: st
 }
 
 async function portalTicket(world: ReturnType<typeof setup>, title: string) {
-  const { ticket, followUp } = await world.desk.createPortalTicket({
+  const { ticket, followUp } = created(await world.desk.createPortalTicket({
     organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
     author: client,
     title,
     description: title,
-  });
+  }));
   await followUp();
   return ticket;
 }

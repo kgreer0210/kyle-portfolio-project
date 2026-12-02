@@ -252,10 +252,22 @@ limits (`validateAttachmentSelection`) before anything commits. If the
 upload fails after the reply commits, the reply's follow-up (Notion reopen,
 Relay alert, delivery) still runs; the failure is logged without content
 and the reply route answers `201` with an `attachmentError` for the files
-alone.
+alone. A new Portal Ticket works the same way (`createPortalTicket`):
+invalid files are a `400` with nothing saved; a failed upload after the
+Ticket is saved still schedules triage, the Relay alert and the Notion
+task, and `POST /api/crm/tickets` answers `201` with the `ticketId` and an
+`attachmentError` (`newTicketAttachmentsFailedMessage`). The form then
+opens the Ticket with `?attachments=failed`, which shows that message, so
+the client never resubmits and duplicates the Ticket.
 
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
-`text`, or `logged`). Tickets also have a human-facing `number`.
+`text`, or `logged`). Tickets also have a human-facing `number`, which
+only the database assigns: a BEFORE INSERT trigger
+(`assign_ticket_number`, `tickets_number_seq`) overwrites any supplied
+value on every insert, because the member insert policy lets a signed-in
+client insert its own Ticket and a chosen number could collide with the
+sequence. Clients have no privileges on the sequence. Never insert or
+set `number` from code.
 `tickets.created_by` is null for Tickets with no client author (Text and
 Logged).
 
@@ -398,6 +410,12 @@ to the sender.
   lock), so two assignments of texts from one number can't deadlock. After the response the
   desk runs triage, the Notion task and the welcome text. No acknowledgement or Relay alert: Kyle acted himself. The
   next text from that number matches the client automatically.
+- A text that arrives while Kyle assigns its number can't be left behind:
+  the desk looks the number up first, so `desk_record_unmatched_text`
+  takes the same per-number lock as the assignment and checks
+  `contact_phone_numbers` again under it. If the number is now saved it
+  writes nothing and returns `matched`, and the desk routes the text as a
+  client text (the 3-day join rule, or a new Text Ticket).
 - Ignoring one (the admin list's Ignore button,
   `POST /api/admin/unmatched-texts/[id]/ignore`, or an IGNORE Relay reply)
   only marks it `ignored`; nothing else happens.

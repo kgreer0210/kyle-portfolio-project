@@ -67,5 +67,10 @@ done
 echo "test sms_consents.test.sql"
 psql_run < "$ROOT/supabase/tests/sms_consents.test.sql"
 echo "test ticket_desk.test.sql"
-psql_run < "$ROOT/supabase/tests/ticket_desk.test.sql"
+# race_dsn: a second connection for the concurrency test. dblink makes a
+# non-superuser authenticate with a password, and loopback is trust, so it
+# connects over the container's own address with this throwaway password.
+CONTAINER_IP="$(docker exec "$NAME" hostname -i | awk '{print $1}')"
+psql_run -v race_dsn="host=$CONTAINER_IP dbname=postgres user=postgres password=test" \
+  < "$ROOT/supabase/tests/ticket_desk.test.sql"
 echo "All database tests passed."

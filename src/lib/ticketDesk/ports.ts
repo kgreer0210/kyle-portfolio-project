@@ -355,10 +355,14 @@ export interface TicketStore {
 
   /**
    * A text from a number not saved to any client, in one transaction:
-   * claim its provider message ID and record it as pending. Returns null,
-   * writing nothing, when the ID was already claimed.
+   * claim its provider message ID and record it as pending. Serialized
+   * with assignments of texts from the same number, it re-checks the
+   * number first: `matched` (writing nothing) when it is now saved to a
+   * client, e.g. an assignment saved it after the desk's lookup, so the
+   * desk routes the text as a client text. `duplicate`, writing nothing,
+   * when the ID was already claimed.
    */
-  recordUnmatchedText(input: NewUnmatchedText): Promise<UnmatchedText | null>;
+  recordUnmatchedText(input: NewUnmatchedText): Promise<RecordUnmatchedTextOutcome>;
   getUnmatchedText(id: string): Promise<UnmatchedText | null>;
   /** Pending Unmatched texts from one number, oldest first. */
   listPendingUnmatchedTexts(fromNumber: string): Promise<UnmatchedText[]>;
@@ -393,6 +397,11 @@ export type AssignUnmatchedTextsOutcome =
   | { status: "not_found" }
   | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> }
   | { status: "number_taken" };
+
+export type RecordUnmatchedTextOutcome =
+  | { status: "recorded"; unmatchedText: UnmatchedText }
+  | { status: "duplicate" }
+  | { status: "matched" };
 
 export type UnmatchedTextOutcome = "pending" | "assigned" | "ignored";
 

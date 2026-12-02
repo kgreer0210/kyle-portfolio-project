@@ -13,6 +13,14 @@ export const ticketAttachmentBucket = "ticket-attachments";
 export const maxTicketAttachmentBytes = 10 * 1024 * 1024;
 export const maxTicketAttachmentsPerSubmission = 5;
 
+/**
+ * A new portal Ticket was saved but its files didn't upload. The route
+ * returns it as `attachmentError`; the Ticket page shows it after
+ * `?attachments=failed` (never the message itself in a URL).
+ */
+export const newTicketAttachmentsFailedMessage =
+  "Your ticket was created, but the attachments didn't upload. Please attach them again in a reply.";
+
 /** Accept only same-origin absolute paths for post-authentication redirects. */
 export function isSafeInternalPath(value: string | null | undefined): value is string {
   return Boolean(

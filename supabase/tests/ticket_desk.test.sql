@@ -316,14 +316,29 @@ end $$;
 do $$
 declare
   r record;
-  v_count int;
 begin
   select * into r from public.desk_record_unmatched_text(
     'SMstranger1', '+14785550888', 'who is this?', '2026-12-02 11:20Z');
-  assert r.id is not null and r.outcome = 'pending', 'unmatched: recorded as pending';
-  select count(*) into v_count from public.desk_record_unmatched_text(
+  assert r.out_status = 'recorded', 'unmatched: recorded';
+  assert r.out_unmatched_text ->> 'id' is not null
+    and r.out_unmatched_text ->> 'outcome' = 'pending', 'unmatched: recorded as pending';
+  assert (select count(*) from public.unmatched_texts where provider_message_id = 'SMstranger1') = 1,
+    'unmatched: one row';
+  select * into r from public.desk_record_unmatched_text(
     'SMstranger1', '+14785550888', 'who is this?', '2026-12-02 11:21Z');
-  assert v_count = 0, 'unmatched retry: expected nothing';
+  assert r.out_status = 'duplicate' and r.out_unmatched_text is null, 'unmatched retry: duplicate';
+  assert (select count(*) from public.unmatched_texts where provider_message_id = 'SMstranger1') = 1,
+    'unmatched retry: still one row';
+
+  -- A number saved to a client by the time it runs (an assignment, say):
+  -- 'matched', nothing claimed, so the desk routes it as a client text.
+  select * into r from public.desk_record_unmatched_text(
+    'SMsaved1', '+14785550999', 'Bob again', '2026-12-02 11:23Z');
+  assert r.out_status = 'matched', 'unmatched from a saved number: matched';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMsaved1'),
+    'matched: no claim';
+  assert not exists (select 1 from public.unmatched_texts where provider_message_id = 'SMsaved1'),
+    'matched: no Unmatched text';
 
   begin
     perform public.desk_record_unmatched_text('SMstranger2', '+14785550888', null, '2026-12-02 11:22Z');
@@ -657,6 +672,123 @@ begin
     'public.desk_ignore_unmatched_text_by_relay(text, text, timestamptz, uuid, timestamptz)', 'execute'),
     'service_role can ignore unmatched texts by relay';
 end $$;
+
+-- 13. Ticket numbers are database-assigned. A signed-in client inserting its
+--    own Ticket (the member insert policy) can't choose the number: a
+--    supplied one is overwritten, even one that would collide with the next
+--    number, and later Tickets still get the next number in sequence.
+insert into auth.users (id, email)
+values ('00000000-0000-0000-0000-0000000000b1', 'jane@example.test');
+insert into public.profiles (id, email, role)
+values ('00000000-0000-0000-0000-0000000000b1', 'jane@example.test', 'client');
+insert into public.organization_members (organization_id, user_id)
+values ('00000000-0000-0000-0000-00000000c001', '00000000-0000-0000-0000-0000000000b1');
+
+create temp table ticket_number_check (label text primary key, n bigint);
+grant all on ticket_number_check to authenticated, service_role;
+
+-- The number the sequence hands out next (failed inserts earlier in this
+-- file used some, so it isn't max(number) + 1).
+select case when is_called then last_value + 1 else last_value end as next_number
+from public.tickets_number_seq \gset
+insert into ticket_number_check values ('next', :next_number);
+
+set role authenticated;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000b1","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000b1';
+
+-- Supplies the number the sequence will hand out next: the collision case.
+with t as (
+  insert into public.tickets (organization_id, created_by, title, description, number)
+  values ('00000000-0000-0000-0000-00000000c001', '00000000-0000-0000-0000-0000000000b1',
+    'Client picks a number', 'collide', :next_number)
+  returning number
+)
+insert into ticket_number_check select 'colliding', number from t;
+
+with t as (
+  insert into public.tickets (organization_id, created_by, title, description, number)
+  values ('00000000-0000-0000-0000-00000000c001', '00000000-0000-0000-0000-0000000000b1',
+    'Client picks a big number', 'jump', 999999)
+  returning number
+)
+insert into ticket_number_check select 'large', number from t;
+
+with t as (
+  insert into public.tickets (organization_id, created_by, title, description)
+  values ('00000000-0000-0000-0000-00000000c001', '00000000-0000-0000-0000-0000000000b1',
+    'Ordinary portal ticket', 'plain')
+  returning number
+)
+insert into ticket_number_check select 'ordinary', number from t;
+
+reset role;
+
+-- And the service role (the desk's own inserts) can't choose one either.
+set role service_role;
+with t as (
+  insert into public.tickets (organization_id, created_by, channel, title, description, number)
+  values ('00000000-0000-0000-0000-00000000c001', null, 'text', 'Desk ticket', 'desk', 5)
+  returning number
+)
+insert into ticket_number_check select 'desk', number from t;
+reset role;
+
+do $$
+declare
+  v_next bigint := (select n from ticket_number_check where label = 'next');
+begin
+  assert (select n from ticket_number_check where label = 'colliding') = v_next,
+    'ticket number: a supplied colliding number is replaced by the next number';
+  assert (select n from ticket_number_check where label = 'large') = v_next + 1,
+    'ticket number: a supplied large number is ignored';
+  assert (select n from ticket_number_check where label = 'ordinary') = v_next + 2,
+    'ticket number: an ordinary insert gets the next number';
+  assert (select n from ticket_number_check where label = 'desk') = v_next + 3,
+    'ticket number: the service role gets the next number too';
+  assert not exists (select 1 from public.tickets where number = 999999),
+    'ticket number: no Ticket took the client-supplied number';
+  assert not has_sequence_privilege('authenticated', 'public.tickets_number_seq', 'usage'),
+    'authenticated has no privilege on the ticket number sequence';
+  assert not has_sequence_privilege('anon', 'public.tickets_number_seq', 'update'),
+    'anon cannot setval the ticket number sequence';
+end $$;
+
+-- 14. A text arriving during an assignment. The desk looked the number up
+--    (not saved), then an assignment took the per-number lock and saved
+--    it. Recording the text waits for that lock, then sees the saved
+--    number: 'matched', with nothing written, instead of a pending
+--    Unmatched text the assignment already passed over. A second
+--    connection (dblink) plays the webhook.
+create extension if not exists dblink;
+select set_config('desk_test.dsn', :'race_dsn', false) \g /dev/null
+select pg_advisory_lock(hashtextextended('unmatched_texts:+14785550777', 0)) \g /dev/null
+select dblink_connect('racer', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer', $q$
+  select out_status from public.desk_record_unmatched_text(
+    'SMrace1', '+14785550777', 'sent during the assignment', '2026-12-02 14:00Z')
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer') = 1, 'race: recording waits for the assignment''s lock';
+end $$;
+-- The assignment's save commits while it still holds the lock.
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c002', 'Racer', '+14785550777');
+select pg_advisory_unlock(hashtextextended('unmatched_texts:+14785550777', 0)) \g /dev/null
+do $$
+declare
+  v_status text;
+begin
+  select out_status into v_status from dblink_get_result('racer') as t(out_status text);
+  assert v_status = 'matched', 'race: the text is matched after the assignment';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMrace1'),
+    'race: nothing claimed';
+  assert not exists (select 1 from public.unmatched_texts where provider_message_id = 'SMrace1'),
+    'race: no Unmatched text left behind';
+end $$;
+select dblink_disconnect('racer') \g /dev/null
 
 \o
 select 'ticket_desk database tests passed';

@@ -85,6 +85,18 @@ export interface CreatedTicket {
   followUp: () => Promise<void>;
 }
 
+export type PortalTicketResult =
+  | (CreatedTicket & {
+      status: "created";
+      /**
+       * The Ticket was saved and its follow-up still runs, but uploading
+       * its attachments failed. The failure is logged without content.
+       */
+      attachmentsFailed: boolean;
+    })
+  /** The attachments break the per-ticket limits; nothing was saved. */
+  | { status: "invalid_attachments"; error: string };
+
 export interface ReplyInput {
   ticketId: string;
   author: DeskAuthor;
@@ -955,18 +967,48 @@ export function createTicketDesk(ports: DeskPorts) {
    * A text from a number not saved to any client: record it as a pending
    * Unmatched text (never a Ticket) and alert Kyle. Nothing is sent back.
    * The claim and the record commit together, so a retry records it once
-   * and a failure leaves nothing for the retry to skip.
+   * and a failure leaves nothing for the retry to skip. `matched` means an
+   * assignment saved the number after the caller's lookup: nothing was
+   * written, and the caller routes the text as a client text.
    */
-  async function receiveUnmatchedText(input: ClientTextInput): Promise<ClientTextResult> {
-    const unmatchedText = await store.recordUnmatchedText({
+  async function receiveUnmatchedText(
+    input: ClientTextInput,
+  ): Promise<ClientTextResult | "matched"> {
+    const recorded = await store.recordUnmatchedText({
       providerMessageId: input.providerMessageId,
       fromNumber: input.from,
       body: textBodyWithMedia(input.body, input.mediaCount),
       receivedAt: nowIso(),
     });
-    if (!unmatchedText) return { status: "duplicate" };
-    await relayUnmatchedToKyle(unmatchedText);
-    return { status: "unmatched", unmatchedText };
+    if (recorded.status === "matched") return "matched";
+    if (recorded.status === "duplicate") return { status: "duplicate" };
+    await relayUnmatchedToKyle(recorded.unmatchedText);
+    return { status: "unmatched", unmatchedText: recorded.unmatchedText };
+  }
+
+  /**
+   * Route a client's (non-keyword) text by its sender: a saved number joins
+   * or opens a Ticket; any other becomes an Unmatched text. If the number
+   * was saved between the lookup and recording it (an assignment), look it
+   * up again and route it as a client text, once.
+   */
+  async function routeClientText(input: ClientTextInput): Promise<ClientTextResult> {
+    let contact = await store.findContactByPhone(input.from);
+    if (!contact) {
+      const unmatched = await receiveUnmatchedText(input);
+      if (unmatched !== "matched") return unmatched;
+      contact = await store.findContactByPhone(input.from);
+      // Saved, then removed again before this read: let the provider retry.
+      if (!contact) throw new Error("Client text: sender's number changed while routing");
+    }
+
+    const receivedAt = nowIso();
+    const latest = await store.findLatestTicket(contact.organizationId);
+    if (latest && textJoinsTicket(latest, clock.now())) {
+      return joinClientText(input, contact, latest, receivedAt);
+    }
+
+    return openTextTicket(input, contact, receivedAt);
   }
 
   function statusNote(from: TicketStatus, to: TicketStatus): string {
@@ -997,8 +1039,17 @@ export function createTicketDesk(ports: DeskPorts) {
       return store.getTicket(ticketId);
     },
 
-    /** A client opened a Ticket in the portal. */
-    async createPortalTicket(input: PortalTicketInput): Promise<CreatedTicket> {
+    /**
+     * A client opened a Ticket in the portal. Its attachments are checked
+     * before anything commits; once the Ticket is saved, a failed upload is
+     * reported for the files alone and never skips triage, Kyle's Relay
+     * alert or the Notion task (a client retrying would duplicate it).
+     */
+    async createPortalTicket(input: PortalTicketInput): Promise<PortalTicketResult> {
+      const files = input.files ?? [];
+      const attachmentError = validateAttachmentSelection(files);
+      if (attachmentError) return { status: "invalid_attachments", error: attachmentError };
+
       const createdAt = nowIso();
       const ticket = await store.createTicket({
         organizationId: input.organization.id,
@@ -1013,25 +1064,30 @@ export function createTicketDesk(ports: DeskPorts) {
         createdAt,
       });
 
-      const files = input.files ?? [];
+      let attachmentsFailed = false;
       if (files.length > 0) {
-        await store.attachFiles({
-          ticketId: ticket.id,
-          organizationId: ticket.organizationId,
-          uploadedBy: input.author.id,
-          visibility: "public",
-          files,
-        });
+        try {
+          await store.attachFiles({
+            ticketId: ticket.id,
+            organizationId: ticket.organizationId,
+            uploadedBy: input.author.id,
+            visibility: "public",
+            files,
+          });
+        } catch (error) {
+          attachmentsFailed = true;
+          logFailure("new ticket attachments upload failed")(error);
+        }
       }
 
       const followUp = () =>
         announceNewTicket(
           ticket,
           input.organization.billingType,
-          files.map((file) => file.name),
+          attachmentsFailed ? [] : files.map((file) => file.name),
         );
 
-      return { ticket, followUp };
+      return { status: "created", ticket, followUp, attachmentsFailed };
     },
 
     /**
@@ -1047,16 +1103,7 @@ export function createTicketDesk(ports: DeskPorts) {
       }
       const keyword = input.mediaCount === 0 ? carrierKeyword(input.body) : null;
       if (keyword) return handleCarrierKeyword(input, keyword);
-      const contact = await store.findContactByPhone(input.from);
-      if (!contact) return receiveUnmatchedText(input);
-
-      const receivedAt = nowIso();
-      const latest = await store.findLatestTicket(contact.organizationId);
-      if (latest && textJoinsTicket(latest, clock.now())) {
-        return joinClientText(input, contact, latest, receivedAt);
-      }
-
-      return openTextTicket(input, contact, receivedAt);
+      return routeClientText(input);
     },
 
     /**

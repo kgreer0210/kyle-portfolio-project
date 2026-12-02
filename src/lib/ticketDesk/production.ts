@@ -533,7 +533,16 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       });
       if (error) throw safeOperationError("record unmatched text", error);
       const row = ((data ?? []) as Array<Record<string, unknown>>)[0];
-      return row ? toUnmatchedText(row) : null;
+      if (!row) throw new Error("record unmatched text: no result");
+      if (row.out_status === "matched") return { status: "matched" };
+      if (row.out_status === "duplicate") return { status: "duplicate" };
+      if (row.out_status !== "recorded" || !row.out_unmatched_text) {
+        throw new Error("record unmatched text: unknown result");
+      }
+      return {
+        status: "recorded",
+        unmatchedText: toUnmatchedText(row.out_unmatched_text as Record<string, unknown>),
+      };
     },
 
     async getUnmatchedText(id) {

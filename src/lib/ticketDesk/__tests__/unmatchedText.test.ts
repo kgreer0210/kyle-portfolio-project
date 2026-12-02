@@ -155,6 +155,65 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.sms.sent).toContainEqual({ to: strangerPhone, body: "On it, Bob" });
   });
 
+  it("routes a text that arrives while Kyle assigns the number as a client text", async () => {
+    const world = setup();
+    const earlier = await receiveUnmatched(world, "Site is down");
+    // The second text's lookup reads "not saved", then the assignment
+    // commits (saving the number and moving the pending texts) before the
+    // desk records it.
+    const lookup = world.store.findContactByPhone.bind(world.store);
+    let assignedTicketId: string | null = null;
+    world.store.findContactByPhone = async (phone) => {
+      const found = await lookup(phone);
+      if (!assignedTicketId && phone === strangerPhone) {
+        const assigned = await world.desk.assignUnmatchedText({
+          unmatchedTextId: earlier.id,
+          organization: acme,
+          contactName: "Bob",
+        });
+        if (assigned.status !== "assigned") throw new Error("expected assigned");
+        assignedTicketId = assigned.ticket.id;
+      }
+      return found;
+    };
+
+    const result = await world.desk.receiveClientText(text("Still down"));
+
+    expect(result).toMatchObject({ status: "joined", ticket: { id: assignedTicketId } });
+    // Nothing is left in the queue, and Kyle gets no "[unknown]" alert for it.
+    expect(world.store.unmatchedTexts).toHaveLength(1);
+    expect(world.store.unmatchedTexts[0].outcome).toBe("assigned");
+    expect(alertsToKyle(world.sms).filter((body) => body.startsWith("[unknown]"))).toHaveLength(1);
+    expect(world.store.messagesFor(assignedTicketId!).map((message) => message.body)).toContain(
+      "Still down",
+    );
+    expect(world.store.inboundTexts.find((entry) => entry.ticketId === assignedTicketId && entry.messageId))
+      .toBeDefined();
+  });
+
+  it("records nothing as Unmatched when the number is saved before the record, and a retry is a duplicate", async () => {
+    const world = setup();
+    const lookup = world.store.findContactByPhone.bind(world.store);
+    let saved = false;
+    world.store.findContactByPhone = async (phone) => {
+      const found = await lookup(phone);
+      if (!saved && phone === strangerPhone) {
+        saved = true;
+        world.store.addContactPhone({ organizationId: "org-1", contactName: "Bob", phoneE164: strangerPhone });
+      }
+      return found;
+    };
+    const input = text("Hi it's Bob, new number");
+
+    const result = await world.desk.receiveClientText(input);
+    const retry = await world.desk.receiveClientText(input);
+
+    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-1", channel: "text" } });
+    expect(retry).toEqual({ status: "duplicate" });
+    expect(world.store.unmatchedTexts).toEqual([]);
+    expect(world.store.tickets.size).toBe(1);
+  });
+
   it("folds the number's other pending texts into the same Ticket", async () => {
     const world = setup();
     const first = await receiveUnmatched(world, "Hi it's Bob");

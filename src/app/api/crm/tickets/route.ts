@@ -1,7 +1,7 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { requireApiClientUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
-import { maxTicketAttachmentsPerSubmission } from "@/lib/crm";
+import { newTicketAttachmentsFailedMessage } from "@/lib/crm";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import { errorSummary } from "@/lib/safeError";
 
@@ -38,11 +38,6 @@ export async function POST(request: NextRequest) {
       return jsonError("Description must be 5000 characters or fewer.");
     }
 
-    if (files.length > maxTicketAttachmentsPerSubmission) {
-      return jsonError(
-        `You can attach up to ${maxTicketAttachmentsPerSubmission} files per ticket.`,
-      );
-    }
 
     const organizationId = context.membership.organization_id;
     const desk = createProductionTicketDesk();
@@ -65,9 +60,26 @@ export async function POST(request: NextRequest) {
       return jsonError("Unable to create ticket.", 500);
     }
 
+    // Checked by the desk before anything is saved.
+    if (created.status === "invalid_attachments") {
+      return jsonError(created.error);
+    }
+
     // Triage and Kyle's alert must not hold up the client's 201; after()
-    // keeps the function alive until they finish.
+    // keeps the function alive until they finish. They run even when the
+    // files failed to upload: the Ticket exists, and a retry would
+    // duplicate it.
     after(created.followUp);
+
+    if (created.attachmentsFailed) {
+      return NextResponse.json(
+        {
+          ticketId: created.ticket.id,
+          attachmentError: newTicketAttachmentsFailedMessage,
+        },
+        { status: 201 },
+      );
+    }
 
     return NextResponse.json({ ticketId: created.ticket.id }, { status: 201 });
   } catch (error) {

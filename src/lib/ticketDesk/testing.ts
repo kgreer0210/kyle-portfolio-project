@@ -669,7 +669,17 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async recordUnmatchedText(input) {
       // One transaction, like desk_record_unmatched_text.
       const { providerMessageId, fromNumber, receivedAt } = input;
-      if (!claimInTransaction({ providerMessageId, fromNumber, receivedAt })) return null;
+      if (inboundTexts.some((entry) => entry.providerMessageId === providerMessageId)) {
+        return { status: "duplicate" };
+      }
+      // Re-checked under the per-number lock: an assignment may have saved
+      // the number since the desk looked it up.
+      if (contactPhones.some((entry) => entry.phoneE164 === fromNumber)) {
+        return { status: "matched" };
+      }
+      if (!claimInTransaction({ providerMessageId, fromNumber, receivedAt })) {
+        return { status: "duplicate" };
+      }
       unmatchedSeq += 1;
       const entry: UnmatchedText = {
         id: `unmatched-${unmatchedSeq}`,
@@ -680,7 +690,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         resolvedAt: null,
       };
       unmatchedTexts.push(entry);
-      return { ...entry };
+      return { status: "recorded", unmatchedText: { ...entry } };
     },
 
     async getUnmatchedText(id) {
@@ -920,6 +930,12 @@ export const testAdminEmail = "kyle@kygrsolutions.com";
 export const testKylePhone = "+14785550199";
 
 /** A desk wired to fresh fakes, plus the fakes for seeding and assertions. */
+/** A Portal Ticket the test expects to be created; throws otherwise. */
+export function created<T extends { status: string }>(result: T): Extract<T, { status: "created" }> {
+  if (result.status !== "created") throw new Error(`expected a created Ticket, got ${result.status}`);
+  return result as Extract<T, { status: "created" }>;
+}
+
 export function createTestDesk(config: Partial<DeskConfig> = {}) {
   const ports = {
     store: createInMemoryTicketStore(),

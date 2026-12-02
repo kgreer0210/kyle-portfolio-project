@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createTestDesk } from "@/lib/ticketDesk/testing";
+import { createTestDesk, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 
@@ -32,7 +32,7 @@ describe("ticket desk: Notion task for a new Ticket", () => {
   it("creates one To do task linked to the client's Notion Client, with the triage summary", async () => {
     const { desk, store, notion } = setup();
 
-    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    const { ticket, followUp } = created(await desk.createPortalTicket(portalTicket()));
     await followUp();
 
     expect([...notion.tasks.values()]).toEqual([
@@ -60,7 +60,7 @@ describe("ticket desk: Notion task failures", () => {
     notion.failing = true;
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    const { ticket, followUp } = created(await desk.createPortalTicket(portalTicket()));
     await followUp();
 
     expect(store.tickets.get(ticket.id)?.status).toBe("open");
@@ -76,7 +76,7 @@ describe("ticket desk: Notion task failures", () => {
   it("never creates a second task for the same Ticket", async () => {
     const { desk, notion } = setup();
 
-    const { followUp } = await desk.createPortalTicket(portalTicket());
+    const { followUp } = created(await desk.createPortalTicket(portalTicket()));
     await followUp();
     await followUp();
 
@@ -87,7 +87,7 @@ describe("ticket desk: Notion task failures", () => {
     const { desk, store, notion } = setup();
     store.addOrganization({ id: "org-1", name: "Acme", memberEmails: [client.email] });
 
-    const { ticket, followUp } = await desk.createPortalTicket(portalTicket());
+    const { ticket, followUp } = created(await desk.createPortalTicket(portalTicket()));
     await followUp();
 
     expect(notion.taskFor(ticket.id)).toMatchObject({ clientPageId: null, status: "To do" });
@@ -96,7 +96,7 @@ describe("ticket desk: Notion task failures", () => {
 
 async function ticketWithTask() {
   const world = setup();
-  const { ticket, followUp } = await world.desk.createPortalTicket(portalTicket());
+  const { ticket, followUp } = created(await world.desk.createPortalTicket(portalTicket()));
   await followUp();
   const task = world.notion.taskFor(ticket.id);
   if (!task) throw new Error("expected a Notion task");

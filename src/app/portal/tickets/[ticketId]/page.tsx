@@ -5,7 +5,11 @@ import PriorityBadge from "@/components/crm/PriorityBadge";
 import StatusBadge from "@/components/crm/StatusBadge";
 import TicketReplyForm from "@/components/crm/TicketReplyForm";
 import { createSignedAttachmentUrls } from "@/lib/ticket-attachments";
-import { formatCurrency, formatDateTime } from "@/lib/crm";
+import {
+  formatCurrency,
+  formatDateTime,
+  newTicketAttachmentsFailedMessage,
+} from "@/lib/crm";
 import {
   requireClientUser,
   getPrimaryOrganizationMembership,
@@ -19,12 +23,16 @@ interface PortalTicketDetailPageProps {
   params: Promise<{
     ticketId: string;
   }>;
+  searchParams: Promise<{ attachments?: string | string[] }>;
 }
 
 export default async function PortalTicketDetailPage({
   params,
+  searchParams,
 }: PortalTicketDetailPageProps) {
   const { ticketId } = await params;
+  // Set by the new-ticket form when the Ticket saved but its files didn't.
+  const attachmentsFailed = (await searchParams).attachments === "failed";
   const { supabase, user } = await requireClientUser();
   const membership = await getPrimaryOrganizationMembership(user.id, supabase);
 
@@ -101,6 +109,14 @@ export default async function PortalTicketDetailPage({
       >
         ← Your support tickets
       </Link>
+      {attachmentsFailed ? (
+        <p
+          role="alert"
+          className="rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200"
+        >
+          {newTicketAttachmentsFailedMessage}
+        </p>
+      ) : null}
       <section className="space-y-6">
         <div className="client-panel p-6 md:p-8">
           <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TEXT_ACKNOWLEDGEMENT } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const kyle = { id: "admin-1", email: testAdminEmail };
@@ -141,12 +141,12 @@ describe("ticket desk: a failed text recipient lookup falls back to email", () =
 describe("ticket desk: a client reply racing the Notion sync's Done", () => {
   async function ticketWithTask() {
     const world = setup();
-    const { ticket, followUp } = await world.desk.createPortalTicket({
+    const { ticket, followUp } = created(await world.desk.createPortalTicket({
       organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
       author: client,
       title: "Contact form broken",
       description: "Submissions aren't arriving.",
-    });
+    }));
     await followUp();
     const task = world.notion.taskFor(ticket.id);
     if (!task) throw new Error("expected a Notion task");

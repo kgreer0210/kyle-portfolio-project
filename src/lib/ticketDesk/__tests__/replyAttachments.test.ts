@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { maxTicketAttachmentBytes, maxTicketAttachmentsPerSubmission } from "@/lib/crm";
-import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const kyle = { id: "admin-1", email: testAdminEmail };
@@ -22,12 +22,12 @@ function file(name: string, size = 10) {
 
 /** A Done Portal Ticket with a Notion task that is Done too. */
 async function doneTicketWithTask(world: ReturnType<typeof setup>) {
-  const { ticket, followUp } = await world.desk.createPortalTicket({
+  const { ticket, followUp } = created(await world.desk.createPortalTicket({
     organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
     author: client,
     title: "Contact form broken",
     description: "Submissions aren't arriving.",
-  });
+  }));
   await followUp();
   const taskId = world.notion.taskFor(ticket.id)!.taskId;
   world.notion.setStatusInNotion(taskId, "Done");
@@ -114,5 +114,68 @@ describe("ticket desk: reply attachments", () => {
     expect(world.store.messagesFor(ticket.id)).toHaveLength(messagesBefore);
     expect(world.store.tickets.get(ticket.id)?.status).toBe("done");
     expect(world.store.attachments).toEqual([]);
+  });
+});
+
+describe("ticket desk: new portal ticket attachments", () => {
+  const newTicket = (files: File[]) => ({
+    organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" as const },
+    author: client,
+    title: "Contact form broken",
+    description: "Submissions aren't arriving.",
+    files,
+  });
+
+  it("keeps the Ticket and still triages, alerts Kyle and creates the Notion task when the upload fails", async () => {
+    const world = setup();
+    world.store.attachFiles = async () => {
+      throw Object.assign(new Error("upload failed for screenshot-of-jane.png"), { status: 500 });
+    };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const result = await world.desk.createPortalTicket(newTicket([file("screenshot-of-jane.png")]));
+    if (result.status !== "created") throw new Error(`expected created, got ${result.status}`);
+    await result.followUp();
+
+    expect(result.attachmentsFailed).toBe(true);
+    expect(world.store.tickets.size).toBe(1);
+    expect(world.store.tickets.get(result.ticket.id)).toMatchObject({ channel: "portal", status: "open" });
+    expect(alertsToKyle(world)).toHaveLength(1);
+    expect(alertsToKyle(world)[0].body).toMatch(/^\[#\d+ Acme\] Contact form broken/);
+    expect(world.notion.taskFor(result.ticket.id)).not.toBeNull();
+    expect(
+      world.store.messagesFor(result.ticket.id).some((message) => message.visibility === "internal"),
+    ).toBe(true);
+    const logged = JSON.stringify(errors.mock.calls);
+    expect(logged).not.toContain("screenshot");
+    expect(logged).not.toContain("Submissions");
+  });
+
+  it("reports no attachment failure when the upload works", async () => {
+    const world = setup();
+
+    const result = created(await world.desk.createPortalTicket(newTicket([file("mockup.png")])));
+
+    expect(result.attachmentsFailed).toBe(false);
+    expect(world.store.attachments).toEqual([
+      expect.objectContaining({ ticketId: result.ticket.id, fileNames: ["mockup.png"] }),
+    ]);
+  });
+
+  it.each([
+    ["a file over the size limit", () => [file("huge.png", maxTicketAttachmentBytes + 1)]],
+    [
+      "too many files",
+      () => Array.from({ length: maxTicketAttachmentsPerSubmission + 1 }, (_, i) => file(`f${i}.png`)),
+    ],
+  ])("creates nothing for %s", async (_name, files) => {
+    const world = setup();
+
+    const result = await world.desk.createPortalTicket(newTicket(files()));
+
+    expect(result).toEqual({ status: "invalid_attachments", error: expect.any(String) });
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.attachments).toEqual([]);
+    expect(alertsToKyle(world)).toEqual([]);
   });
 });
