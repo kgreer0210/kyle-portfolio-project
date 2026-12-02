@@ -5,7 +5,8 @@ import {
   stripQuotedReply,
   type InboundConfig,
 } from "@/lib/inboundEmail";
-import type { ReplyAuthor, ReplyTicket } from "@/lib/ticket-replies";
+import type { DeskTicket } from "@/lib/ticketDesk/ports";
+import type { ProfileRole } from "@/types/crm";
 import {
   maxTicketAttachmentBytes,
   maxTicketAttachmentsPerSubmission,
@@ -28,15 +29,21 @@ export interface InboundAttachmentInfo {
   download_url: string;
 }
 
+export interface ReplyAuthor {
+  id: string;
+  email: string;
+  role: ProfileRole;
+}
+
 export interface InboundDeps {
-  getTicket(ticketId: string): Promise<ReplyTicket | null>;
+  getTicket(ticketId: string): Promise<DeskTicket | null>;
   findProfileByEmail(email: string): Promise<ReplyAuthor | null>;
   isOrganizationMember(userId: string, organizationId: string): Promise<boolean>;
   getEmailContent(emailId: string): Promise<{ text: string | null; html: string | null }>;
   listAttachments(emailId: string): Promise<InboundAttachmentInfo[]>;
   downloadAttachment(info: InboundAttachmentInfo): Promise<File>;
   postReply(args: {
-    ticket: ReplyTicket;
+    ticket: DeskTicket;
     author: ReplyAuthor;
     body: string;
     files: File[];
@@ -90,7 +97,7 @@ export async function handleInboundEmail(
   // doesn't prove who is replying. Only org members and admins may post.
   if (
     author.role !== "admin" &&
-    !(await deps.isOrganizationMember(author.id, ticket.organization_id))
+    !(await deps.isOrganizationMember(author.id, ticket.organizationId))
   ) {
     return { status: "ignored", reason: "sender_not_member" };
   }

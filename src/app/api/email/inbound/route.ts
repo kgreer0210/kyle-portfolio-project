@@ -3,8 +3,8 @@ import { Resend } from "resend";
 import { getInboundConfig } from "@/lib/inboundEmail";
 import { handleInboundEmail, type InboundDeps } from "@/lib/inboundReply";
 import { createAdminSupabaseClient } from "@/lib/supabase";
-import { postTicketReply } from "@/lib/ticket-replies";
-import type { ProfileRole, TicketStatus } from "@/types/crm";
+import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
+import type { ProfileRole } from "@/types/crm";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -49,24 +49,10 @@ export async function POST(request: NextRequest) {
   }
 
   const supabase = createAdminSupabaseClient();
+  const desk = createProductionTicketDesk();
 
   const deps: InboundDeps = {
-    async getTicket(ticketId) {
-      const { data } = await supabase
-        .from("tickets")
-        .select("id, organization_id, title, status, organizations(name)")
-        .eq("id", ticketId)
-        .maybeSingle();
-      if (!data) return null;
-      return {
-        id: data.id as string,
-        organization_id: data.organization_id as string,
-        title: data.title as string,
-        status: data.status as TicketStatus,
-        organizationName:
-          (data.organizations as { name?: string | null } | null)?.name || "Unknown organization",
-      };
-    },
+    getTicket: (ticketId) => desk.getTicket(ticketId),
     async findProfileByEmail(email) {
       const { data } = await supabase
         .from("profiles")
@@ -110,9 +96,20 @@ export async function POST(request: NextRequest) {
       const blob = await response.blob();
       return new File([blob], info.filename || "attachment", { type: info.content_type });
     },
-    async postReply(args) {
-      const result = await postTicketReply({ ...args, visibility: "public" });
-      return { duplicate: result.duplicate };
+    async postReply({ ticket, author, body, files, externalMessageId }) {
+      const reply = {
+        ticketId: ticket.id,
+        author: { id: author.id, email: author.email },
+        body,
+        files,
+        channel: "email" as const,
+        externalMessageId,
+      };
+      const result =
+        author.role === "admin"
+          ? await desk.recordKyleReply({ ...reply, visibility: "public" })
+          : await desk.recordClientReply(reply);
+      return { duplicate: result.status === "duplicate" };
     },
   };
 

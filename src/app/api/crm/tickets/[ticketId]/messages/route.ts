@@ -3,9 +3,7 @@ import { getPrimaryOrganizationMembership } from "@/lib/auth";
 import { getApiAuthContext } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { maxTicketAttachmentsPerSubmission } from "@/lib/crm";
-import { createAdminSupabaseClient } from "@/lib/supabase";
-import { postTicketReply } from "@/lib/ticket-replies";
-import type { TicketMessageVisibility, TicketStatus } from "@/types/crm";
+import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 
 interface RouteParams {
   params: Promise<{
@@ -43,58 +41,42 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       );
     }
 
-    const adminSupabase = createAdminSupabaseClient();
-    const { data: ticket, error: ticketLookupError } = await adminSupabase
-      .from("tickets")
-      .select("id, organization_id, title, status, organizations(name)")
-      .eq("id", ticketId)
-      .maybeSingle();
-
-    if (ticketLookupError) {
-      console.error("Ticket lookup error:", ticketLookupError);
-      return jsonError("Unable to load the ticket.", 500);
-    }
+    const desk = createProductionTicketDesk();
+    const ticket = await desk.getTicket(ticketId);
 
     if (!ticket) {
       return jsonError("Ticket not found.", 404);
     }
 
-    let visibility: TicketMessageVisibility = "public";
+    const author = { id: context.user.id, email: context.profile.email };
 
     if (context.profile.role === "admin") {
-      visibility = requestedVisibility === "internal" ? "internal" : "public";
+      await desk.recordKyleReply({
+        ticketId: ticket.id,
+        author,
+        body,
+        visibility: requestedVisibility === "internal" ? "internal" : "public",
+        channel: "portal",
+        files,
+      });
     } else {
       const membership = await getPrimaryOrganizationMembership(
         context.user.id,
         context.supabase,
       );
 
-      if (!membership || membership.organization_id !== ticket.organization_id) {
+      if (!membership || membership.organization_id !== ticket.organizationId) {
         return jsonError("You do not have access to this ticket.", 403);
       }
 
-      visibility = "public";
+      await desk.recordClientReply({
+        ticketId: ticket.id,
+        author,
+        body,
+        channel: "portal",
+        files,
+      });
     }
-
-    await postTicketReply({
-      ticket: {
-        id: ticket.id as string,
-        organization_id: ticket.organization_id as string,
-        title: ticket.title as string,
-        status: ticket.status as TicketStatus,
-        organizationName:
-          (ticket.organizations as { name?: string | null } | null)?.name ||
-          "Unknown organization",
-      },
-      author: {
-        id: context.user.id,
-        email: context.profile.email,
-        role: context.profile.role,
-      },
-      body,
-      visibility,
-      files,
-    });
 
     return NextResponse.json({ ok: true }, { status: 201 });
   } catch (error) {

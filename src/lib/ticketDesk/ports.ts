@@ -1,0 +1,197 @@
+/**
+ * The ticket desk's ports: the small interfaces it depends on. Each has a
+ * production adapter (`production.ts`) and an in-memory fake (`testing.ts`).
+ * See GLOSSARY.md ("Client work") for Ticket, Channel and Ticket state.
+ */
+import type { TicketTriage } from "@/lib/ticketTriage";
+import type {
+  BillingType,
+  TicketCategory,
+  TicketChannel,
+  TicketMessageVisibility,
+  TicketPriority,
+  TicketStatus,
+  TicketType,
+} from "@/types/crm";
+
+export interface DeskTicket {
+  id: string;
+  /** Human-facing ticket number (`#12`). */
+  number: number;
+  organizationId: string;
+  organizationName: string;
+  createdBy: string | null;
+  type: TicketType;
+  channel: TicketChannel;
+  status: TicketStatus;
+  priority: TicketPriority;
+  category: TicketCategory | null;
+  title: string;
+  description: string;
+  doneAt: string | null;
+  lastActivityAt: string;
+  aiTriagedAt: string | null;
+  createdAt: string;
+}
+
+export interface DeskMessage {
+  id: string;
+  ticketId: string;
+  organizationId: string;
+  authorId: string | null;
+  visibility: TicketMessageVisibility;
+  channel: TicketChannel;
+  body: string;
+  isSystem: boolean;
+  /** Provider message ID (email Message-ID), used to ignore retries. */
+  externalMessageId: string | null;
+  createdAt: string;
+}
+
+export interface NewTicket {
+  organizationId: string;
+  createdBy: string | null;
+  type: TicketType;
+  channel: TicketChannel;
+  priority: TicketPriority;
+  category: TicketCategory | null;
+  title: string;
+  description: string;
+  createdAt: string;
+}
+
+export interface NewMessage {
+  ticketId: string;
+  organizationId: string;
+  authorId: string | null;
+  visibility: TicketMessageVisibility;
+  channel: TicketChannel;
+  body: string;
+  isSystem: boolean;
+  externalMessageId?: string | null;
+  createdAt: string;
+}
+
+export type TicketPatch = Partial<
+  Pick<
+    DeskTicket,
+    "status" | "priority" | "category" | "doneAt" | "lastActivityAt" | "aiTriagedAt"
+  >
+>;
+
+export interface AttachFilesInput {
+  ticketId: string;
+  organizationId: string;
+  uploadedBy: string;
+  visibility: TicketMessageVisibility;
+  files: File[];
+  messageId?: string;
+}
+
+/** Tickets, their messages and attachments, and who to tell about them. */
+export interface TicketStore {
+  createTicket(input: NewTicket): Promise<DeskTicket>;
+  getTicket(ticketId: string): Promise<DeskTicket | null>;
+  /**
+   * Save a message. A repeated `externalMessageId` is not saved again;
+   * the existing message comes back with `duplicate: true`.
+   */
+  addMessage(input: NewMessage): Promise<{ message: DeskMessage; duplicate: boolean }>;
+  attachFiles(input: AttachFilesInput): Promise<void>;
+  /**
+   * Apply a patch. With `expectedStatus`, only applies if the Ticket is still
+   * in that state (so a race can't apply a change twice); returns whether
+   * the patch was applied.
+   */
+  updateTicket(
+    ticketId: string,
+    patch: TicketPatch,
+    options?: { expectedStatus?: TicketStatus },
+  ): Promise<boolean>;
+  /** Email addresses of everyone in the client organization. */
+  listOrganizationMemberEmails(organizationId: string): Promise<string[]>;
+}
+
+export interface TriageEmailSummary {
+  summary: string;
+  appliedPriority: TicketPriority;
+  appliedCategory: TicketCategory | null;
+  missingInfo: string[];
+  clarifyingQuestions: string[];
+  workScope: string;
+  billingAssessment: string;
+  likelyOutOfScope: boolean | null;
+}
+
+/** Every email the desk sends. The adapter renders it; the desk picks who gets it. */
+export type DeskEmail =
+  | {
+      kind: "ticket_created";
+      to: string[];
+      ticket: DeskTicket;
+      createdByEmail: string;
+      triage: TriageEmailSummary | null;
+    }
+  | {
+      kind: "reply";
+      audience: "admin" | "client";
+      to: string[];
+      ticket: DeskTicket;
+      authorEmail: string;
+      body: string;
+    }
+  | { kind: "done"; to: string[]; ticket: DeskTicket };
+
+export interface Mailer {
+  send(email: DeskEmail): Promise<void>;
+}
+
+export interface SmsGateway {
+  send(message: { to: string; body: string }): Promise<{ providerMessageId: string | null }>;
+}
+
+export type NotionTaskStatus = "To do" | "Done";
+
+export interface NotionTasks {
+  createTask(input: {
+    ticket: DeskTicket;
+    triageSummary: string | null;
+  }): Promise<{ taskId: string } | null>;
+  setTaskStatus(taskId: string, status: NotionTaskStatus): Promise<void>;
+}
+
+export interface TriageRequest {
+  ticket: DeskTicket;
+  billingType: BillingType | null;
+  attachmentNames: string[];
+}
+
+export interface TriageAnalysis {
+  triage: TicketTriage;
+  /** Scope the model judged against, when the adapter could supply one. */
+  hasScope: boolean;
+}
+
+/** Analyze a new Ticket. May return null or throw; the desk tolerates both. */
+export interface Triage {
+  analyze(request: TriageRequest): Promise<TriageAnalysis | null>;
+}
+
+export interface Clock {
+  now(): Date;
+}
+
+export interface DeskConfig {
+  /** Kyle's notification addresses (CONTACT_EMAIL / CRM_ADMIN_EMAILS). */
+  adminEmails: string[];
+}
+
+export interface DeskPorts {
+  store: TicketStore;
+  mailer: Mailer;
+  sms: SmsGateway;
+  notion: NotionTasks;
+  triage: Triage;
+  clock: Clock;
+  config: DeskConfig;
+}

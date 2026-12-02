@@ -1,16 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildReplyAddress } from "@/lib/inboundEmail";
 import { handleInboundEmail, type InboundDeps } from "@/lib/inboundReply";
+import { createInMemoryTicketStore } from "@/lib/ticketDesk/testing";
 
 const config = { domain: "reply.kygrsolutions.com", secret: "test-secret" };
 const ticketId = "0b8a3a5e-2f61-4c6e-9d0a-6b1b8c1f0e11";
-const ticket = {
+const ticket = createInMemoryTicketStore().seedTicket({
   id: ticketId,
-  organization_id: "org-1",
-  title: "Form broken",
-  status: "waiting_on_client" as const,
+  organizationId: "org-1",
   organizationName: "Acme",
-};
+  title: "Form broken",
+  status: "waiting_on_client",
+});
 const client = { id: "user-1", email: "jane@acme.com", role: "client" as const };
 
 function deps(overrides: Partial<InboundDeps> = {}): InboundDeps {

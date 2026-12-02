@@ -9,7 +9,6 @@ import {
   parseReplyAddress,
   stripQuotedReply,
 } from "@/lib/inboundEmail";
-import { statusAfterReply } from "@/lib/ticket-replies";
 
 const config = { domain: "reply.kygrsolutions.com", secret: "test-secret" };
 const ticketId = "0b8a3a5e-2f61-4c6e-9d0a-6b1b8c1f0e11";
@@ -106,25 +105,5 @@ describe("Resend webhook verification", () => {
     ).toThrow();
     const stale = headersFor(payload, new Date(Date.now() - 10 * 60 * 1000));
     expect(() => resend.webhooks.verify({ payload, headers: stale, webhookSecret: secret })).toThrow();
-  });
-});
-
-describe("statusAfterReply", () => {
-  it("reopens Waiting-on-client and Done tickets on a client reply", () => {
-    expect(statusAfterReply("waiting_on_client", "client", "public")).toEqual({
-      status: "open",
-      done_at: null,
-    });
-    expect(statusAfterReply("done", "client", "public")).toEqual({
-      status: "open",
-      done_at: null,
-    });
-  });
-
-  it("leaves status alone for admins, internal notes, and Open tickets", () => {
-    expect(statusAfterReply("waiting_on_client", "admin", "public")).toBeNull();
-    expect(statusAfterReply("done", "admin", "public")).toBeNull();
-    expect(statusAfterReply("done", "client", "internal")).toBeNull();
-    expect(statusAfterReply("open", "client", "public")).toBeNull();
   });
 });

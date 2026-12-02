@@ -124,17 +124,33 @@ organization's list. The admin form saves the whole list through
 
 ### Tickets and AI triage
 
+Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
+owns the Ticket state and notification rules; routes only authenticate,
+validate input, and call a desk entry point (`createPortalTicket`,
+`recordClientReply`, `recordKyleReply`, `setTicketState`). Do not add state or
+email rules to a route. The desk depends only on its ports (`ports.ts`: Ticket
+store, SMS gateway, mailer, Notion tasks, triage, clock). Production adapters
+are in `production.ts` (the SMS gateway and Notion tasks are no-ops for now);
+in-memory fakes in `testing.ts` are the shared test fixtures. Desk tests seed
+the fakes, fire an event, and assert outcomes (Ticket state, emails and their
+recipients, triage result), never which port was called. Extend the fakes
+rather than writing new ones.
+
+Every Ticket and Ticket message records its Channel (`portal`, `email`, or
+`text`, reserved for texting). Tickets also have a human-facing `number`.
+
 A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
 see GLOSSARY.md). Admin may set any of the three. A public client reply on a
 Waiting-on-client or Done Ticket reopens it to Open (`statusAfterReply` in
-`src/lib/ticket-replies.ts`). The only status email a client gets is one Done
+`src/lib/ticketDesk/rules.ts`). The only status email a client gets is one Done
 notice when a Ticket moves to Done. Nothing nudges or
 auto-resolves Tickets. The portal's open view is Open plus Waiting on client.
 
-New client tickets are triaged after creation. AI may add an internal-only
-analysis note, raise priority, infer category, and enrich the admin email. A
-triage failure must not block ticket creation. Never return internal notes to a
-client. The editable rubric is `src/data/knowledge/ticket-triage.md`.
+New client tickets are triaged after creation (the desk's `followUp`, run with
+Next's `after()`). AI may add an internal-only analysis note, raise priority,
+infer category, and enrich the admin email. A triage failure must not block
+ticket creation. Never return internal notes to a client. The editable rubric
+is `src/data/knowledge/ticket-triage.md`.
 
 ### Authentication and passkeys
 
