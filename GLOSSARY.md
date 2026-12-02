@@ -30,3 +30,47 @@ _Avoid_: Conversion, lead (for a click)
 A review a client left on the KYGR Solutions Google Business Profile, shown on
 the site verbatim (optionally as an excerpt of their own words).
 _Avoid_: Testimonial (when the source is Google), quote
+
+## Client work
+
+**Client setup**:
+Getting a new client able to reach Kyle: their contacts and mobile numbers
+are saved, they get a welcome text from the Business number, and, only if
+they want history and status, a portal invite.
+_Avoid_: Onboarding (that word now means only the retired questionnaire)
+
+**Ticket**:
+One piece of work a client asked for, whatever Channel it arrived through.
+Its to-do lives as a Notion task; the Ticket is the client's record of it.
+_Avoid_: Request, issue
+
+**Channel**:
+How a Ticket or a reply arrived: Text (to the business number), Portal, or
+Email. A text to Kyle's personal phone is not a Channel until Kyle logs it.
+_Avoid_: Source
+
+**Business number**:
+Kyle's public business line. Clients may text it, and those texts become
+Tickets; calls to it ring Kyle directly. Clients are never required to use it.
+_Avoid_: AI line, Twilio number
+
+**Unmatched text**:
+A text to the Business number from a number not saved to any client. It is
+not a Ticket until Kyle assigns it to a client or ignores it.
+_Avoid_: Triage (that means the AI analysis of a new Ticket), lead (until assigned as one)
+
+**Ticket state**:
+Open, Waiting on client, or Done. Done means Kyle finished the work; a new
+client message on a Done Ticket reopens it.
+_Avoid_: Resolved, closed, in progress
+
+**Relay alert**:
+A text to Kyle's personal phone announcing a new Ticket or client message.
+Kyle's text reply to it goes to the client on the Ticket's Channel.
+_Avoid_: Notification (too broad), forward
+
+**Logged ticket**:
+A Ticket Kyle creates himself from a text sent to his personal phone. It is
+silent: the system never messages the client about it, and Kyle keeps the
+conversation on his personal phone. It still appears in the client's history.
+_Avoid_: Manual ticket, quick-add (that is the tool, not the thing)
