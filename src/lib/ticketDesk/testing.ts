@@ -272,11 +272,17 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async isTextOptedOut(phoneE164) {
-      // sms_is_opted_out: the latest keyword row decides.
+      // sms_is_opted_out: the latest keyword row decides; on a tie, STOP wins.
       let latest: TextKeywordConsent | null = null;
       for (const row of smsConsents) {
         if (row.phoneE164 !== phoneE164) continue;
-        if (!latest || row.occurredAt >= latest.occurredAt) latest = row;
+        if (
+          !latest ||
+          row.occurredAt > latest.occurredAt ||
+          (row.occurredAt === latest.occurredAt && !row.consent)
+        ) {
+          latest = row;
+        }
       }
       return latest ? !latest.consent : false;
     },

@@ -379,6 +379,7 @@ describe("ticket desk: carrier keywords from Kyle's phone", () => {
     await textTicket(world, "can you swap the hero image?", "SMin1");
     expect(alertsToKyle(world.sms)).toEqual([]);
 
+    world.clock.set("2026-12-02T15:05:00.000Z");
     await world.desk.receiveRelayReply(kyleText("START"));
     expect(world.store.smsConsents.map((row) => [row.phoneE164, row.consent])).toEqual([
       [testKylePhone, false],

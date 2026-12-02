@@ -94,8 +94,9 @@ describe("ticket desk: STOP, START and HELP", () => {
   });
 
   it("resumes texts after START", async () => {
-    const { desk, store, sms } = setup();
+    const { desk, store, sms, clock } = setup();
     await desk.receiveClientText(text("STOP"));
+    clock.set("2026-12-02T15:05:00.000Z");
 
     const result = await desk.receiveClientText(text("start"));
     await desk.receiveClientText(text("The contact form is broken again"));
@@ -124,6 +125,16 @@ describe("ticket desk: STOP, START and HELP", () => {
     expect(sms.sent).toEqual([]);
     // HELP is not a consent event.
     expect(store.smsConsents.map((row) => row.keyword)).toEqual(["STOP", "START"]);
+  });
+
+  it("lets STOP win a START received at the same moment", async () => {
+    const { desk, store } = setup();
+
+    await desk.receiveClientText(text("START"));
+    await desk.receiveClientText(text("STOP"));
+    await desk.receiveClientText(text("START"));
+
+    expect(await store.isTextOptedOut(janePhone)).toBe(true);
   });
 
   it("records a retried keyword webhook once", async () => {
