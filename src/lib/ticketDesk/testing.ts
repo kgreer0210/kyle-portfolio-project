@@ -22,6 +22,7 @@ import type {
   NotionTasks,
   NotionTaskStatus,
   SmsGateway,
+  TicketNotionTask,
   TicketPatch,
   TextContact,
   TicketStore,
@@ -37,6 +38,8 @@ export interface FakeOrganization {
   name: string;
   billingType?: BillingType | null;
   memberEmails?: string[];
+  /** The organization's Notion Client page ID (admin-only). */
+  notionClientPageId?: string | null;
 }
 
 export interface FakeContactPhone {
@@ -57,6 +60,8 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly tickets: Map<string, DeskTicket>;
   readonly messages: DeskMessage[];
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
+  /** Each Ticket's Notion task, by Ticket ID. */
+  readonly notionTasks: Map<string, TicketNotionTask>;
   addOrganization(organization: FakeOrganization): FakeOrganization;
   /** Save a contact's mobile number, as Client setup does. */
   addContactPhone(phone: FakeContactPhone): FakeContactPhone;
@@ -74,6 +79,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const tickets = new Map<string, DeskTicket>();
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
+  const notionTasks = new Map<string, TicketNotionTask>();
   let ticketSeq = 0;
   let messageSeq = 0;
 
@@ -107,6 +113,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     tickets,
     messages,
     attachments,
+    notionTasks,
 
     addOrganization(organization) {
       organizations.set(organization.id, organization);
@@ -259,6 +266,35 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async releaseWelcomeText(phoneE164) {
       welcomeTexts.delete(phoneE164);
     },
+
+    async getOrganizationNotionClient(organizationId) {
+      return organizations.get(organizationId)?.notionClientPageId ?? null;
+    },
+
+    async getTicketNotionTask(ticketId) {
+      const task = notionTasks.get(ticketId);
+      return task ? { ...task } : null;
+    },
+
+    async saveTicketNotionTask({ ticketId, taskId, status }) {
+      // Mirrors the unique Ticket key: a Ticket has at most one task.
+      if (notionTasks.has(ticketId)) throw new Error("Ticket already has a Notion task");
+      notionTasks.set(ticketId, { ticketId, taskId, status });
+    },
+
+    async setTicketNotionTaskStatus(ticketId, status, options) {
+      const task = notionTasks.get(ticketId);
+      if (!task) return false;
+      if (options?.expectedStatus && task.status !== options.expectedStatus) return false;
+      notionTasks.set(ticketId, { ...task, status });
+      return true;
+    },
+
+    async listNotionTasksForUnfinishedTickets() {
+      return [...notionTasks.values()]
+        .filter((task) => tickets.get(task.ticketId)?.status !== "done")
+        .map((task) => ({ ...task }));
+    },
   };
 }
 
@@ -311,27 +347,64 @@ export function createRecordingSmsGateway(): RecordingSmsGateway {
   return fake;
 }
 
+export interface FakeNotionTask {
+  ticketId: string;
+  title: string;
+  /** Any Status name: the desk sets "To do" and "Done"; Kyle may pick others. */
+  status: string;
+  clientPageId: string | null;
+  triageSummary: string | null;
+}
+
 export interface FakeNotionTasks extends NotionTasks {
-  readonly tasks: Map<string, { ticketId: string; status: NotionTaskStatus; triageSummary: string | null }>;
+  /** The HQ Tasks database, by task ID. */
+  readonly tasks: Map<string, FakeNotionTask>;
   /** Make every call fail, to prove Notion failures never block the desk. */
   failing: boolean;
+  /** Kyle changes a task's Status in Notion. */
+  setStatusInNotion(taskId: string, status: string): void;
+  /** The task for a Ticket, if one exists. */
+  taskFor(ticketId: string): (FakeNotionTask & { taskId: string }) | null;
 }
 
 export function createFakeNotionTasks(): FakeNotionTasks {
   const tasks: FakeNotionTasks["tasks"] = new Map();
+  let taskSeq = 0;
   const fake: FakeNotionTasks = {
     tasks,
     failing: false,
-    async createTask({ ticket, triageSummary }) {
+    async createTask({ ticket, triageSummary, clientPageId }) {
       if (fake.failing) throw new Error("Notion is down");
-      const taskId = `notion-task-${tasks.size + 1}`;
-      tasks.set(taskId, { ticketId: ticket.id, status: "To do", triageSummary });
+      taskSeq += 1;
+      const taskId = `notion-task-${taskSeq}`;
+      tasks.set(taskId, {
+        ticketId: ticket.id,
+        title: ticket.title,
+        status: "To do",
+        clientPageId,
+        triageSummary,
+      });
       return { taskId };
     },
-    async setTaskStatus(taskId, status) {
+    async setTaskStatus(taskId, status: NotionTaskStatus) {
       if (fake.failing) throw new Error("Notion is down");
       const task = tasks.get(taskId);
       if (task) tasks.set(taskId, { ...task, status });
+    },
+    async getTaskStatus(taskId) {
+      if (fake.failing) throw new Error("Notion is down");
+      return tasks.get(taskId)?.status ?? null;
+    },
+    setStatusInNotion(taskId, status) {
+      const task = tasks.get(taskId);
+      if (!task) throw new Error(`No Notion task ${taskId}`);
+      tasks.set(taskId, { ...task, status });
+    },
+    taskFor(ticketId) {
+      for (const [taskId, task] of tasks) {
+        if (task.ticketId === ticketId) return { taskId, ...task };
+      }
+      return null;
     },
   };
   return fake;

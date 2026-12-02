@@ -155,6 +155,31 @@ export interface TicketStore {
   claimWelcomeText(phoneE164: string, at: string): Promise<boolean>;
   /** Forget a welcome claim whose text was not sent, so a later save retries. */
   releaseWelcomeText(phoneE164: string): Promise<void>;
+  // Notion sync (#166). Admin-only data: never shown to clients.
+
+  /** The organization's Notion Client page ID, if Kyle linked one. */
+  getOrganizationNotionClient(organizationId: string): Promise<string | null>;
+  getTicketNotionTask(ticketId: string): Promise<TicketNotionTask | null>;
+  /** Record a Ticket's new Notion task. A Ticket has at most one. */
+  saveTicketNotionTask(input: TicketNotionTask & { organizationId: string }): Promise<void>;
+  /**
+   * Record the Notion Status the desk last saw or set. With
+   * `expectedStatus`, only applies if the stored status still matches.
+   */
+  setTicketNotionTaskStatus(
+    ticketId: string,
+    status: NotionTaskStatus,
+    options?: { expectedStatus?: NotionTaskStatus },
+  ): Promise<boolean>;
+  /** Notion tasks whose Ticket isn't Done: the ones the sync watches. */
+  listNotionTasksForUnfinishedTickets(): Promise<TicketNotionTask[]>;
+}
+
+/** A Ticket's Notion task and the Status the desk last saw or set on it. */
+export interface TicketNotionTask {
+  ticketId: string;
+  taskId: string;
+  status: NotionTaskStatus;
 }
 
 export interface TriageEmailSummary {
@@ -201,12 +226,24 @@ export interface SmsGateway {
 
 export type NotionTaskStatus = "To do" | "Done";
 
+/**
+ * Tasks in the KYGR Solutions HQ Tasks database (ADR-0001). Errors thrown
+ * here must not carry Ticket content; the desk logs them as-is.
+ */
 export interface NotionTasks {
+  /** Returns null when Notion sync is switched off. */
   createTask(input: {
     ticket: DeskTicket;
     triageSummary: string | null;
+    /** The organization's Notion Client page, for the Client relation. */
+    clientPageId: string | null;
   }): Promise<{ taskId: string } | null>;
   setTaskStatus(taskId: string, status: NotionTaskStatus): Promise<void>;
+  /**
+   * The task's current Status name ("To do", "Doing", "Done", …), or null
+   * if the task is gone or sync is switched off.
+   */
+  getTaskStatus(taskId: string): Promise<string | null>;
 }
 
 export interface TriageRequest {

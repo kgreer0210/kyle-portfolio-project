@@ -5,6 +5,7 @@ import ActivityTimeline from "@/components/crm/ActivityTimeline";
 import BillingTypeForm from "@/components/crm/BillingTypeForm";
 import ClientInviteButton from "@/components/crm/ClientInviteButton";
 import ContactPhonesForm from "@/components/crm/ContactPhonesForm";
+import NotionClientLinkForm from "@/components/crm/NotionClientLinkForm";
 import OrgNoteDeleteButton from "@/components/crm/OrgNoteDeleteButton";
 import OrgNoteForm from "@/components/crm/OrgNoteForm";
 import StatusBadge from "@/components/crm/StatusBadge";
@@ -34,6 +35,7 @@ export default async function AdminClientDetailPage({
     { count: totalTicketCount },
     { data: notes },
     { data: phoneRows },
+    { data: notionLink },
     activity,
   ] = await Promise.all([
     supabase
@@ -75,6 +77,12 @@ export default async function AdminClientDetailPage({
       .select("contact_name, phone_e164")
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: true }),
+    // Admin-only (RLS): clients can never read this table.
+    supabase
+      .from("organization_notion_links")
+      .select("notion_client_url")
+      .eq("organization_id", organizationId)
+      .maybeSingle(),
     getOrganizationActivity(organizationId),
   ]);
 
@@ -377,6 +385,25 @@ export default async function AdminClientDetailPage({
                         organization.primary_contact_name || undefined
                       }
                       initialPhones={contactPhones}
+                    />
+                  </div>
+                </div>
+                <div className="mt-4 rounded-lg border border-penn-blue bg-rich-black/40 p-4">
+                  <p className="text-xs font-medium text-text-secondary">
+                    Notion Client
+                  </p>
+                  <p className="mt-2 text-sm leading-6 text-text-secondary">
+                    Paste the link to this client&apos;s page in Notion. Each
+                    new Ticket&apos;s task in HQ Tasks links to it. Private to
+                    you — clients never see it.
+                  </p>
+                  <div className="mt-4 max-w-xl">
+                    <NotionClientLinkForm
+                      organizationId={organization.id}
+                      initialUrl={
+                        (notionLink?.notion_client_url as string | undefined) ||
+                        null
+                      }
                     />
                   </div>
                 </div>
