@@ -45,7 +45,7 @@ export default async function PortalTicketDetailPage({
       .maybeSingle(),
     supabase
       .from("ticket_messages")
-      .select("id, body, visibility, is_system, created_at, author_id")
+      .select("id, body, visibility, is_system, channel, created_at, author_id")
       .eq("ticket_id", ticketId)
       .order("created_at", { ascending: true }),
     supabase
@@ -157,6 +157,7 @@ export default async function PortalTicketDetailPage({
               const authorLabel = getTicketAuthorLabel({
                 authorId: message.author_id,
                 isSystem: message.is_system,
+                channel: message.channel,
                 names: authorNames,
               });
               const inlineAttachments = signedAttachments.filter(

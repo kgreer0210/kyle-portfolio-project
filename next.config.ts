@@ -33,6 +33,8 @@ const nextConfig: NextConfig = {
     // Ticket triage and the ticket assistant read ticket-triage.md the same way.
     "/api/crm/tickets": ["./src/data/knowledge/**/*.md"],
     "/api/crm/tickets/assist": ["./src/data/knowledge/**/*.md"],
+    // Text Tickets are triaged from the Twilio inbound-SMS webhook.
+    "/api/twilio/sms": ["./src/data/knowledge/**/*.md"],
   },
 };
 

@@ -9,9 +9,16 @@ import type {
   DeskEmail,
   DeskPorts,
   DeskTicket,
+  TextContact,
   TriageEmailSummary,
 } from "@/lib/ticketDesk/ports";
-import { statusAfterReply } from "@/lib/ticketDesk/rules";
+import {
+  isCarrierKeyword,
+  statusAfterReply,
+  textBodyWithMedia,
+  textJoinsTicket,
+  textTicketTitle,
+} from "@/lib/ticketDesk/rules";
 import { planTicketStatusChange } from "@/lib/ticketStatus";
 import {
   assessBillability,
@@ -81,6 +88,27 @@ export type SetTicketStateResult =
   | { status: "not_found" }
   | { status: "conflict" };
 
+/** Sent once, when a client's text opens a new Ticket. */
+export const TEXT_ACKNOWLEDGEMENT = "Got it — I'll follow up shortly. — Kyle";
+
+export interface ClientTextInput {
+  /** Sender number in E.164, as the SMS provider reports it. */
+  from: string;
+  body: string;
+  /** Provider message ID (Twilio MessageSid), so retries open nothing twice. */
+  providerMessageId: string;
+  /** Images and other media attached (MMS); noted but not stored. */
+  mediaCount: number;
+}
+
+export type ClientTextResult =
+  | { status: "opened"; ticket: DeskTicket; followUp: () => Promise<void> }
+  | { status: "joined"; ticket: DeskTicket; messageId: string }
+  | { status: "duplicate" }
+  | { status: "unknown_number" }
+  /** STOP, START, HELP and the like; Twilio handles these itself. */
+  | { status: "carrier_keyword" };
+
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
 function logFailure(what: string) {
@@ -90,7 +118,7 @@ function logFailure(what: string) {
 }
 
 export function createTicketDesk(ports: DeskPorts) {
-  const { store, mailer, triage, clock, config } = ports;
+  const { store, mailer, sms, triage, clock, config } = ports;
 
   const nowIso = () => clock.now().toISOString();
 
@@ -166,9 +194,33 @@ export function createTicketDesk(ports: DeskPorts) {
     }
   }
 
+  /**
+   * Kyle's reply on a Text Ticket goes to the client as a text from the
+   * Business number, to whoever last texted about it. Returns false when
+   * there is no number to text, so the caller can email instead.
+   */
+  async function textReplyToClient(ticket: DeskTicket, body: string): Promise<boolean> {
+    const to = await store.findTextNumberForTicket(ticket.id);
+    if (!to) {
+      console.warn(`[ticket-desk] no number to text for ticket #${ticket.number}; emailing`);
+      return false;
+    }
+    await sms.send({ to, body }).catch(logFailure("reply text failed"));
+    return true;
+  }
+
   /** Email a public message to Kyle and the client contacts, never its author. */
-  async function announceReply(ticket: DeskTicket, author: DeskAuthor, body: string) {
-    const clientEmails = await store.listOrganizationMemberEmails(ticket.organizationId);
+  async function announceReply(
+    ticket: DeskTicket,
+    author: DeskAuthor,
+    body: string,
+    fromKyle: boolean,
+  ) {
+    const textedClient =
+      fromKyle && ticket.channel === "text" ? await textReplyToClient(ticket, body) : false;
+    const clientEmails = textedClient
+      ? []
+      : await store.listOrganizationMemberEmails(ticket.organizationId);
     const notAuthor = (email: string) => email !== author.email;
     const unique = (emails: string[]) => [...new Set(emails)].filter(notAuthor);
 
@@ -190,6 +242,29 @@ export function createTicketDesk(ports: DeskPorts) {
         body,
       }),
     ]);
+  }
+
+  /**
+   * After a new Ticket (any Channel): triage it, then alert Kyle with the
+   * result. Runs after the response; never throws.
+   */
+  async function announceNewTicket(
+    ticket: DeskTicket,
+    billingType: BillingType | null,
+    attachmentNames: string[],
+    createdByLabel: string,
+  ) {
+    const summary = await runTriage(ticket, billingType, attachmentNames);
+    const triaged = summary
+      ? { ...ticket, priority: summary.appliedPriority, category: summary.appliedCategory }
+      : ticket;
+    await send({
+      kind: "ticket_created",
+      to: config.adminEmails,
+      ticket: triaged,
+      createdByEmail: createdByLabel,
+      triage: summary,
+    });
   }
 
   async function postReply(
@@ -228,10 +303,72 @@ export function createTicketDesk(ports: DeskPorts) {
     await store.updateTicket(ticket.id, { lastActivityAt: nowIso(), ...(reopen ?? {}) });
 
     if (visibility === "public") {
-      await announceReply(ticket, input.author, input.body);
+      await announceReply(ticket, input.author, input.body, !reopensTicket);
     }
 
     return { status: "posted", messageId: message.id };
+  }
+
+  /** How a texting client appears in Kyle's emails (they have no login). */
+  function textAuthorLabel(contact: TextContact) {
+    return `${contact.contactName} (${contact.phoneE164}) by text`;
+  }
+
+  async function handleClientText(
+    input: ClientTextInput,
+    contact: TextContact,
+    receivedAt: string,
+  ): Promise<Extract<ClientTextResult, { status: "opened" | "joined" }>> {
+    const body = textBodyWithMedia(input.body, input.mediaCount);
+    const latest = await store.findLatestTicket(contact.organizationId);
+
+    if (latest && textJoinsTicket(latest, clock.now())) {
+      const { message } = await store.addMessage({
+        ticketId: latest.id,
+        organizationId: latest.organizationId,
+        authorId: null,
+        visibility: "public",
+        channel: "text",
+        body,
+        isSystem: false,
+        createdAt: receivedAt,
+      });
+      const reopen = statusAfterReply(latest.status);
+      await store.updateTicket(latest.id, { lastActivityAt: receivedAt, ...(reopen ?? {}) });
+      await send({
+        kind: "reply",
+        audience: "admin",
+        to: config.adminEmails,
+        ticket: latest,
+        authorEmail: textAuthorLabel(contact),
+        body,
+      });
+      return { status: "joined", ticket: latest, messageId: message.id };
+    }
+
+    const ticket = await store.createTicket({
+      organizationId: contact.organizationId,
+      createdBy: null,
+      type: "request",
+      channel: "text",
+      // Clients describe what they need; triage (and Kyle) set the rest.
+      priority: "normal",
+      category: null,
+      title: textTicketTitle(input.body),
+      description: body,
+      createdAt: receivedAt,
+    });
+
+    await sms
+      .send({ to: contact.phoneE164, body: TEXT_ACKNOWLEDGEMENT })
+      .catch(logFailure("text acknowledgement failed"));
+
+    return {
+      status: "opened",
+      ticket,
+      followUp: () =>
+        announceNewTicket(ticket, contact.billingType, [], textAuthorLabel(contact)),
+    };
   }
 
   return {
@@ -267,25 +404,51 @@ export function createTicketDesk(ports: DeskPorts) {
         });
       }
 
-      const followUp = async () => {
-        const summary = await runTriage(
+      const followUp = () =>
+        announceNewTicket(
           ticket,
           input.organization.billingType,
           files.map((file) => file.name),
+          input.author.email,
         );
-        const triaged = summary
-          ? { ...ticket, priority: summary.appliedPriority, category: summary.appliedCategory }
-          : ticket;
-        await send({
-          kind: "ticket_created",
-          to: config.adminEmails,
-          ticket: triaged,
-          createdByEmail: input.author.email,
-          triage: summary,
-        });
-      };
 
       return { ticket, followUp };
+    },
+
+    /**
+     * A text from a saved client number to the Business number. It joins the
+     * client's latest Ticket if that changed in the last 3 days (reopening it
+     * if needed); otherwise it opens a Text Ticket and the client gets one
+     * acknowledgement. Unknown numbers are ignored for now.
+     */
+    async receiveClientText(input: ClientTextInput): Promise<ClientTextResult> {
+      if (isCarrierKeyword(input.body) && input.mediaCount === 0) {
+        return { status: "carrier_keyword" };
+      }
+      const contact = await store.findContactByPhone(input.from);
+      if (!contact) return { status: "unknown_number" };
+
+      const receivedAt = nowIso();
+      const claimed = await store.claimInboundText({
+        providerMessageId: input.providerMessageId,
+        fromNumber: contact.phoneE164,
+        receivedAt,
+      });
+      if (!claimed) return { status: "duplicate" };
+
+      try {
+        const result = await handleClientText(input, contact, receivedAt);
+        await store
+          .linkInboundText(input.providerMessageId, result.ticket.id)
+          .catch(logFailure("inbound text link failed"));
+        return result;
+      } catch (error) {
+        // Let the provider's retry try again rather than lose the text.
+        await store
+          .releaseInboundText(input.providerMessageId)
+          .catch(logFailure("inbound text release failed"));
+        throw error;
+      }
     },
 
     /** A client replied, on the portal or by email. Reopens Waiting or Done Tickets. */

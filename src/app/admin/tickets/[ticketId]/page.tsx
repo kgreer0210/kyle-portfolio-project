@@ -6,6 +6,7 @@ import StatusBadge from "@/components/crm/StatusBadge";
 import TicketMetaForm from "@/components/crm/TicketMetaForm";
 import TicketReplyForm from "@/components/crm/TicketReplyForm";
 import TicketStatusForm from "@/components/crm/TicketStatusForm";
+import { textMessageAuthorName } from "@/lib/ticket-authors";
 import { createSignedAttachmentUrls } from "@/lib/ticket-attachments";
 import {
   billingTypeLabels,
@@ -42,7 +43,7 @@ export default async function AdminTicketDetailPage({
     supabase
       .from("ticket_messages")
       .select(
-        "id, body, visibility, is_system, created_at, profiles:author_id(full_name, email)",
+        "id, body, visibility, is_system, channel, created_at, profiles:author_id(full_name, email)",
       )
       .eq("ticket_id", ticketId)
       .order("created_at", { ascending: true }),
@@ -159,7 +160,11 @@ export default async function AdminTicketDetailPage({
                       <p className="font-semibold text-white">
                         {author?.full_name ||
                           author?.email ||
-                          (message.is_system ? "AI triage" : "Unknown author")}
+                          (message.is_system
+                            ? "AI triage"
+                            : message.channel === "text"
+                              ? textMessageAuthorName
+                              : "Unknown author")}
                       </p>
                       <p className="text-xs font-medium text-text-secondary">
                         {message.is_system ? "system" : message.visibility}

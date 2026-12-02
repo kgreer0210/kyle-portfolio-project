@@ -127,17 +127,42 @@ organization's list. The admin form saves the whole list through
 Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
-`recordClientReply`, `recordKyleReply`, `setTicketState`). Do not add state or
+`receiveClientText`, `recordClientReply`, `recordKyleReply`, `setTicketState`). Do not add state or
 email rules to a route. The desk depends only on its ports (`ports.ts`: Ticket
 store, SMS gateway, mailer, Notion tasks, triage, clock). Production adapters
-are in `production.ts` (the SMS gateway and Notion tasks are no-ops for now);
+are in `production.ts` (Notion tasks are a no-op for now; the SMS gateway is
+Twilio, `src/lib/twilio.ts`, and only logs unless `SMS_GATEWAY_MODE=live`);
 in-memory fakes in `testing.ts` are the shared test fixtures. Desk tests seed
 the fakes, fire an event, and assert outcomes (Ticket state, emails and their
 recipients, triage result), never which port was called. Extend the fakes
 rather than writing new ones.
 
 Every Ticket and Ticket message records its Channel (`portal`, `email`, or
-`text`, reserved for texting). Tickets also have a human-facing `number`.
+`text`). Tickets also have a human-facing `number`.
+
+### Client texts (Business number)
+
+Twilio posts inbound texts to `POST /api/twilio/sms`
+(`src/app/api/twilio/sms/route.ts`, logic in `src/lib/twilioInbound.ts`). The
+handler verifies `X-Twilio-Signature` (`verifyTwilioSignature`) against
+`${NEXT_PUBLIC_SITE_URL}/api/twilio/sms` before anything else, so the Twilio
+webhook must be configured with exactly that URL. It then calls the desk's
+`receiveClientText`:
+
+- The sender is matched to a client by `contact_phone_numbers`. Texts from
+  unknown numbers and from `KYLE_PERSONAL_PHONE` are logged and ignored for
+  now. Carrier keywords (STOP, START, HELP, ...) never become Tickets.
+- Each Twilio `MessageSid` is claimed in `inbound_texts` (service-role only,
+  never client-readable) before the desk acts, so a retried webhook does
+  nothing. A failure releases the claim so Twilio's retry can succeed.
+- The 3-day join rule: a text joins the organization's most recently active
+  Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
+  reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
+  client gets one acknowledgement ("Got it — I'll follow up shortly. — Kyle"),
+  and triage plus Kyle's alert run after the response, as for Portal Tickets.
+- Kyle's public replies on a Text Ticket (admin screen or email) go to the
+  number that last texted about it, as an SMS from the Business number,
+  instead of a client email.
 
 A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
 see GLOSSARY.md). Admin may set any of the three. A public client reply on a
@@ -272,6 +297,9 @@ Secret:
 - `OPENROUTER_API_KEY`
 - `DISCORD_WEBHOOK_URL`
 - `WEBAUTHN_CHALLENGE_SECRET`
+- `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_MESSAGING_SERVICE_SID`
+- `TWILIO_BUSINESS_NUMBER`, `KYLE_PERSONAL_PHONE` (E.164; server-only, never
+  `NEXT_PUBLIC_`, and not `PHONE_E164` from `src/data/contact.ts`)
 
 Names checked against `process.env` reads:
 
@@ -288,6 +316,10 @@ Names checked against `process.env` reads:
   dev origin.
 - `NEXT_PUBLIC_SITE_URL` falls back to the production site URL when unset
   (`src/lib/crm.ts`).
+- Texting reads the Twilio names above in `src/lib/twilio.ts`. Without
+  `TWILIO_AUTH_TOKEN` the inbound webhook answers 503. `SMS_GATEWAY_MODE`
+  (non-secret) is `disabled` by default, which logs texts instead of sending
+  them; set it to `live` only after A2P 10DLC approval.
 - Sentry is not configured through environment variables.
 
 There is no `typecheck` script. CI and cloud agents typecheck with

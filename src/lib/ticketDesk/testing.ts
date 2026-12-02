@@ -15,6 +15,7 @@ import type {
   DeskEmail,
   DeskMessage,
   DeskTicket,
+  InboundTextClaim,
   Mailer,
   NewMessage,
   NewTicket,
@@ -22,6 +23,7 @@ import type {
   NotionTaskStatus,
   SmsGateway,
   TicketPatch,
+  TextContact,
   TicketStore,
   Triage,
   TriageAnalysis,
@@ -37,12 +39,23 @@ export interface FakeOrganization {
   memberEmails?: string[];
 }
 
+export interface FakeContactPhone {
+  organizationId: string;
+  contactName: string;
+  phoneE164: string;
+}
+
 export interface InMemoryTicketStore extends TicketStore {
   readonly organizations: Map<string, FakeOrganization>;
+  readonly contactPhones: FakeContactPhone[];
+  /** Claimed inbound texts, with the Ticket each was linked to. */
+  readonly inboundTexts: Array<InboundTextClaim & { ticketId: string | null }>;
   readonly tickets: Map<string, DeskTicket>;
   readonly messages: DeskMessage[];
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
   addOrganization(organization: FakeOrganization): FakeOrganization;
+  /** Save a contact's mobile number, as Client setup does. */
+  addContactPhone(phone: FakeContactPhone): FakeContactPhone;
   /** Seed an existing Ticket; unspecified fields get sensible defaults. */
   seedTicket(ticket: Partial<DeskTicket> & { organizationId: string }): DeskTicket;
   messagesFor(ticketId: string): DeskMessage[];
@@ -50,6 +63,8 @@ export interface InMemoryTicketStore extends TicketStore {
 
 export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
+  const contactPhones: FakeContactPhone[] = [];
+  const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
   const tickets = new Map<string, DeskTicket>();
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
@@ -79,6 +94,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
   return {
     organizations,
+    contactPhones,
+    inboundTexts,
     tickets,
     messages,
     attachments,
@@ -86,6 +103,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     addOrganization(organization) {
       organizations.set(organization.id, organization);
       return organization;
+    },
+
+    addContactPhone(phone) {
+      contactPhones.push(phone);
+      return phone;
     },
 
     seedTicket(seed) {
@@ -162,6 +184,54 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async listOrganizationMemberEmails(organizationId) {
       return [...(organizations.get(organizationId)?.memberEmails ?? [])];
     },
+
+    async findContactByPhone(phoneE164): Promise<TextContact | null> {
+      const phone = contactPhones.find((entry) => entry.phoneE164 === phoneE164);
+      if (!phone) return null;
+      const organization = organizations.get(phone.organizationId);
+      return {
+        organizationId: phone.organizationId,
+        organizationName: organizationName(phone.organizationId),
+        billingType: organization?.billingType ?? null,
+        contactName: phone.contactName,
+        phoneE164: phone.phoneE164,
+      };
+    },
+
+    async findLatestTicket(organizationId) {
+      const latest = [...tickets.values()]
+        .filter((ticket) => ticket.organizationId === organizationId)
+        .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+      return latest ? { ...latest } : null;
+    },
+
+    async claimInboundText(claim) {
+      if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return false;
+      }
+      inboundTexts.push({ ...claim, ticketId: null });
+      return true;
+    },
+
+    async linkInboundText(providerMessageId, ticketId) {
+      const entry = inboundTexts.find((text) => text.providerMessageId === providerMessageId);
+      if (entry) entry.ticketId = ticketId;
+    },
+
+    async releaseInboundText(providerMessageId) {
+      const index = inboundTexts.findIndex((text) => text.providerMessageId === providerMessageId);
+      if (index >= 0) inboundTexts.splice(index, 1);
+    },
+
+    async findTextNumberForTicket(ticketId) {
+      // Latest received wins; among equal times, the one recorded last.
+      let latest: (typeof inboundTexts)[number] | null = null;
+      for (const text of inboundTexts) {
+        if (text.ticketId !== ticketId) continue;
+        if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
+      }
+      return latest?.fromNumber ?? null;
+    },
   };
 }
 
@@ -192,17 +262,22 @@ export function createRecordingMailer(): RecordingMailer {
 
 export interface RecordingSmsGateway extends SmsGateway {
   readonly sent: Array<{ to: string; body: string }>;
+  /** Make every send fail, to prove SMS failures never block the desk. */
+  failing: boolean;
 }
 
 export function createRecordingSmsGateway(): RecordingSmsGateway {
   const sent: Array<{ to: string; body: string }> = [];
-  return {
+  const fake: RecordingSmsGateway = {
     sent,
+    failing: false,
     async send(message) {
+      if (fake.failing) throw new Error("Twilio is down");
       sent.push(message);
       return { providerMessageId: `SM${sent.length}` };
     },
   };
+  return fake;
 }
 
 export interface FakeNotionTasks extends NotionTasks {
