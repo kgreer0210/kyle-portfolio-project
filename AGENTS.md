@@ -423,9 +423,13 @@ Twilio's answer after it (`finishRelayAlert`). Only an alert Twilio accepted
 didn't send (`SMS_GATEWAY_MODE` not `live`) or Twilio refused is logged for
 the record, but reply routing and the 7-day guard skip it. An alert that
 stays pending (a timeout, or a failed save after Twilio took it) may be on
-Kyle's phone, so a plain reply while it is his latest alert is rejected
-(`unconfirmed_alert`: he is asked to start with the ticket number) instead
-of being routed by an older alert.
+Kyle's phone, so a plain, `#new` or IGNORE reply while any alert from the
+last 7 days is still pending, his latest or an earlier one, is rejected
+(`unconfirmed_alert`, `hasPendingRelayAlert`: he is asked to start with the
+ticket number) instead of being routed by his latest alert. Pending rows are
+never expired or cleared automatically: after an uncertain send, Kyle needs
+`#12 …` for every reply until that row is finished or is older than 7 days.
+A numbered reply is unaffected.
 Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
 
 Kyle's text back to the Business number is a Relay reply:

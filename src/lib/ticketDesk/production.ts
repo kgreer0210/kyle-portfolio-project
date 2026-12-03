@@ -668,6 +668,16 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       };
     },
 
+    async hasPendingRelayAlert({ since }) {
+      const { count, error } = await supabase
+        .from("relay_alerts")
+        .select("id", { count: "exact", head: true })
+        .eq("pending", true)
+        .gte("sent_at", since);
+      if (error) throw safeOperationError("hasPendingRelayAlert", error);
+      return (count ?? 0) > 0;
+    },
+
     async findTicketByNumber(number) {
       const { data, error } = await supabase
         .from("tickets")

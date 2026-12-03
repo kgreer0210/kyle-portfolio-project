@@ -1379,11 +1379,14 @@ export function createTicketDesk(ports: DeskPorts) {
       const alert = await store.findLatestRelayAlert({ since, ticketId: ticket.id });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: ticket.id };
     } else {
+      // Any alert in the window whose send was never confirmed (the latest or
+      // an earlier one) may be on Kyle's phone, and this reply could answer
+      // it: don't guess. A numbered reply names its Ticket, so it still works.
+      if (await store.hasPendingRelayAlert({ since })) {
+        return { status: "rejected", reason: "unconfirmed_alert", ticketId: null };
+      }
       const alert = await store.findLatestRelayAlert({ since });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
-      // Kyle may be answering an alert whose send was never confirmed: don't
-      // guess between it and an older one.
-      if (alert.pending) return { status: "rejected", reason: "unconfirmed_alert", ticketId: null };
       let ticketId = alert.ticketId;
       if (ticketId === null) {
         const unmatched = alert.unmatchedTextId

@@ -203,6 +203,52 @@ describe("ticket desk: a Relay alert Twilio took but the desk couldn't record", 
   });
 });
 
+describe("ticket desk: an earlier Relay alert still pending behind a later sent one", () => {
+  it("rejects Kyle's plain reply instead of posting it on the later client's Ticket", async () => {
+    const world = setup();
+    const globex = { id: "org-2", name: "Globex", billingType: "monthly_plan" as const };
+    const globexClient = { id: "user-2", email: "sam@globex.example" };
+    world.store.addOrganization({ ...globex, memberEmails: [globexClient.email] });
+
+    const acmeTicket = created(
+      await world.desk.createPortalTicket({ organization: acme, author: client, title: "Acme", description: "Acme" }),
+    );
+    // Twilio may have taken Acme's alert, but the desk only sees a timeout:
+    // it stays pending.
+    world.sms.timingOut = true;
+    await acmeTicket.followUp();
+    world.sms.timingOut = false;
+    world.clock.set("2026-12-02T15:05:00.000Z");
+    const globexTicket = created(
+      await world.desk.createPortalTicket({
+        organization: globex,
+        author: globexClient,
+        title: "Globex",
+        description: "Globex",
+      }),
+    );
+    await globexTicket.followUp();
+    expect(toKyle(world).filter((body) => body.includes("Acme") || body.includes("Globex"))).toHaveLength(2);
+
+    const plain = await world.desk.receiveRelayReply({ body: "On it", providerMessageId: "SMkyle-plain" });
+
+    expect(plain).toEqual({ status: "rejected", reason: "unconfirmed_alert" });
+    expect(toKyle(world).at(-1)).toBe(relayRejectionNotices.unconfirmed_alert);
+    for (const ticket of [acmeTicket.ticket, globexTicket.ticket]) {
+      expect(world.store.messagesFor(ticket.id).filter((m) => m.body === "On it")).toHaveLength(0);
+    }
+
+    // A numbered reply still goes to the Ticket Kyle names.
+    const numbered = await world.desk.receiveRelayReply({
+      body: `#${acmeTicket.ticket.number} On it`,
+      providerMessageId: "SMkyle-numbered",
+    });
+    expect(numbered).toMatchObject({ status: "relayed", ticket: { id: acmeTicket.ticket.id } });
+    expect(world.store.messagesFor(acmeTicket.ticket.id).filter((m) => m.body === "On it")).toHaveLength(1);
+    expect(world.store.messagesFor(globexTicket.ticket.id).filter((m) => m.body === "On it")).toHaveLength(0);
+  });
+});
+
 describe("ticket desk: a send another request already started", () => {
   it("leaves the follow-up open, and the next resume tells Kyle instead of resending", async () => {
     const world = setup();

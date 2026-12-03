@@ -333,6 +333,23 @@ describe("Supabase ticket store: Relay alerts", () => {
     expect(record).toContainEqual(["or", ["provider_message_id.not.is.null,pending.is.true"]]);
   });
 
+  it("finds any pending alert in the window, not only the latest", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, count: 1, error: null } as never, record)),
+    } as unknown as StoreClient);
+
+    expect(await store.hasPendingRelayAlert({ since: "2026-11-25T15:00:00.000Z" })).toBe(true);
+    expect(record).toContainEqual(["eq", ["pending", true]]);
+    expect(record).toContainEqual(["gte", ["sent_at", "2026-11-25T15:00:00.000Z"]]);
+    expect(record.some(([method]) => method === "limit" || method === "order")).toBe(false);
+
+    const none = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, count: 0, error: null } as never)),
+    } as unknown as StoreClient);
+    expect(await none.hasPendingRelayAlert({ since: "2026-11-25T15:00:00.000Z" })).toBe(false);
+  });
+
   it("logs an alert as pending before the send, and finishes only a pending one", async () => {
     const record: Array<[string, unknown[]]> = [];
     const store = createSupabaseTicketStore({

@@ -400,6 +400,13 @@ export interface TicketStore {
    * known not to have gone can't be answered.
    */
   findLatestRelayAlert(query: { since: string; ticketId?: string }): Promise<RelayAlert | null>;
+  /**
+   * Whether any Relay alert sent at or after `since` is still pending (its
+   * send was started but Twilio's answer was never recorded), about any
+   * Ticket or Unmatched text. Such an alert may be on Kyle's phone, so a
+   * plain reply can't safely be routed by the latest alert.
+   */
+  hasPendingRelayAlert(query: { since: string }): Promise<boolean>;
 
   /** A Ticket by its human-facing number (`#12`). */
   findTicketByNumber(number: number): Promise<DeskTicket | null>;
@@ -713,7 +720,8 @@ export interface RelayAlert {
   /**
    * Set by `findLatestRelayAlert` on an alert whose send was started but
    * whose outcome was never recorded (a timeout, a lost save): it may be on
-   * Kyle's phone, so a plain reply is not routed past it.
+   * Kyle's phone. Routing checks `hasPendingRelayAlert`, so a plain reply
+   * is rejected while any alert in the window is pending, not just this one.
    */
   pending?: boolean;
   /**

@@ -838,6 +838,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return pendingAlerts.has(latest) ? { ...latest, pending: true } : { ...latest };
     },
 
+    async hasPendingRelayAlert({ since }) {
+      return [...pendingAlerts].some((alert) => alert.sentAt >= since);
+    },
+
     async findTicketByNumber(number) {
       const ticket = [...tickets.values()].find((entry) => entry.number === number);
       return ticket ? { ...ticket } : null;
