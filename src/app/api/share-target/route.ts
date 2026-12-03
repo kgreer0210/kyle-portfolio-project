@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { quickAddPath } from "@/lib/adminManifest";
+import { readCappedBody } from "@/lib/readCappedBody";
 import { sharedTextFromParams } from "@/lib/loggedTicketSuggestion";
 import {
   MAX_SHARE_CHUNKS,
@@ -36,14 +37,17 @@ export async function POST(request: NextRequest) {
   if (request.headers.get("sec-fetch-site") === "cross-site") {
     return new NextResponse(null, { status: 403 });
   }
-  const length = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
-    return redirectToQuickAdd(request);
-  }
-
   let text = "";
   try {
-    const form = await request.formData();
+    // Counted as it arrives, so a chunked body without Content-Length (or
+    // one that lies about it) can't make this buffer more than the cap.
+    const body = await readCappedBody(request, MAX_BODY_BYTES);
+    if (body === null) return redirectToQuickAdd(request);
+    const form = await new Request(request.url, {
+      method: "POST",
+      headers: { "content-type": request.headers.get("content-type") ?? "" },
+      body: body as BodyInit,
+    }).formData();
     const field = (name: string) => {
       const value = form.get(name);
       return typeof value === "string" ? value : undefined;

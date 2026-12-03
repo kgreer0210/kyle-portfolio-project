@@ -190,7 +190,23 @@ use it for texting.
   and `beforeSend`, `beforeSendSpan`, `beforeBreadcrumb` and a dynamic
   sampling context hook drop request data, user data and query strings
   (including `contexts.nextjs.request_path`), and redact E.164/US phone
-  numbers and `kygr_share_*` values anywhere else in the event.
+  numbers and `kygr_share_*` values anywhere else in the event. A DSC
+  continued from an incoming `baggage` header skips `createDsc`, so the
+  integration also scrubs every envelope header's `trace` (`beforeEnvelope`,
+  standard DSC keys only), and the server and edge configs set
+  `tracePropagationTargets: []` so no `baggage` goes to Twilio, Notion or
+  Resend. The browser posts to our own `/monitoring` route
+  (`src/app/monitoring/route.ts`, `src/lib/sentryTunnel.ts`), which accepts
+  only our DSN and forwards the envelope alone: never the visitor's IP,
+  User-Agent, Origin, Referer, baggage or cookies (only `Content-Type`
+  goes upstream). Before forwarding, `prepareTunnelEnvelope` scrubs every
+  item again on the server, since a browser's own scrubbing can't be
+  trusted: the header's DSC, events, transactions, spans, sessions (their
+  IP and user agent attributes removed) and client reports. Any other item
+  type, such as an attachment, is dropped. Don't switch back to the SDK's
+  `tunnelRoute`, which forwards those headers. Span attributes under
+  `network.local.`, `network.peer.`, `net.peer.`, `net.host.` and `net.sock.`
+  (addresses) are dropped by the central scrubber.
   `traceLifecycle` is pinned to `stream` (SDK 11.21's default): every span,
   the transaction's root included, goes through `beforeSendSpan`, and
   `beforeSendTransaction` is ignored, so don't rely on it. Keep these
@@ -308,7 +324,16 @@ Twilio posts inbound texts to `POST /api/twilio/sms`
 (`src/app/api/twilio/sms/route.ts`, logic in `src/lib/twilioInbound.ts`). The
 handler verifies `X-Twilio-Signature` (`verifyTwilioSignature`) against
 `${NEXT_PUBLIC_SITE_URL}/api/twilio/sms` before anything else, so the Twilio
-webhook must be configured with exactly that URL. It then calls the desk's
+webhook must be configured with exactly that URL, plus a connection
+override fragment that retries 5xx responses and read timeouts:
+`https://<site>/api/twilio/sms#rc=3&rp=ct,rt,5xx`. Twilio's docs
+(webhooks connection overrides) say it leaves the fragment out of the
+signature computation, so `verifyTwilioSignature` validates unchanged;
+confirm with one test text after setting it. Without it Twilio retries only
+a failed connection (its default, `rc=1&rp=ct`), never a 500 or a timeout,
+and a text whose request failed is lost (only a log line remains). Every
+retry is safe: each desk write is keyed by the MessageSid. Every "Twilio
+retries" below assumes this override. It then calls the desk's
 `receiveClientText`, or `receiveRelayReply` for texts from
 `KYLE_PERSONAL_PHONE` (which never become client Tickets):
 
@@ -347,7 +372,13 @@ webhook must be configured with exactly that URL. It then calls the desk's
   reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
   client gets one acknowledgement (`TEXT_ACKNOWLEDGEMENT`),
   and triage plus Kyle's Relay alert run after the response, as for Portal
-  Tickets.
+  Tickets. The desk decides from a read made before the write, so
+  `desk_open_text_ticket` re-makes the decision under a per-client intake
+  lock (`'text_intake:' || organization_id`, taken after the number's
+  lock) with `p_join_since` (now minus `TEXT_JOIN_WINDOW_MS`). If the
+  client now has a Ticket active since then (two texts close together,
+  from one number or two numbers of the same client), it writes nothing
+  and returns `join` with that Ticket, and the desk joins the text to it.
 - Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
   number, instead of a client email. The number must still be saved to the
@@ -406,10 +437,24 @@ Kyle's text back to the Business number is a Relay reply:
 - Follow-ups (`ticket_follow_ups`, kind `split` or `assignment`): the steps
   after a `#new` or an Unmatched assignment commits (delivering Kyle's
   reply, triage, the split alert, the Notion task, the welcome text) are
-  claimed with `desk_claim_ticket_follow_up` (a 10-minute lease) and each
-  step is marked before it runs, so nothing is ever sent twice. A retry
-  that finds the committed `#new` or assignment resumes the unfinished
-  steps instead of doing nothing.
+  claimed with `desk_claim_ticket_follow_up` (a 10-minute lease). Each
+  send (Kyle's reply to the client, Kyle's confirming alert) has two marks:
+  `*_attempted_at` is set right before the send, and only after it
+  succeeds is it marked delivered (`reply_delivered_at`,
+  `kyle_alerted_at`). A send that failed clears its attempt, so a retry
+  sends it again. An attempt with no outcome (the request died mid-send) is
+  uncertain and is never sent again: it is settled as sent, and for the
+  reply Kyle gets a text saying it may not have reached the client. On a
+  resume, Kyle's reply is read back first (a failed read leaves it owed; a
+  deleted message or missing admin profile texts Kyle a notice). Triage's
+  summary and flags are saved on the follow-up (`ticket_follow_ups.triage`)
+  before the Ticket is marked triaged, so a resume after triage still has
+  them for Kyle's alert. The follow-up is marked done only when every send
+  is settled and the Notion task and welcome text didn't fail; otherwise
+  it stays open. A retry that finds the committed `#new` or assignment
+  resumes the unfinished steps, and the daily cron
+  (`/api/cron/notion-sync`, `resumeUnfinishedFollowUps`) resumes any left
+  unfinished in the last 7 days.
 - It is accepted only if it answers an alert from the last 7 days (for `#12`,
   an alert about Ticket 12). This guards against caller-ID spoofing. Never
   log or treat any other text as an alert.
@@ -499,12 +544,25 @@ Email replies and the admin Ticket page remain as backup reply paths.
   `desk_authorize_client_text`, which under the per-number advisory lock
   and the number's row lock checks the number is still that client's,
   texting is on and it isn't opted out, and records the send in
-  `outbound_client_texts`; the result is recorded after. Anything but
-  `authorized` (or an error) emails the client instead.
-  `replace_contact_phones` takes the per-number lock for every number it
-  saves or removes (sorted, before the per-client lock), and
-  `desk_record_text_keyword` takes it too, so a move, removal, texting-off
-  or STOP lands wholly before or after an authorization.
+  `outbound_client_texts`. Then, immediately before the Twilio call,
+  `desk_confirm_client_text` checks all of it again under the same locks
+  (with the expected client) and turns the row into a short reservation
+  (outcome `sending`, `sending_at`); Twilio gets the number it returns.
+  The result is recorded after. Anything but `authorized` and then
+  `confirmed` (or an error) emails the client instead, and a failed
+  re-check marks the row `revoked`. `replace_contact_phones` takes the
+  per-number lock for every number it saves or removes (sorted, before the
+  per-client lock), and `desk_record_text_keyword` takes it too, so a
+  move, removal, texting-off or STOP lands wholly before or after each
+  check. While a reservation is live (until the result is recorded, at
+  most 60 seconds), `replace_contact_phones` refuses with 55006 to remove
+  that number or turn its texting off; the admin routes answer 409 and the
+  admin saves again in a moment (`TEXT_IN_FLIGHT_MESSAGE`). Accepted
+  risk: a STOP is never refused, so a STOP landing between the re-check
+  and the Twilio call (well under a second) doesn't stop that text; Twilio
+  Advanced Opt-Out blocks it once Twilio has processed the STOP. Twilio
+  sends and Notion requests time out after 20 seconds
+  (`TWILIO_SEND_TIMEOUT_MS`, `NOTION_REQUEST_TIMEOUT_MS`).
 - Client setup: saving a new contact number with texting on, or turning
   texting on for a saved one (client creation or the client record), sends
   `WELCOME_TEXT` after the response, once per number
@@ -612,9 +670,21 @@ the marker still holds the value they read, the task's `task_revision`
 (bumped by a trigger on every change to its status or marker) is still the
 one they read, the Ticket isn't Done, and no live claim exists, swaps
 in a token of its own and stamps `reset_claimed_at`. Only the token's
-holder calls Notion, then clears the marker only if it still holds that
-token (a newer reopen's marker survives). So a stale read, the poll's or
-the follow-up's, never sets a task back to To do after a fresh Done. If
+holder calls Notion. A reopen while a claim is live
+(`desk_mark_notion_task_reset`) keeps the holder's token and claim and sets
+`reset_requested_again` instead of swapping the token: a new token would
+let a second request claim and reset, Kyle finish the task again, the poll
+close the Ticket, and only then the first holder's stalled PATCH set the
+finished task back to To do. The holder finishes with
+`desk_finish_notion_task_reset`: `finished` (marker cleared), `again` (a
+reopen came in during the claim: the marker stays pending under a new,
+unclaimed token, and the desk resets once more, up to
+`MAX_NOTION_RESET_ROUNDS`, leaving any rest to the next sync) or `stale`
+(its lease ran out and someone else took over). So a stale read, the
+poll's or the follow-up's, never sets a task back to To do after a fresh
+Done. Accepted risk: a Done Kyle sets in Notion while a claim is live,
+before its PATCH lands, is overwritten by that PATCH; the Ticket is never
+finished while a reset is pending, and the next sync sees To do. If
 Notion fails, the holder releases the claim and the marker stays for the
 next sync or reopen; a claim older than 10 minutes (longer than any
 request) belongs to a request that died and can be taken over. The sync
@@ -661,17 +731,26 @@ log secrets, challenges, magic links, or full authentication assertions.
 Use a new timestamped file in `supabase/migrations/` for schema changes. Do not
 rewrite an applied migration. `20261202160000_sms_consents.sql` (#175) is
 applied in production: never edit it; a change to `sms_consents` goes in a
-new migration. Preserve RLS and grants, and consider both admin
+new migration. Several unapplied migrations (`20261202120000` to
+`20261202150000`) are dated before it, so `supabase db push` refuses them
+until run as `supabase db push --include-all`; run `supabase migration
+list` first to see exactly which older files it will apply. Preserve RLS
+and grants, and consider both admin
 and organization-member access for CRM tables. Grant table privileges
 explicitly (`grant select ... to authenticated` next to the RLS policies for
 anything the signed-in connection reads); new tables don't get default
-grants on every project.
+grants on every project. An insert policy on a child table (a message, a
+note) checks that the parent row belongs to the same organization, not
+just the row's own `organization_id` (see
+`20261203120000_ticket_messages_insert_same_org.sql`).
 
 `supabase/tests/run-ticket-desk-tests.sh` (Docker; `sg docker -c '...'` if
 needed) applies every migration in order to a throwaway Supabase Postgres
 and runs `sms_consents.test.sql` and `ticket_desk.test.sql` (the desk's
 transactional functions and grants, plus two-connection races through
-`dblink`, such as a number moved while a client text is authorized). Run it after changing a migration.
+`dblink`, such as a number moved while a client text is authorized, or
+two texts from one client opening Tickets at once). Run it after changing
+a migration. `run-sms-consents-tests.sh` runs only the `sms_consents` tests.
 Never point it at a real project.
 
 `retell_calls` is deliberately retained (#163): the Retell voice agent is

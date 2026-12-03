@@ -54,6 +54,12 @@ create table if not exists public.ticket_notion_tasks (
   -- only the current token's holder resets, never one working from a stale
   -- read after a fresh Done.
   reset_claimed_at timestamptz,
+  -- Set when a client reopens the Ticket again while a reset claim is live.
+  -- The reopen keeps the holder's token and claim (so nobody else can claim
+  -- and race the holder's Notion call); when the holder finishes, the
+  -- marker stays pending under a new token (desk_finish_notion_task_reset)
+  -- and the task is reset once more.
+  reset_requested_again boolean not null default false,
   -- Bumped (by bump_ticket_notion_task_revision) on every write that
   -- changes notion_status or reset_pending: a Done, a reopen's marker, a
   -- reset claim or a finished reset. The desk reads it with the task and a
@@ -75,7 +81,8 @@ set search_path = ''
 as $$
 begin
   if new.notion_status is distinct from old.notion_status
-    or new.reset_pending is distinct from old.reset_pending then
+    or new.reset_pending is distinct from old.reset_pending
+    or new.reset_requested_again is distinct from old.reset_requested_again then
     new.task_revision := old.task_revision + 1;
   else
     new.task_revision := old.task_revision;
@@ -107,6 +114,42 @@ using (public.is_admin()) with check (public.is_admin());
 -- Only the service role (the desk) reads or writes task links; no
 -- signed-in page reads them.
 revoke all on table public.ticket_notion_tasks from anon, authenticated;
+
+-- A client reopened a Done Ticket: its Notion task must go back to To do.
+-- Called inside the reopen's transaction (desk_post_ticket_reply,
+-- desk_append_client_text). With no live claim it marks the reset pending
+-- under a fresh token. While another request holds a live claim (it may be
+-- about to PATCH Notion), the holder's token and claim are kept and
+-- reset_requested_again is set: replacing the token would let a second
+-- request claim and reset, Kyle finish the work again, the poll close the
+-- Ticket, and only then the first holder's stalled PATCH set the finished
+-- task back to To do. Kept, nobody else can claim until the holder
+-- finishes (then the reset runs again) or its lease runs out.
+create or replace function public.desk_mark_notion_task_reset(p_ticket_id uuid)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  update public.ticket_notion_tasks n
+  set reset_requested_again = true
+  where n.ticket_id = p_ticket_id
+    and n.reset_pending is not null
+    and n.reset_claimed_at >= now() - interval '10 minutes';
+  if found then
+    return;
+  end if;
+  update public.ticket_notion_tasks n
+  set reset_pending = gen_random_uuid(),
+      reset_claimed_at = null,
+      reset_requested_again = false
+  where n.ticket_id = p_ticket_id;
+end;
+$$;
+
+revoke execute on function public.desk_mark_notion_task_reset(uuid) from public, anon, authenticated;
+grant execute on function public.desk_mark_notion_task_reset(uuid) to service_role;
 
 -- A portal, email or admin reply on a Ticket, as one transaction: lock the
 -- Ticket, save the message, and bump its last activity. With p_reopens (a
@@ -179,9 +222,7 @@ begin
   -- here, with the reopen, so the poll can't finish the Ticket again from
   -- the task's old Done before the desk resets it.
   if v_reopens and v_status = 'done' then
-    update public.ticket_notion_tasks n
-    set reset_pending = gen_random_uuid(), reset_claimed_at = null
-    where n.ticket_id = p_ticket_id;
+    perform public.desk_mark_notion_task_reset(p_ticket_id);
   end if;
 
   return query select v_message_id, false, v_status, v_reopens;
@@ -295,7 +336,8 @@ declare
 begin
   update public.ticket_notion_tasks n
   set reset_pending = v_token,
-      reset_claimed_at = now()
+      reset_claimed_at = now(),
+      reset_requested_again = false
   where n.ticket_id = p_ticket_id
     and n.task_revision = p_read_revision
     and (
@@ -317,3 +359,48 @@ $$;
 revoke execute on function public.desk_claim_notion_task_reset(uuid, uuid, bigint)
   from public, anon, authenticated;
 grant execute on function public.desk_claim_notion_task_reset(uuid, uuid, bigint) to service_role;
+
+-- The holder of a reset claim set the task to To do in Notion: finish it.
+-- Returns 'finished' (marker cleared, the desk's status is To do), 'again'
+-- (a client reopened the Ticket again while the claim was live: the
+-- marker stays pending under a new, unclaimed token, so the holder or the
+-- next sync resets the task once more), or 'stale' (the token is no longer
+-- the task's: its lease ran out and someone else took over).
+create or replace function public.desk_finish_notion_task_reset(p_ticket_id uuid, p_token uuid)
+returns text
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_again boolean;
+begin
+  select n.reset_requested_again into v_again
+  from public.ticket_notion_tasks n
+  where n.ticket_id = p_ticket_id
+    and n.reset_pending = p_token
+  for update;
+  if not found then
+    return 'stale';
+  end if;
+  if v_again then
+    update public.ticket_notion_tasks n
+    set notion_status = 'To do',
+        reset_pending = gen_random_uuid(),
+        reset_claimed_at = null,
+        reset_requested_again = false
+    where n.ticket_id = p_ticket_id;
+    return 'again';
+  end if;
+  update public.ticket_notion_tasks n
+  set notion_status = 'To do',
+      reset_pending = null,
+      reset_claimed_at = null
+  where n.ticket_id = p_ticket_id;
+  return 'finished';
+end;
+$$;
+
+revoke execute on function public.desk_finish_notion_task_reset(uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.desk_finish_notion_task_reset(uuid, uuid) to service_role;

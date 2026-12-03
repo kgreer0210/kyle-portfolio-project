@@ -85,6 +85,10 @@ export async function checkContactPhones(
  * serialized. `welcome` lists the numbers due a welcome text: new ones with
  * texting on, and saved ones whose texting was just turned on.
  */
+/** The save would pull a number out from under a text being sent to it. */
+export const TEXT_IN_FLIGHT_MESSAGE =
+  "A text to one of these numbers is being sent right now. Save again in a moment.";
+
 export async function replaceContactPhones(
   supabase: SupabaseClient,
   organizationId: string,
@@ -99,6 +103,9 @@ export async function replaceContactPhones(
     })),
   });
   if (error) {
+    // 55006: a text to one of the numbers this save removes or turns off
+    // is being sent right now (its reservation in outbound_client_texts).
+    if (error.code === "55006") return { ok: false, error: TEXT_IN_FLIGHT_MESSAGE, conflict: true };
     const conflict = error.code === "23505";
     return {
       ok: false,

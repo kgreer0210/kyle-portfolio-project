@@ -233,7 +233,8 @@ describe("ticket desk: Client setup welcome text", () => {
     expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "not_sent" });
     sms.disabled = false;
     sms.failing = true;
-    expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "not_sent" });
+    // A gateway error is flagged, so a follow-up retries it.
+    expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "not_sent", failed: true });
     sms.failing = false;
 
     expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "sent" });

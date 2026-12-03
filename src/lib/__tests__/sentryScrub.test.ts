@@ -1,4 +1,5 @@
 import {
+  continueTrace,
   createStackParser,
   createTransport,
   getCurrentScope,
@@ -16,6 +17,7 @@ import {
   SENTRY_TRACE_LIFECYCLE,
   ignoreAllRequestBodies,
   scrubBreadcrumb,
+  scrubEnvelopeHeader,
   scrubEvent,
   scrubSpan,
   scrubText,
@@ -353,5 +355,76 @@ describe("the real SDK pipeline (@sentry/core 11.21)", () => {
     expect(payload).toContain(`"transaction":"POST ${route}"`);
     expectClean(payload);
     await client.close();
+  });
+});
+
+describe("continued traces and socket attributes", () => {
+  it("scrubs a DSC frozen from incoming baggage and drops local socket attributes", async () => {
+    const sent: string[] = [];
+    const client = new ServerRuntimeClient({
+      dsn: "https://public@o0.ingest.sentry.io/0",
+      tracesSampleRate: 1,
+      stackParser: createStackParser(),
+      integrations: [sentryPrivacyIntegration()],
+      transport: (options) =>
+        createTransport(options, async (request) => {
+          sent.push(typeof request.body === "string" ? request.body : new TextDecoder().decode(request.body));
+          return { statusCode: 200 };
+        }),
+      ...sentryPrivacyOptions,
+    });
+    setCurrentClient(client);
+    client.init();
+
+    const baggage = [
+      `sentry-trace_id=${TRACE_ID}`,
+      "sentry-public_key=public",
+      "sentry-sampled=true",
+      "sentry-sample_rand=0.25",
+      `sentry-transaction=${encodeURIComponent(`GET /sms?phone=${PHONE}`)}`,
+      `sentry-note=${encodeURIComponent(CLIENT_TEXT)}`,
+    ].join(",");
+    continueTrace({ sentryTrace: `${TRACE_ID}-${SPAN_ID}-1`, baggage }, () => {
+      startSpan(
+        {
+          name: "GET /sms",
+          attributes: {
+            "network.local.address": IP,
+            "network.local.port": 443,
+            "network.peer.port": 51234,
+            "net.host.ip": IP,
+          },
+        },
+        () => {
+          getCurrentScope().captureException(new Error("continued trace error"));
+        },
+      );
+    });
+
+    await client.flush(2000);
+    const payload = sent.join("\n");
+    expect(payload).toContain("continued trace error");
+    expect(payload).toContain('"transaction":"GET /sms"');
+    expect(payload).toContain('"sample_rand":"0.25"');
+    expect(payload).not.toContain("network.local");
+    expect(payload).not.toContain("network.peer.port");
+    expect(payload).not.toContain("net.host");
+    expectClean(payload);
+    await client.close();
+  });
+
+  it("scrubEnvelopeHeader drops unknown DSC keys and the transaction query", () => {
+    const envelope = [
+      {
+        trace: {
+          trace_id: TRACE_ID,
+          transaction: `GET /admin/tickets/new?share=${SHARE_REF}`,
+          note: CLIENT_TEXT,
+        },
+      },
+      [],
+    ];
+    scrubEnvelopeHeader(envelope);
+    expect(envelope[0]).toEqual({ trace: { trace_id: TRACE_ID, transaction: "GET /admin/tickets/new" } });
   });
 });

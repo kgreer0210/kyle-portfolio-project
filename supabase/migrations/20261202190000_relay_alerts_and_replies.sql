@@ -27,12 +27,18 @@
 --    text). The row commits with the Ticket. The request that made it
 --    claims it right after the commit (claimed_at, a 10-minute lease); a
 --    retry of the same request (a Twilio retry of `#new`, Kyle assigning
---    again) claims it when nobody holds a live claim and resumes whatever
---    is not done. Each step that sends something is marked before it is
---    sent (reply_delivered_at, kyle_alerted_at), so nothing is sent twice;
---    triage (tickets.ai_triaged_at), the Notion task (ticket_notion_tasks)
---    and the welcome text (contact_phone_welcome_texts) have their own
---    once-only records. done_at closes it.
+--    again, or the daily sweep) claims it when nobody holds a live claim
+--    and resumes whatever is not done. Each send (Kyle's reply to the
+--    client, Kyle's confirming alert) has two marks: *_attempted_at, set
+--    right before the send, and reply_delivered_at / kyle_alerted_at, set
+--    only after it succeeded. A failed send clears its attempt, so it stays
+--    owed; an attempt with no outcome (the request died mid-send) may have
+--    gone out, so it is never sent again. triage holds what triage found
+--    (summary and alert flags), saved before tickets.ai_triaged_at, so a
+--    resume after triage still has them. The Notion task
+--    (ticket_notion_tasks) and the welcome text (contact_phone_welcome_texts)
+--    have their own once-only records. done_at closes it, set only once
+--    nothing is owed and nothing failed.
 --
 -- relay_alerts and relay_replies are admin-only data (notes/decisions 4): admins may read them; only
 -- the service role (the ticket desk) writes. Clients never see either.
@@ -110,11 +116,21 @@ create table if not exists public.ticket_follow_ups (
   -- An assignment that newly saved the number: welcome it.
   welcome_phone text check (welcome_phone is null or welcome_phone ~ '^\+[1-9][0-9]{7,14}$'),
   claimed_at timestamptz,
+  reply_attempted_at timestamptz,
   reply_delivered_at timestamptz,
+  kyle_alert_attempted_at timestamptz,
   kyle_alerted_at timestamptz,
+  -- What triage found, for a resume: { "summary": text | null, "flags": [text] }.
+  -- Internal triage output: service role only, like the rest of the row.
+  triage jsonb check (triage is null or jsonb_typeof(triage) = 'object'),
   done_at timestamptz,
   created_at timestamptz not null default timezone('utc', now())
 );
+
+-- The daily sweep lists unfinished follow-ups by age.
+create index if not exists ticket_follow_ups_unfinished_idx
+  on public.ticket_follow_ups (created_at)
+  where done_at is null;
 
 alter table public.ticket_follow_ups enable row level security;
 -- No policies: only the service role (the desk) reads or writes.

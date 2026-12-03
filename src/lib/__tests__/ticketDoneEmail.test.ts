@@ -127,7 +127,12 @@ describe("ticket email diagnostics", () => {
     } as never);
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    await sendTicketDoneEmail({ ...done, title: "Call me at 478-555-0101" });
+    // It throws (content-free) so the desk can retry a follow-up's email.
+    const thrown = await sendTicketDoneEmail({ ...done, title: "Call me at 478-555-0101" }).catch(
+      (failure: unknown) => failure,
+    );
+    expect(thrown).toBeInstanceOf(Error);
+    expect(String((thrown as Error).message)).toBe("ticket_done failed");
 
     expect(error).toHaveBeenCalledTimes(1);
     const logged = JSON.stringify(error.mock.calls);

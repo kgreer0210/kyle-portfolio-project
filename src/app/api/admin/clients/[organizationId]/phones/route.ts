@@ -9,6 +9,7 @@ import {
   parseContactPhoneEntries,
   replaceContactPhones,
 } from "@/lib/contactPhoneStore";
+import { errorSummary } from "@/lib/safeError";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { welcomeContactNumbers } from "@/lib/ticketDesk/production";
 
@@ -74,10 +75,7 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
       contactPhones: await listContactPhones(supabase, organizationId),
     });
   } catch (error) {
-    console.error(
-      "Contact phone save error:",
-      error instanceof Error ? error.message : "unknown",
-    );
+    console.error("Contact phone save error:", errorSummary(error));
     return jsonError("Unable to save phone numbers.", 500);
   }
 }

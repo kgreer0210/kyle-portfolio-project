@@ -33,9 +33,19 @@
  *    breadcrumb as it is recorded.
  * 5. `sentryPrivacyIntegration` scrubs the dynamic sampling context. Its
  *    `transaction` is the segment span's name, frozen before
- *    `beforeSendSpan` runs; it goes into every envelope header and into the
- *    `baggage` header of outgoing requests (Twilio, Notion, Resend), so it
- *    would otherwise carry `?share=` and the like.
+ *    `beforeSendSpan` runs; it goes into every envelope header, so it would
+ *    otherwise carry `?share=` and the like. A DSC the SDK builds itself is
+ *    scrubbed as it is created (`createDsc`); one continued from an incoming
+ *    `baggage` header is frozen without that hook, so every envelope header's
+ *    `trace` is scrubbed again just before it is sent (`beforeEnvelope`),
+ *    keeping only the standard DSC keys. The server and edge configs also set
+ *    `tracePropagationTargets: []`, so no `baggage` goes to Twilio, Notion or
+ *    Resend at all.
+ * 6. The browser sends envelopes to our own `/monitoring` route
+ *    (src/app/monitoring/route.ts, src/lib/sentryTunnel.ts), which forwards
+ *    only the envelope with a fixed Content-Type: never the visitor's IP,
+ *    User-Agent, Origin, Referer or any other header. Don't use the SDK's
+ *    `tunnelRoute`, which forwards those.
  *
  * Trace lifecycle: @sentry/core 11.21 defaults to `traceLifecycle: 'stream'`
  * (the Client constructor forces it unless 'static'; the Node SDK also reads
@@ -273,7 +283,7 @@ export function scrubTransactionEvent<E>(event: E): E {
 
 /** Attribute keys that can carry headers, cookies, bodies, the query, or who the user is. */
 const DROPPED_SPAN_KEY =
-  /^(http\.(request|response)\.(body|header|cookie)|http\.request\.method_original_body|http\.query|url\.query|url\.fragment|client\.address|client\.port|user\.|user_agent\.|http\.client_ip|net\.peer\.ip|net\.sock\.peer|network\.peer\.address|server\.address\.ip|enduser\.)/i;
+  /^(http\.(request|response)\.(body|header|cookie)|http\.request\.method_original_body|http\.query|url\.query|url\.fragment|client\.address|client\.port|user\.|user_agent\.|http\.client_ip|net\.peer\.|net\.host\.|net\.sock\.|network\.peer\.|network\.local\.|server\.address\.ip|enduser\.)/i;
 
 const SPAN_URL_KEYS = new Set([
   "url.full",
@@ -327,27 +337,67 @@ export function scrubSpan<S>(span: S): S {
 // ---------------------------------------------------------------------------
 // Dynamic sampling context
 
-type DynamicSamplingContextLike = { transaction?: string };
+type DynamicSamplingContextLike = { transaction?: string; [key: string]: unknown };
 
-/** Structural subset of Sentry's Client: the `createDsc` hook. */
-type ClientWithDscHook = {
+/** The DSC keys the SDK itself writes; anything else came from someone's `baggage`. */
+const DSC_KEPT_KEYS = new Set([
+  "trace_id",
+  "public_key",
+  "org_id",
+  "release",
+  "environment",
+  "transaction",
+  "sample_rate",
+  "sample_rand",
+  "sampled",
+  "replay_id",
+]);
+
+/** Structural subset of Sentry's Client: the `createDsc` and `beforeEnvelope` hooks. */
+type ClientWithPrivacyHooks = {
   on(hook: "createDsc", callback: (dsc: DynamicSamplingContextLike) => void): unknown;
+  on(hook: "beforeEnvelope", callback: (envelope: unknown) => void): unknown;
 };
 
-/** Scrubs the DSC in place (`transaction` loses its query and any phone or share value). */
+/**
+ * Scrubs the DSC in place: unknown keys are dropped, and `transaction` loses
+ * its query and any phone or share value. The other kept keys are IDs,
+ * versions and sample rates (never run through the phone pattern, which a
+ * `sample_rand` like 0.4785550123 would match).
+ */
 export function scrubDynamicSamplingContext(dsc: DynamicSamplingContextLike): void {
+  for (const key of Object.keys(dsc)) {
+    if (!DSC_KEPT_KEYS.has(key)) delete dsc[key];
+  }
   if (typeof dsc.transaction === "string") dsc.transaction = scrubText(stripUrlQuery(dsc.transaction));
 }
 
-/** Add to `integrations` in every Sentry config: scrubs each DSC as the SDK creates it. */
+/** Scrubs the DSC (`trace`) in an envelope's header, including one frozen from incoming `baggage`. */
+export function scrubEnvelopeHeader(envelope: unknown): void {
+  if (!Array.isArray(envelope)) return;
+  const header = envelope[0];
+  if (isRecord(header) && isRecord(header.trace)) {
+    scrubDynamicSamplingContext(header.trace as DynamicSamplingContextLike);
+  }
+}
+
+/** Add to `integrations` in every Sentry config: scrubs each DSC as the SDK creates it and as it is sent. */
 export function sentryPrivacyIntegration() {
   return {
     name: "KygrPrivacy",
-    setup(client: ClientWithDscHook) {
+    setup(client: ClientWithPrivacyHooks) {
       client.on("createDsc", scrubDynamicSamplingContext);
+      client.on("beforeEnvelope", scrubEnvelopeHeader);
     },
   };
 }
+
+/**
+ * For the server and edge configs: never attach `sentry-trace` or `baggage`
+ * to outgoing requests (Twilio, Notion, Resend, Supabase). The browser keeps
+ * the SDK's same-origin default.
+ */
+export const SERVER_TRACE_PROPAGATION_TARGETS: string[] = [];
 
 // ---------------------------------------------------------------------------
 // Options shared by sentry.server.config.ts, sentry.edge.config.ts and

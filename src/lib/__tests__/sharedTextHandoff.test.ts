@@ -93,6 +93,35 @@ describe("POST /api/share-target", () => {
     expect(response.headers.get("location")).toBe("https://kygrsolutions.com/admin/tickets/new");
   });
 
+  it("stops reading a streamed body without Content-Length once it passes the cap", async () => {
+    const chunk = new TextEncoder().encode("x".repeat(16 * 1024));
+    const totalChunks = 64; // 1 MB, far over the 64 KB cap
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("text="));
+      },
+      pull(controller) {
+        pulled += 1;
+        if (pulled > totalChunks) controller.close();
+        else controller.enqueue(chunk);
+      },
+    });
+    const response = await POST(
+      new NextRequest("https://kygrsolutions.com/api/share-target", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: stream,
+        duplex: "half",
+      } as ConstructorParameters<typeof NextRequest>[1]),
+    );
+
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toBe("https://kygrsolutions.com/admin/tickets/new");
+    expect(response.cookies.getAll().filter((cookie) => cookie.value)).toEqual([]);
+    expect(pulled).toBeLessThan(totalChunks);
+  });
+
   it("refuses a cross-site form trying to prefill the screen", async () => {
     const response = await share("text=hi", { "sec-fetch-site": "cross-site" });
     expect(response.status).toBe(403);

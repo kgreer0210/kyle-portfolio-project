@@ -13,7 +13,7 @@ import { createNotionTasks, getNotionConfig } from "@/lib/notionTasks";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
-import { createTicketDesk } from "@/lib/ticketDesk/desk";
+import { createTicketDesk, type TicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   Clock,
   DeskMessage,
@@ -24,7 +24,8 @@ import type {
   RelayReplyOutcome,
   TextContact,
   TicketFollowUp,
-  TicketFollowUpStep,
+  FollowUpTriage,
+  TicketFollowUpSend,
   TicketNotionTask,
   TicketPatch,
   TicketStore,
@@ -251,7 +252,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data ? toDeskTicket(data) : null;
     },
 
-    async openTextTicket({ claim, organizationId, title, description }) {
+    async openTextTicket({ claim, organizationId, title, description, joinSince }) {
       const { data, error } = await supabase.rpc("desk_open_text_ticket", {
         p_provider_message_id: claim.providerMessageId,
         p_from_number: claim.fromNumber,
@@ -259,6 +260,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_organization_id: organizationId,
         p_title: title,
         p_description: description,
+        p_join_since: joinSince,
       });
       if (error) throw safeOperationError("open text ticket", error);
       // The RPC returns the created Ticket itself: a separate read could fail
@@ -270,6 +272,9 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       }
       if (row?.out_status === "duplicate") return { status: "duplicate" };
       if (row?.out_status === "rerouted") return { status: "rerouted" };
+      if (row?.out_status === "join" && row.out_ticket) {
+        return { status: "join", ticket: toDeskTicket(row.out_ticket) };
+      }
       throw safeOperationError("open text ticket", null);
     },
 
@@ -353,6 +358,26 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw new SafeOperationError("authorize client text");
     },
 
+    async confirmClientText({ outboundId, organizationId }) {
+      const { data, error } = await supabase.rpc("desk_confirm_client_text", {
+        p_outbound_id: outboundId,
+        p_organization_id: organizationId,
+      });
+      if (error) throw safeOperationError("confirm client text", error);
+      const row = ((data ?? []) as Array<{ out_status: string; out_to_number: string | null }>)[0];
+      switch (row?.out_status) {
+        case "confirmed":
+          if (!row.out_to_number) break;
+          return { status: "confirmed", to: row.out_to_number };
+        case "wrong_client":
+        case "not_client_number":
+        case "texting_off":
+        case "opted_out":
+          return { status: row.out_status };
+      }
+      throw new SafeOperationError("confirm client text");
+    },
+
     async recordClientTextResult(outboundId, providerMessageId) {
       const { error } = await supabase
         .from("outbound_client_texts")
@@ -391,9 +416,36 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         splitFromTicketId: (row.split_from_ticket_id as string | null) ?? null,
         replyMessageId: (row.reply_message_id as string | null) ?? null,
         welcomePhone: (row.welcome_phone as string | null) ?? null,
+        replyAttempted: row.reply_attempted_at != null,
         replyDelivered: row.reply_delivered_at != null,
+        kyleAlertAttempted: row.kyle_alert_attempted_at != null,
         kyleAlerted: row.kyle_alerted_at != null,
+        triage: toFollowUpTriage(row.triage),
       };
+    },
+
+    async saveTicketFollowUpTriage(ticketId, triage) {
+      const { error } = await supabase
+        .from("ticket_follow_ups")
+        .update({ triage: { summary: triage.summary, flags: triage.flags } })
+        .eq("ticket_id", ticketId);
+      if (error) throw safeOperationError("saveTicketFollowUpTriage", error);
+    },
+
+    async listUnfinishedTicketFollowUps(withinDays) {
+      const now = Date.now();
+      const leaseCutoff = new Date(now - 10 * 60 * 1000).toISOString();
+      const createdCutoff = new Date(now - withinDays * 24 * 60 * 60 * 1000).toISOString();
+      const { data, error } = await supabase
+        .from("ticket_follow_ups")
+        .select("ticket_id")
+        .is("done_at", null)
+        .gte("created_at", createdCutoff)
+        .or(`claimed_at.is.null,claimed_at.lt.${leaseCutoff}`)
+        .order("created_at", { ascending: true })
+        .limit(50);
+      if (error) throw safeOperationError("listUnfinishedTicketFollowUps", error);
+      return (data ?? []).map((row) => row.ticket_id as string);
     },
 
     async getMessage(messageId) {
@@ -406,17 +458,37 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data ? toDeskMessage(data) : null;
     },
 
-    async markTicketFollowUpStep(ticketId, step) {
-      const column = followUpStepColumns[step];
+    async startTicketFollowUpSend(ticketId, send) {
+      const { attempted, delivered } = followUpSendColumns[send];
       const { data, error } = await supabase
         .from("ticket_follow_ups")
-        .update({ [column]: new Date().toISOString() })
+        .update({ [attempted]: new Date().toISOString() })
         .eq("ticket_id", ticketId)
-        .is(column, null)
+        .is(attempted, null)
+        .is(delivered, null)
         .select("ticket_id")
         .maybeSingle();
-      if (error) throw safeOperationError("markTicketFollowUpStep", error);
+      if (error) throw safeOperationError("startTicketFollowUpSend", error);
       return Boolean(data);
+    },
+
+    async settleTicketFollowUpSend(ticketId, send, outcome) {
+      const { attempted, delivered } = followUpSendColumns[send];
+      const { error } = await supabase
+        .from("ticket_follow_ups")
+        .update(outcome === "sent" ? { [delivered]: new Date().toISOString() } : { [attempted]: null })
+        .eq("ticket_id", ticketId)
+        .is(delivered, null);
+      if (error) throw safeOperationError("settleTicketFollowUpSend", error);
+    },
+
+    async markTicketFollowUpDone(ticketId) {
+      const { error } = await supabase
+        .from("ticket_follow_ups")
+        .update({ done_at: new Date().toISOString() })
+        .eq("ticket_id", ticketId)
+        .is("done_at", null);
+      if (error) throw safeOperationError("markTicketFollowUpDone", error);
     },
 
     async isTextingDisabled(phoneE164) {
@@ -743,22 +815,21 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     },
 
     async finishNotionTaskReset(ticketId, token) {
-      // Only the claimed reset: a newer reopen's marker stays.
-      const { data, error } = await supabase
-        .from("ticket_notion_tasks")
-        .update({ notion_status: "To do", reset_pending: null, reset_claimed_at: null })
-        .eq("ticket_id", ticketId)
-        .eq("reset_pending", token)
-        .select("ticket_id")
-        .maybeSingle();
+      // Only the claimed reset; a reopen during the claim asks for another.
+      const { data, error } = await supabase.rpc("desk_finish_notion_task_reset", {
+        p_ticket_id: ticketId,
+        p_token: token,
+      });
       if (error) throw safeOperationError("finishNotionTaskReset", error);
-      return Boolean(data);
+      if (data === "finished" || data === "again" || data === "stale") return data;
+      throw new SafeOperationError("finishNotionTaskReset");
     },
 
     async releaseNotionTaskReset(ticketId, token) {
+      // The marker stays pending; a reopen during the claim is covered by it.
       const { error } = await supabase
         .from("ticket_notion_tasks")
-        .update({ reset_claimed_at: null })
+        .update({ reset_claimed_at: null, reset_requested_again: false })
         .eq("ticket_id", ticketId)
         .eq("reset_pending", token);
       if (error) throw safeOperationError("releaseNotionTaskReset", error);
@@ -793,10 +864,20 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
   };
 }
 
-const followUpStepColumns: Record<TicketFollowUpStep, string> = {
-  reply_delivered: "reply_delivered_at",
-  kyle_alerted: "kyle_alerted_at",
-  done: "done_at",
+/** A follow-up's saved triage (`ticket_follow_ups.triage`), or null when unset or malformed. */
+function toFollowUpTriage(value: unknown): FollowUpTriage | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const summary = typeof record.summary === "string" ? record.summary : null;
+  const flags = Array.isArray(record.flags)
+    ? record.flags.filter((flag): flag is string => typeof flag === "string")
+    : [];
+  return { summary, flags };
+}
+
+const followUpSendColumns: Record<TicketFollowUpSend, { attempted: string; delivered: string }> = {
+  reply: { attempted: "reply_attempted_at", delivered: "reply_delivered_at" },
+  kyle_alert: { attempted: "kyle_alert_attempted_at", delivered: "kyle_alerted_at" },
 };
 
 const unmatchedTextColumns =
@@ -901,17 +982,27 @@ export function createProductionTicketDesk() {
  * Welcome each newly saved contact number (Client setup). The desk sends it
  * once per number; run this after the response. Never throws.
  */
-export async function welcomeContactNumbers(phones: string[]): Promise<void> {
+export async function welcomeContactNumbers(
+  phones: string[],
+  createDesk: () => Pick<TicketDesk, "welcomeContactNumber"> = createProductionTicketDesk,
+): Promise<void> {
   if (phones.length === 0) return;
+  let desk: Pick<TicketDesk, "welcomeContactNumber">;
   try {
-    const desk = createProductionTicketDesk();
-    for (const phone of phones) {
+    desk = createDesk();
+  } catch (error) {
+    console.error("[ticket-desk] welcome texts failed:", errorSummary(error));
+    return;
+  }
+  // One number's failure never skips the rest.
+  for (const phone of phones) {
+    try {
       const result = await desk.welcomeContactNumber(phone);
       if (result.status !== "sent") {
         console.info(`[ticket-desk] welcome text ${result.status} for a saved number`);
       }
+    } catch (error) {
+      console.error("[ticket-desk] welcome text failed:", errorSummary(error));
     }
-  } catch (error) {
-    console.error("[ticket-desk] welcome texts failed:", errorSummary(error));
   }
 }

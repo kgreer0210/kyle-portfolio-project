@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WELCOME_TEXT } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testKylePhone } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testKylePhone, triageResult } from "@/lib/ticketDesk/testing";
 
 const janePhone = "+14785550101";
 const strangerPhone = "+14785550999";
@@ -146,5 +146,221 @@ describe("ticket desk: an Unmatched assignment whose request fails after the com
     expect(textsTo(world, strangerPhone, WELCOME_TEXT)).toHaveLength(1);
     expect(world.notion.tasks.size).toBe(1);
     expect(world.triage.requests).toHaveLength(1);
+  });
+});
+
+describe("ticket desk: follow-up steps that fail are retried, never marked done", () => {
+  it("keeps a split open when its reply can't be read back, then delivers it once", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    world.store.loseNextCommitResponse = true;
+    await expect(world.desk.receiveRelayReply(splitReply)).rejects.toThrow();
+
+    // The retry's read of Kyle's reply fails: nothing is marked delivered.
+    vi.spyOn(world.store, "getMessage").mockRejectedValueOnce(new Error("db blip"));
+    const retry = await world.desk.receiveRelayReply(splitReply);
+    if (retry.status !== "duplicate" || !retry.followUp) throw new Error("expected a resumed follow-up");
+    await retry.followUp();
+    expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(0);
+    const newTicket = [...world.store.tickets.values()].at(-1)!;
+    expect(world.store.followUps.get(newTicket.id)?.done).toBe(false);
+
+    // The daily sweep delivers it, once.
+    world.store.expireFollowUpClaims();
+    expect(await world.desk.resumeUnfinishedFollowUps()).toEqual({ resumed: 1, errors: 0 });
+    expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(1);
+    expect(world.store.followUps.get(newTicket.id)?.done).toBe(true);
+    world.store.expireFollowUpClaims();
+    expect(await world.desk.resumeUnfinishedFollowUps()).toEqual({ resumed: 0, errors: 0 });
+    expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(1);
+  });
+
+  it("tells Kyle when a resumed split's reply is gone", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    world.store.loseNextCommitResponse = true;
+    await expect(world.desk.receiveRelayReply(splitReply)).rejects.toThrow();
+    vi.spyOn(world.store, "getMessage").mockResolvedValueOnce(null);
+    const retry = await world.desk.receiveRelayReply(splitReply);
+    if (retry.status !== "duplicate" || !retry.followUp) throw new Error("expected a resumed follow-up");
+    await retry.followUp();
+
+    const newTicket = [...world.store.tickets.values()].at(-1)!;
+    expect(textsTo(world, testKylePhone).some((m) => m.body.includes(`your reply on #${newTicket.number}`))).toBe(true);
+    expect(world.store.followUps.get(newTicket.id)?.done).toBe(true);
+  });
+
+  it("keeps the follow-up open while Notion is down, and the sweep keeps triage's summary and flags", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    world.triage.next = {
+      triage: triageResult({ summary: "Domain renewal next week.", suggested_priority: "urgent" }),
+      hasScope: false,
+    };
+    world.notion.failing = true;
+
+    const first = await world.desk.receiveRelayReply(splitReply);
+    if (first.status !== "split") throw new Error(first.status);
+    await first.followUp();
+    expect(world.notion.taskFor(first.ticket.id)).toBeNull();
+    expect(world.store.followUps.get(first.ticket.id)?.done).toBe(false);
+    expect(splitAlerts(world)).toHaveLength(1);
+    expect(splitAlerts(world)[0].body).toContain("⚠ urgent");
+
+    world.notion.failing = false;
+    world.store.expireFollowUpClaims();
+    expect(await world.desk.resumeUnfinishedFollowUps()).toEqual({ resumed: 1, errors: 0 });
+    expect(world.notion.taskFor(first.ticket.id)?.triageSummary).toBe("Domain renewal next week.");
+    expect(world.store.followUps.get(first.ticket.id)?.done).toBe(true);
+    expect(splitAlerts(world)).toHaveLength(1);
+    expect(world.triage.requests).toHaveLength(2);
+  });
+
+  it("gives a resumed split alert the saved triage flags", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+
+    const first = await world.desk.receiveRelayReply(splitReply);
+    if (first.status !== "split") throw new Error(first.status);
+    // As if triage ran and was saved, then the request died before the alert
+    // (its after-response follow-up never runs here).
+    world.store.followUps.get(first.ticket.id)!.triage = { summary: "saved summary", flags: ["⚠ urgent"] };
+    world.store.tickets.get(first.ticket.id)!.aiTriagedAt = "2026-12-02T16:00:00.000Z";
+
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+    expect(splitAlerts(world)).toHaveLength(1);
+    expect(splitAlerts(world)[0].body).toContain("⚠ urgent");
+    expect(world.notion.taskFor(first.ticket.id)?.triageSummary).toBe("saved summary");
+    expect(world.triage.requests).toHaveLength(1);
+  });
+});
+
+describe("ticket desk: a follow-up send is marked only after it succeeded", () => {
+  it("keeps a reply that couldn't be sent (text and email both failed) owed, then delivers it once", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    world.sms.failing = true;
+    world.mailer.failing = true;
+
+    const first = await world.desk.receiveRelayReply(splitReply);
+    if (first.status !== "split") throw new Error(first.status);
+    await first.followUp();
+    const entry = world.store.followUps.get(first.ticket.id)!;
+    // Not marked delivered, and the failed attempt was cleared: still owed.
+    expect(entry).toMatchObject({ replyDelivered: false, replyAttempted: false, done: false });
+    expect(world.mailer.sentOf("reply")).toHaveLength(0);
+
+    world.sms.failing = false;
+    world.mailer.failing = false;
+    world.store.expireFollowUpClaims();
+    expect(await world.desk.resumeUnfinishedFollowUps()).toEqual({ resumed: 1, errors: 0 });
+    expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(1);
+    expect(world.store.followUps.get(first.ticket.id)).toMatchObject({ replyDelivered: true, done: true });
+
+    // Nothing is sent again.
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+    expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(1);
+  });
+
+  it("never resends a reply whose request died mid-send, and tells Kyle to check it", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    world.store.loseNextCommitResponse = true;
+    await expect(world.desk.receiveRelayReply(splitReply)).rejects.toThrow();
+    const newTicket = [...world.store.tickets.values()].at(-1)!;
+    // As if a resume started the send and its request died before the outcome.
+    world.store.followUps.get(newTicket.id)!.replyAttempted = true;
+
+    expect(await world.desk.resumeUnfinishedFollowUps()).toEqual({ resumed: 1, errors: 0 });
+
+    expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(0);
+    expect(world.mailer.sentOf("reply")).toHaveLength(0);
+    expect(textsTo(world, testKylePhone).some((m) => m.body.includes(`Check #${newTicket.number}`))).toBe(true);
+    expect(world.store.followUps.get(newTicket.id)).toMatchObject({ replyDelivered: true, done: true });
+  });
+
+  it("retries Kyle's confirming alert when the gateway fails, and sends it once", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    world.sms.failing = true;
+
+    const first = await world.desk.receiveRelayReply(splitReply);
+    if (first.status !== "split") throw new Error(first.status);
+    await first.followUp();
+    // The reply reached the client by email; the alert didn't go.
+    expect(world.mailer.sentOf("reply")).toHaveLength(1);
+    expect(world.store.followUps.get(first.ticket.id)).toMatchObject({
+      replyDelivered: true,
+      kyleAlerted: false,
+      kyleAlertAttempted: false,
+      done: false,
+    });
+
+    world.sms.failing = false;
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+    expect(splitAlerts(world)).toHaveLength(1);
+    expect(world.mailer.sentOf("reply")).toHaveLength(1);
+    expect(world.store.followUps.get(first.ticket.id)).toMatchObject({ kyleAlerted: true, done: true });
+  });
+
+  it("keeps an assignment's follow-up open when the welcome text fails, and welcomes once on resume", async () => {
+    const world = setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const unmatched = await world.desk.receiveClientText({
+      from: strangerPhone,
+      body: "Hi, it's Sam at Acme",
+      providerMessageId: "SMstranger-w",
+      mediaCount: 0,
+    });
+    if (unmatched.status !== "unmatched") throw new Error(unmatched.status);
+    world.sms.failing = true;
+    const assigned = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.unmatchedText.id,
+      organization: acme,
+      contactName: "Sam",
+    });
+    if (assigned.status !== "assigned") throw new Error(assigned.status);
+    await assigned.followUp();
+    expect(world.store.followUps.get(assigned.ticket.id)?.done).toBe(false);
+
+    world.sms.failing = false;
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+    expect(textsTo(world, strangerPhone, WELCOME_TEXT)).toHaveLength(1);
+    expect(world.store.followUps.get(assigned.ticket.id)?.done).toBe(true);
+  });
+
+  it("saves triage's flags before marking the Ticket triaged, so a failed save never loses them", async () => {
+    const world = setup();
+    await ticketWithJoinedText(world);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    world.triage.next = {
+      triage: triageResult({ summary: "Domain renewal next week.", suggested_priority: "urgent" }),
+      hasScope: false,
+    };
+    vi.spyOn(world.store, "saveTicketFollowUpTriage").mockRejectedValueOnce(new Error("db blip"));
+
+    const first = await world.desk.receiveRelayReply(splitReply);
+    if (first.status !== "split") throw new Error(first.status);
+    await first.followUp();
+
+    // The save failed: the Ticket isn't marked triaged with nothing saved.
+    expect(world.store.tickets.get(first.ticket.id)?.aiTriagedAt).toBeNull();
+    expect(world.store.followUps.get(first.ticket.id)?.triage).toBeNull();
   });
 });

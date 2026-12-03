@@ -127,7 +127,13 @@ export type OpenTextTicketResult =
   | { status: "opened"; ticket: DeskTicket }
   | { status: "duplicate" }
   /** The number is no longer saved to that client: nothing written; route again. */
-  | { status: "rerouted" };
+  | { status: "rerouted" }
+  /**
+   * Re-checked under the client's intake lock, the client now has a Ticket
+   * active within the join window (another text opened or joined it since
+   * the caller's read): nothing written; join the text to `ticket`.
+   */
+  | { status: "join"; ticket: DeskTicket };
 
 /** `TicketStore.appendClientText`'s outcome. */
 export type AppendClientTextResult =
@@ -201,12 +207,17 @@ export interface TicketStore {
    * `organizationId`. Returns the created Ticket (no separate read), or
    * `duplicate` (already claimed) or `rerouted` (the number was removed or
    * moved to another client since the caller's lookup), writing nothing.
+   * The join decision is re-made under a per-client lock: if the client has
+   * a Ticket active since `joinSince` (the 3-day join rule), it writes
+   * nothing and returns `join` with that Ticket, so two texts arriving
+   * together (from one number or two of the client's) never both open one.
    */
   openTextTicket(input: {
     claim: InboundTextClaim;
     organizationId: string;
     title: string;
     description: string;
+    joinSince: string;
   }): Promise<OpenTextTicketResult>;
   /**
    * A carrier keyword, in one transaction: claim its provider message ID
@@ -254,6 +265,16 @@ export interface TicketStore {
     kind: "reply" | "done";
     at: string;
   }): Promise<ClientTextAuthorization>;
+  /**
+   * Re-check an authorized text right before the gateway call, under the
+   * same per-number lock (`desk_confirm_client_text`): the Ticket and the
+   * number are still `organizationId`'s, texting is on and the number
+   * hasn't opted out. `confirmed` turns the row into a short reservation
+   * (Client setup can't remove the number or turn its texting off until
+   * the result is recorded, or for 60 seconds); anything else means don't
+   * send, and email instead.
+   */
+  confirmClientText(input: { outboundId: string; organizationId: string }): Promise<ClientTextConfirmation>;
   /** Record what became of an authorized text (Twilio's SID, or null: not sent). */
   recordClientTextResult(outboundId: string, providerMessageId: string | null): Promise<void>;
 
@@ -304,10 +325,13 @@ export interface TicketStore {
   ): Promise<string | null>;
   /**
    * The claimed reset is done in Notion: record To do and clear the marker,
-   * only if it still holds `token` (a newer reopen's marker is left for
-   * its own reset). Returns whether it applied.
+   * only if it still holds `token`. A client reopen while the claim was
+   * live keeps the token (so nobody else can claim and race this holder's
+   * Notion call) and asks for the reset again: then the marker stays
+   * pending under a new token and the result is `again`. `stale`: the
+   * token is no longer the task's (its lease ran out).
    */
-  finishNotionTaskReset(ticketId: string, token: string): Promise<boolean>;
+  finishNotionTaskReset(ticketId: string, token: string): Promise<"finished" | "again" | "stale">;
   /**
    * Notion failed: give the claim up (the marker stays pending) so the next
    * sync or reopen can retry at once.
@@ -470,13 +494,37 @@ export interface TicketStore {
   /** A Ticket message by ID (a split's reply, to deliver on resume). */
   getMessage(messageId: string): Promise<DeskMessage | null>;
   /**
-   * Mark a follow-up step done, before the step sends anything, so it is
-   * never sent twice. Returns false when it was already marked.
+   * Record that a follow-up send (Kyle's reply to the client, or his
+   * confirming alert) is about to go out. Returns false when an attempt is
+   * already recorded or it was delivered, so it is never started twice.
    */
-  markTicketFollowUpStep(ticketId: string, step: TicketFollowUpStep): Promise<boolean>;
+  startTicketFollowUpSend(ticketId: string, send: TicketFollowUpSend): Promise<boolean>;
+  /**
+   * Record a started send's outcome: `sent` marks it delivered; `failed`
+   * clears the attempt, so it stays owed for the next resume.
+   */
+  settleTicketFollowUpSend(ticketId: string, send: TicketFollowUpSend, outcome: "sent" | "failed"): Promise<void>;
+  /** Close the follow-up: nothing is owed and nothing failed. */
+  markTicketFollowUpDone(ticketId: string): Promise<void>;
+  /**
+   * Save what triage found for a follow-up's Ticket, so a resumed follow-up
+   * still gives Kyle's alert its flags and the Notion task its summary.
+   */
+  saveTicketFollowUpTriage(ticketId: string, triage: FollowUpTriage): Promise<void>;
+  /**
+   * Ticket IDs of follow-ups that are not done, that nobody holds a live
+   * claim on, and that were made within `withinDays` (the daily sweep).
+   */
+  listUnfinishedTicketFollowUps(withinDays: number): Promise<string[]>;
 }
 
-export type TicketFollowUpStep = "reply_delivered" | "kyle_alerted" | "done";
+/** Triage's output a follow-up still needs: the Notion summary and the alert flags. */
+export interface FollowUpTriage {
+  summary: string | null;
+  flags: string[];
+}
+
+export type TicketFollowUpSend = "reply" | "kyle_alert";
 
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
@@ -487,8 +535,14 @@ export interface TicketFollowUp {
   replyMessageId: string | null;
   /** An assignment that newly saved the number: welcome it. */
   welcomePhone: string | null;
+  /** Kyle's reply: an attempt was started (`*_attempted_at`) / it was delivered. */
+  replyAttempted: boolean;
   replyDelivered: boolean;
+  /** Kyle's confirming alert for a split, likewise. */
+  kyleAlertAttempted: boolean;
   kyleAlerted: boolean;
+  /** Saved once triage ran, for a resume after it. */
+  triage: FollowUpTriage | null;
 }
 
 export type ClientTextAuthorization =
@@ -496,6 +550,10 @@ export type ClientTextAuthorization =
   | {
       status: "wrong_client" | "no_number" | "not_client_number" | "texting_off" | "opted_out";
     };
+
+export type ClientTextConfirmation =
+  | { status: "confirmed"; to: string }
+  | { status: "wrong_client" | "not_client_number" | "texting_off" | "opted_out" };
 
 export type AssignUnmatchedTextsOutcome =
   | { status: "assigned"; ticket: DeskTicket; savedContact: boolean }

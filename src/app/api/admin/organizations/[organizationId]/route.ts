@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { isBillingType } from "@/lib/crm";
+import { isRowId } from "@/lib/adminRouteInput";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 
 interface RouteParams {
@@ -19,6 +20,7 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
 
   try {
     const { organizationId } = await params;
+    if (!isRowId(organizationId)) return jsonError("Client not found.");
     const body = (await request.json()) as {
       billing_type?: string | null;
     };

@@ -4,6 +4,7 @@
 
 import * as Sentry from "@sentry/nextjs";
 import {
+  SERVER_TRACE_PROPAGATION_TARGETS,
   ignoreAllRequestBodies,
   sentryPrivacyIntegration,
   sentryPrivacyOptions,
@@ -21,6 +22,8 @@ Sentry.init({
   // strings or IPs are collected, and every error, span and breadcrumb is
   // scrubbed (src/lib/sentryScrub.ts). It also pins the trace lifecycle.
   ...sentryPrivacyOptions,
+  // No sentry-trace or baggage header on outgoing requests (Twilio, Notion, Resend).
+  tracePropagationTargets: SERVER_TRACE_PROPAGATION_TARGETS,
   integrations: [
     sentryPrivacyIntegration(),
     // Same as the Next.js SDK's default (incoming spans come from Next.js), plus

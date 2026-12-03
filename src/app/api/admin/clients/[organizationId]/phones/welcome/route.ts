@@ -4,6 +4,7 @@ import { isRowId, parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { normalizePhoneNumber } from "@/lib/contactPhones";
+import { errorSummary } from "@/lib/safeError";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import type { SendTextResult } from "@/lib/ticketDesk/desk";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
@@ -57,10 +58,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       message: resultMessages[result.status],
     });
   } catch (error) {
-    console.error(
-      "Welcome text resend error:",
-      error instanceof Error ? error.message : "unknown",
-    );
+    console.error("Welcome text resend error:", errorSummary(error));
     return jsonError("Unable to send the welcome text.", 500);
   }
 }

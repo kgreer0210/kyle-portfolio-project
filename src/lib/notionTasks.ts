@@ -90,6 +90,9 @@ interface NotionTasksOptions {
 }
 
 /** The Notion adapter, or a no-op one when sync is off (config null). */
+/** How long one Notion call may take before it counts as failed. */
+export const NOTION_REQUEST_TIMEOUT_MS = 20_000;
+
 export function createNotionTasks(
   config: NotionConfig | null,
   { fetchImpl = fetch, siteUrl = "" }: NotionTasksOptions = {},
@@ -116,6 +119,9 @@ export function createNotionTasks(
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
+      // Bounded far inside the 10-minute reset claim lease, so a holder's
+      // PATCH can't land after its claim was taken over.
+      signal: AbortSignal.timeout(NOTION_REQUEST_TIMEOUT_MS),
     });
     const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
     if (!response.ok) {

@@ -434,9 +434,9 @@ describe("ticket desk: a Notion sync between a client's reopen and its Notion re
     // Another reopen marks a new reset while an older reset finishes.
     store.notionTasks.set(ticket.id, { ...store.notionTasks.get(ticket.id)!, resetPending: "reset-newer" });
 
-    expect(await store.finishNotionTaskReset(ticket.id, stale)).toBe(false);
+    expect(await store.finishNotionTaskReset(ticket.id, stale)).toBe("stale");
     expect(store.notionTasks.get(ticket.id)?.resetPending).toBe("reset-newer");
-    expect(await store.finishNotionTaskReset(ticket.id, "reset-newer")).toBe(true);
+    expect(await store.finishNotionTaskReset(ticket.id, "reset-newer")).toBe("finished");
     expect(store.notionTasks.get(ticket.id)?.resetPending).toBeNull();
   });
 });
@@ -650,5 +650,55 @@ describe("ticket desk: a Notion reset is fenced on the task revision it read", (
     expect(result).toMatchObject({ reopened: 0, errors: 0 });
     expect(setStatus).not.toHaveBeenCalled();
     expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "To do", resetPending: null });
+  });
+});
+
+describe("ticket desk: a newer reopen never frees an older reset's live claim", () => {
+  it("a reset paused before its Notion PATCH can't set a later Done back to To do after a second reopen", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await closedInAdminAndNotion();
+    // The first reopen's reset claims its token, then its Notion call stalls.
+    const setStatus = notion.setTaskStatus.bind(notion);
+    let entered!: () => void;
+    const paused = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    notion.setTaskStatus = async (id, status) => {
+      calls += 1;
+      if (calls === 1) {
+        entered();
+        await gate;
+      }
+      return setStatus(id, status);
+    };
+
+    const firstReopen = desk.recordClientReply(clientReply(ticket.id));
+    await paused;
+
+    // Meanwhile: Kyle closes the Ticket in the admin again, the client
+    // reopens it a second time, Kyle finishes the work in Notion, and the
+    // poll runs. Nobody else may reset or finish while the first claim lives.
+    await desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: "admin-1" });
+    await desk.recordClientReply({ ...clientReply(ticket.id), body: "Still broken." });
+    notion.setStatusInNotion(taskId, "Done");
+    await desk.syncNotionTasks();
+    expect(calls).toBe(1);
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+
+    // The stalled PATCH lands, then the holder resets once more for the
+    // second reopen, and the marker clears.
+    release();
+    await firstReopen;
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "To do", resetPending: null });
+
+    // Kyle's Done now finishes the Ticket, and nothing sets it back.
+    notion.setStatusInNotion(taskId, "Done");
+    await desk.syncNotionTasks();
+    await desk.syncNotionTasks();
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
+    // Kyle's two admin Dones and the final Notion Done.
+    expect(mailer.sentOf("done")).toHaveLength(3);
   });
 });

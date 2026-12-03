@@ -75,6 +75,10 @@ migrations with:
 supabase db push
 ```
 
+Some unapplied migrations are dated before the already-applied
+`20261202160000_sms_consents.sql`, so the next push needs
+`supabase db push --include-all` (check `supabase migration list` first).
+
 Do not edit a migration that has already been applied. Add a later migration
 for schema changes.
 
@@ -87,11 +91,13 @@ table and `sms_is_opted_out` function). Apply it **before** this form
 deploys: without it, every `/sms` submission returns an error and nothing is
 stored.
 
-Sentry is configured in `sentry.server.config.ts` and `sentry.edge.config.ts`.
-Both scrub `/api/sms-consent`, the `/sms` page, the Twilio inbound webhook,
-the Android share target and the quick-add screen (see
-`src/lib/sentryScrub.ts`) so mobile numbers, names, opt-in choices and
-client texts never reach Sentry, as `/privacy` promises. The no-JavaScript `/sms` form redirects
+Sentry is configured in `sentry.server.config.ts`, `sentry.edge.config.ts`
+and `src/instrumentation-client.ts`, all default-deny through
+`src/lib/sentryScrub.ts`: no bodies, headers, cookies, query strings or IPs
+are collected, and phone numbers and shared texts are scrubbed everywhere, so
+they never reach Sentry, as `/privacy` promises. The browser sends events
+through our own `/monitoring` route, which forwards only the envelope (no
+visitor IP or headers). The no-JavaScript `/sms` form redirects
 to a plain `/sms` with a one-time notice cookie, never a `?status=` query.
 
 ## Application areas

@@ -25,6 +25,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const formData = await request.formData();
     const body = String(formData.get("body") || "").trim();
     const requestedVisibility = String(formData.get("visibility") || "public");
+    // Never guess: an unknown value (a typo, "Internal", "private") would
+    // otherwise post a note as public and text or email it to the client.
+    if (requestedVisibility !== "public" && requestedVisibility !== "internal") {
+      return jsonError("Visibility must be public or internal.");
+    }
     const files = formData
       .getAll("attachments")
       .filter((entry): entry is File => entry instanceof File && entry.size > 0);
@@ -72,7 +77,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const result = isAdmin
       ? await desk.recordKyleReply({
           ...reply,
-          visibility: requestedVisibility === "internal" ? "internal" : "public",
+          visibility: requestedVisibility,
         })
       : await desk.recordClientReply(reply);
 

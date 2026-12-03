@@ -1,4 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { normalizeEmail, pickUniqueSlug, slugify } from "@/lib/crm";
@@ -10,6 +12,17 @@ import {
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { welcomeContactNumbers } from "@/lib/ticketDesk/production";
 import { errorSummary } from "@/lib/safeError";
+
+const optionalText = z.string().nullish().transform((value) => value ?? undefined);
+
+const createClientBody = z.object({
+  organizationName: optionalText,
+  primaryContactName: optionalText,
+  primaryContactEmail: optionalText,
+  websiteUrl: optionalText,
+  notes: optionalText,
+  contactPhones: z.unknown().optional(),
+});
 
 function isValidEmail(email: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -29,16 +42,11 @@ export async function POST(request: NextRequest) {
     return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
   }
 
-  try {
-    const body = (await request.json()) as {
-      organizationName?: string;
-      primaryContactName?: string;
-      primaryContactEmail?: string;
-      websiteUrl?: string;
-      notes?: string;
-      contactPhones?: unknown;
-    };
+  // Malformed JSON, or anything but an object of strings, is a 400.
+  const body = await parseJsonBody(request, createClientBody);
+  if (!body) return jsonError("Send the client's details as JSON.");
 
+  try {
     const organizationName = body.organizationName?.trim() || "";
     const primaryContactName = body.primaryContactName?.trim() || "";
     const primaryContactEmail = normalizeEmail(body.primaryContactEmail || "");

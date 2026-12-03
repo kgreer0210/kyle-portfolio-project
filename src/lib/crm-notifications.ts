@@ -5,7 +5,7 @@ import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
 import { dedupeEmails } from "@/lib/emailAddresses";
-import { errorSummary } from "@/lib/safeError";
+import { errorSummary, SafeOperationError } from "@/lib/safeError";
 import type { ClientEmailRecipients, EmailAudience } from "@/lib/ticketDesk/ports";
 
 /**
@@ -88,6 +88,12 @@ async function sendEmail(args: {
   text: string;
   replyTo?: string;
   idempotencyKey?: string;
+  /**
+   * Throw a content-free SafeOperationError when Resend refuses the send
+   * (not when email is simply unconfigured), so a caller that must know
+   * the email went out (the ticket desk's follow-ups) can retry it.
+   */
+  throwOnFailure?: boolean;
 }): Promise<boolean> {
   const resend = getResendClient();
 
@@ -121,6 +127,13 @@ async function sendEmail(args: {
       ...(code ? { code } : {}),
       ...(typeof error.statusCode === "number" ? { status: error.statusCode } : {}),
     });
+    if (args.throwOnFailure) {
+      throw new SafeOperationError(
+        args.operation,
+        code,
+        typeof error.statusCode === "number" ? error.statusCode : undefined,
+      );
+    }
     return false;
   }
 
@@ -215,6 +228,7 @@ export async function sendTicketReplyEmail(args: {
   if (args.audience === "direct") {
     await sendEmail({
       operation: "ticket_reply",
+    throwOnFailure: true,
       to: args.to,
       subject,
       html: `
@@ -230,6 +244,7 @@ export async function sendTicketReplyEmail(args: {
   const portalUrl = getPortalTicketUrl(args.ticketId);
   await sendEmail({
     operation: "ticket_reply",
+    throwOnFailure: true,
     to: args.to,
     replyTo: getTicketReplyTo(args.ticketId),
     subject,
@@ -292,6 +307,7 @@ export async function sendTicketDoneEmail(args: {
     // No portal account: no reply address, no portal link.
     await sendEmail({
       operation: "ticket_done",
+    throwOnFailure: true,
       to: args.to,
       subject: toEmailSubject(`Done: ${args.title}`),
       html: `
@@ -311,6 +327,7 @@ export async function sendTicketDoneEmail(args: {
 
   await sendEmail({
     operation: "ticket_done",
+    throwOnFailure: true,
     to: args.to,
     replyTo,
     subject: toEmailSubject(`Done: ${args.title}`),

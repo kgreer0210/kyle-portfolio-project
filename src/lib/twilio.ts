@@ -93,6 +93,9 @@ function safeTwilioCode(code: unknown): string | undefined {
  * Business number (which must be in its Sender Pool) when live; otherwise,
  * or when any of those settings is missing, logs and sends nothing.
  */
+/** How long a send may take before it counts as failed. */
+export const TWILIO_SEND_TIMEOUT_MS = 20_000;
+
 export function createTwilioSmsGateway(
   config: TwilioConfig | null,
   fetchImpl: typeof fetch = fetch,
@@ -130,6 +133,9 @@ export function createTwilioSmsGateway(
             To: to,
             Body: body,
           }),
+          // Bounded well inside the 60-second reservation a client text
+          // holds while it is sent (desk_confirm_client_text).
+          signal: AbortSignal.timeout(TWILIO_SEND_TIMEOUT_MS),
         },
       );
       if (!response.ok) {

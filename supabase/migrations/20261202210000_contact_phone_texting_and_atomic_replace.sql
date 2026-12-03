@@ -22,6 +22,18 @@
 -- off or a STOP lands wholly before (the text isn't authorized and the
 -- client is emailed) or after (the text was authorized while the number
 -- was that client's).
+--
+-- Right before the Twilio call the desk re-checks the same things under the
+-- same locks (desk_confirm_client_text), so a change that landed after the
+-- authorization still stops the text, and the row becomes a short
+-- reservation (outcome 'sending', sending_at). Until the desk records the
+-- result, or for at most 60 seconds (far longer than the Twilio call's
+-- timeout), replace_contact_phones refuses with 55006 (object_in_use) to
+-- remove that number from the client or turn its texting off, and the
+-- admin saves again a moment later. A database lock can't be held across
+-- the Twilio call, so this is what covers the gap between the re-check and
+-- the send. A STOP isn't refused (it must always be recorded); Twilio
+-- Advanced Opt-Out blocks sends to a number once it has processed its STOP.
 
 alter table public.contact_phone_numbers
   add column if not exists texting_enabled boolean not null default true;
@@ -55,6 +67,29 @@ begin
   perform pg_advisory_xact_lock(
     hashtextextended('contact_phone_numbers:' || p_organization_id::text, 0)
   );
+
+  -- A text to one of this client's numbers is being sent right now (its
+  -- reservation, set by desk_confirm_client_text under the number's lock,
+  -- which this save holds): don't remove the number or turn its texting
+  -- off under it. The admin saves again in a moment.
+  if exists (
+    select 1
+    from public.contact_phone_numbers c
+    join public.outbound_client_texts o
+      on o.to_number = c.phone_e164
+     and o.organization_id = p_organization_id
+     and o.outcome = 'sending'
+     and o.sending_at >= now() - interval '60 seconds'
+    where c.organization_id = p_organization_id
+      and not exists (
+        select 1
+        from jsonb_to_recordset(p_numbers) as w(phone_e164 text, texting_enabled boolean)
+        where w.phone_e164 = c.phone_e164
+          and coalesce(w.texting_enabled, true)
+      )
+  ) then
+    raise exception 'a text to this number is being sent' using errcode = '55006';
+  end if;
 
   -- Numbers to welcome: new ones with texting on, and saved ones whose
   -- texting was just turned on (the desk sends each number's welcome once).
@@ -115,8 +150,15 @@ create table if not exists public.outbound_client_texts (
   to_number text not null check (to_number ~ '^\+[1-9][0-9]{7,14}$'),
   kind text not null check (kind in ('reply', 'done')),
   authorized_at timestamptz not null,
-  -- Set after the send: 'sent' with Twilio's SID, or 'not_sent'.
-  outcome text not null default 'authorized' check (outcome in ('authorized', 'sent', 'not_sent')),
+  -- 'authorized', then 'sending' once re-checked right before the send
+  -- (desk_confirm_client_text; 'revoked' if that re-check failed), then
+  -- 'sent' with Twilio's SID, or 'not_sent'.
+  outcome text not null default 'authorized'
+    check (outcome in ('authorized', 'sending', 'revoked', 'sent', 'not_sent')),
+  -- The reservation: while outcome is 'sending' and this is under 60
+  -- seconds old, replace_contact_phones won't remove the number or turn its
+  -- texting off.
+  sending_at timestamptz,
   provider_message_id text,
   created_at timestamptz not null default timezone('utc', now())
 );
@@ -208,6 +250,81 @@ revoke execute on function public.desk_authorize_client_text(uuid, uuid, text, t
   from public, anon, authenticated;
 grant execute on function public.desk_authorize_client_text(uuid, uuid, text, timestamptz)
   to service_role;
+
+-- Re-check an authorized text right before the Twilio call, under the same
+-- per-number advisory lock and row lock: the Ticket is still the expected
+-- client's, the number is still saved to that client with texting on, and
+-- it hasn't texted STOP. out_status is 'confirmed' (the row is now the
+-- 'sending' reservation; send to out_to_number), or why not: 'wrong_client'
+-- (unknown or already-used authorization, or the Ticket isn't that
+-- client's), 'not_client_number', 'texting_off', 'opted_out'. Anything but
+-- 'confirmed' marks the row 'revoked', and the desk emails instead.
+create or replace function public.desk_confirm_client_text(
+  p_outbound_id uuid,
+  p_organization_id uuid
+)
+returns table (out_status text, out_to_number text)
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_row public.outbound_client_texts%rowtype;
+  v_owner uuid;
+  v_texting boolean;
+  v_status text;
+begin
+  select o.* into v_row
+  from public.outbound_client_texts o
+  where o.id = p_outbound_id;
+  if not found or v_row.organization_id <> p_organization_id then
+    return query select 'wrong_client'::text, null::text;
+    return;
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || v_row.to_number, 0));
+
+  -- Locked and read again under the number's lock: one confirmation per row.
+  select o.* into v_row
+  from public.outbound_client_texts o
+  where o.id = p_outbound_id
+  for update;
+  if v_row.outcome <> 'authorized' then
+    return query select 'wrong_client'::text, null::text;
+    return;
+  end if;
+
+  select c.organization_id, c.texting_enabled into v_owner, v_texting
+  from public.contact_phone_numbers c
+  where c.phone_e164 = v_row.to_number
+  for update;
+  if not exists (
+    select 1 from public.tickets t
+    where t.id = v_row.ticket_id and t.organization_id = p_organization_id
+  ) then
+    v_status := 'wrong_client';
+  elsif v_owner is null or v_owner <> p_organization_id then
+    v_status := 'not_client_number';
+  elsif not v_texting then
+    v_status := 'texting_off';
+  elsif public.sms_is_opted_out(v_row.to_number) then
+    v_status := 'opted_out';
+  else
+    v_status := 'confirmed';
+  end if;
+
+  update public.outbound_client_texts o
+  set outcome = case when v_status = 'confirmed' then 'sending' else 'revoked' end,
+      sending_at = case when v_status = 'confirmed' then now() else null end
+  where o.id = p_outbound_id;
+
+  return query select v_status, case when v_status = 'confirmed' then v_row.to_number end;
+end;
+$$;
+
+revoke execute on function public.desk_confirm_client_text(uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.desk_confirm_client_text(uuid, uuid) to service_role;
 
 -- The server-side service-role client reads and writes these tables. Grant
 -- it explicitly: new tables don't get default grants on every project.

@@ -4,7 +4,11 @@
 // https://docs.sentry.io/platforms/javascript/guides/nextjs/
 
 import * as Sentry from "@sentry/nextjs";
-import { sentryPrivacyIntegration, sentryPrivacyOptions } from "./src/lib/sentryScrub";
+import {
+  SERVER_TRACE_PROPAGATION_TARGETS,
+  sentryPrivacyIntegration,
+  sentryPrivacyOptions,
+} from "./src/lib/sentryScrub";
 
 Sentry.init({
   dsn: "https://804ea492e710ed79b0f8f1bc6990f0e2@o4507206586597376.ingest.us.sentry.io/4511780019372032",
@@ -15,5 +19,7 @@ Sentry.init({
   // Default-deny on every route, as on the server: middleware sees the
   // request (cookies, ?share=, headers) of every page (src/lib/sentryScrub.ts).
   ...sentryPrivacyOptions,
+  // No sentry-trace or baggage header on outgoing requests (Twilio, Notion, Resend).
+  tracePropagationTargets: SERVER_TRACE_PROPAGATION_TARGETS,
   integrations: [sentryPrivacyIntegration()],
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createSupabaseTicketStore } from "@/lib/ticketDesk/production";
+import { createSupabaseTicketStore, welcomeContactNumbers } from "@/lib/ticketDesk/production";
 
 type StoreClient = Parameters<typeof createSupabaseTicketStore>[0];
 
@@ -51,6 +51,7 @@ describe("Supabase ticket store: openTextTicket", () => {
       organizationId: ticketRow.organization_id,
       title: "Synthetic title",
       description: "Synthetic description",
+      joinSince: "2026-11-29T15:00:00.000Z",
     });
 
     expect(result).toEqual({
@@ -63,7 +64,10 @@ describe("Supabase ticket store: openTextTicket", () => {
         revision: ticketRow.updated_at,
       }),
     });
-    expect(rpc).toHaveBeenCalledWith("desk_open_text_ticket", expect.any(Object));
+    expect(rpc).toHaveBeenCalledWith(
+      "desk_open_text_ticket",
+      expect.objectContaining({ p_join_since: "2026-11-29T15:00:00.000Z" }),
+    );
     expect(from).not.toHaveBeenCalled();
   });
 
@@ -74,8 +78,22 @@ describe("Supabase ticket store: openTextTicket", () => {
       organizationId: ticketRow.organization_id,
       title: "t",
       description: "d",
+      joinSince: "2026-11-29T15:00:00.000Z",
     });
     expect(result).toEqual({ status });
+  });
+
+  it("maps join to the Ticket the re-check found, with no separate read", async () => {
+    const { store, from } = storeWith({ data: [{ out_status: "join", out_ticket: ticketRow }], error: null });
+    const result = await store.openTextTicket({
+      claim,
+      organizationId: ticketRow.organization_id,
+      title: "t",
+      description: "d",
+      joinSince: "2026-11-29T15:00:00.000Z",
+    });
+    expect(result).toEqual({ status: "join", ticket: expect.objectContaining({ id: ticketRow.id, number: 42 }) });
+    expect(from).not.toHaveBeenCalled();
   });
 });
 
@@ -209,4 +227,30 @@ describe("Supabase ticket store: authorizeClientText", () => {
       expect(result).toEqual({ status });
     },
   );
+});
+
+describe("welcomeContactNumbers", () => {
+  it("keeps welcoming the other numbers when one throws, logging no number", async () => {
+    const phones = ["+14785550101", "+14785550102", "+14785550103"];
+    const tried: string[] = [];
+    const logged: unknown[][] = [];
+    const error = vi.spyOn(console, "error").mockImplementation((...args) => {
+      logged.push(args);
+    });
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const desk = {
+      async welcomeContactNumber(phone: string) {
+        tried.push(phone);
+        if (phone === phones[0]) throw new Error(`Twilio rejected ${phone}`);
+        return { status: "sent" as const };
+      },
+    };
+
+    await welcomeContactNumbers(phones, () => desk);
+
+    expect(tried).toEqual(phones);
+    expect(logged).toHaveLength(1);
+    expect(JSON.stringify(logged)).not.toContain("4785550101");
+    error.mockRestore();
+  });
 });

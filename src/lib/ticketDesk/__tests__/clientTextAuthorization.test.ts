@@ -159,3 +159,88 @@ describe("ticket desk: a client text is authorized for the expected client in on
     ]);
   });
 });
+
+describe("ticket desk: a client text is re-checked right before the send", () => {
+  /** Runs `change` right after the first authorization returns, before the send. */
+  function afterAuthorization(world: ReturnType<typeof setup>, change: () => void) {
+    const authorize = world.store.authorizeClientText.bind(world.store);
+    world.store.authorizeClientText = async (input) => {
+      const result = await authorize(input);
+      change();
+      return result;
+    };
+  }
+
+  const changes = {
+    "moved to another client": (world: ReturnType<typeof setup>) => {
+      const phone = world.store.contactPhones.find((entry) => entry.phoneE164 === janePhone)!;
+      phone.organizationId = "org-2";
+    },
+    "removed": (world: ReturnType<typeof setup>) => world.store.removeContactPhone(janePhone),
+    "set to texting off": (world: ReturnType<typeof setup>) => {
+      world.store.contactPhones.find((entry) => entry.phoneE164 === janePhone)!.textingEnabled = false;
+    },
+    "opted out": (world: ReturnType<typeof setup>) => {
+      world.store.smsConsents.push({
+        phoneE164: janePhone,
+        occurredAt: "2026-12-02T15:00:00.000Z",
+        consent: false,
+        keyword: "STOP",
+      });
+    },
+  };
+
+  for (const [label, change] of Object.entries(changes)) {
+    it(`emails Kyle's reply when the number is ${label} between the authorization and the send`, async () => {
+      const world = setup();
+      const ticket = await textTicket(world);
+      afterAuthorization(world, () => change(world));
+      vi.spyOn(console, "info").mockImplementation(() => {});
+
+      await world.desk.recordKyleReply({
+        ticketId: ticket.id,
+        author: kyle,
+        body: "On it.",
+        channel: "portal",
+        visibility: "public",
+      });
+
+      expect(world.sms.sent).toEqual([]);
+      expect(world.mailer.sentOf("reply")).toEqual([
+        expect.objectContaining({ to: ["jane@acme.example"], body: "On it." }),
+      ]);
+      expect(world.store.outboundTexts).toEqual([expect.objectContaining({ outcome: "revoked" })]);
+    });
+  }
+
+  it("emails the Done notice when the number moves between the authorization and the send", async () => {
+    const world = setup();
+    const ticket = await textTicket(world);
+    afterAuthorization(world, () => changes["moved to another client"](world));
+    vi.spyOn(console, "info").mockImplementation(() => {});
+
+    await world.desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: kyle.id });
+
+    expect(world.sms.sent).toEqual([]);
+    expect(world.mailer.sentOf("done")).toEqual([expect.objectContaining({ to: ["jane@acme.example"] })]);
+    expect(world.mailer.sent.flatMap((email) => email.to)).not.toContain("ops@globex.example");
+  });
+
+  it("emails when the re-check itself fails", async () => {
+    const world = setup();
+    const ticket = await textTicket(world);
+    vi.spyOn(world.store, "confirmClientText").mockRejectedValueOnce(new Error("db blip"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await world.desk.recordKyleReply({
+      ticketId: ticket.id,
+      author: kyle,
+      body: "On it.",
+      channel: "portal",
+      visibility: "public",
+    });
+
+    expect(world.sms.sent).toEqual([]);
+    expect(world.mailer.sentOf("reply")).toHaveLength(1);
+  });
+});

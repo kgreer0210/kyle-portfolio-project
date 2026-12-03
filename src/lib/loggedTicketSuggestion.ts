@@ -7,6 +7,7 @@
 import { generateText, Output } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
+import { isRowId } from "@/lib/adminRouteInput";
 
 export const ticketTitleMaxLength = 200;
 const fallbackTitleLength = 80;
@@ -181,7 +182,8 @@ export function parseLoggedTicketInput(
   const title = read("title");
   const sharedText = read("sharedText");
 
-  if (!organizationId) return { ok: false, error: "Choose the client." };
+  // A row ID or nothing: a malformed one is a 400, never a failed query.
+  if (!isRowId(organizationId)) return { ok: false, error: "Choose the client." };
   if (!title) return { ok: false, error: "Add a title." };
   if (!sharedText) return { ok: false, error: "Add the client's text." };
   if (title.length > ticketTitleMaxLength) {

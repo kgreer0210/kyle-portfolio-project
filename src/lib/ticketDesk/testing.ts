@@ -96,18 +96,10 @@ export interface InMemoryTicketStore extends TicketStore {
     to: string;
     kind: "reply" | "done";
     providerMessageId: string | null;
-    outcome: "authorized" | "sent" | "not_sent";
+    outcome: "authorized" | "sending" | "revoked" | "sent" | "not_sent";
   }>;
   /** Each new Ticket's follow-up (`ticket_follow_ups`), by Ticket ID. */
-  readonly followUps: Map<
-    string,
-    Omit<TicketFollowUp, "replyDelivered" | "kyleAlerted"> & {
-      claimed: boolean;
-      replyDelivered: boolean;
-      kyleAlerted: boolean;
-      done: boolean;
-    }
-  >;
+  readonly followUps: Map<string, TicketFollowUp & { claimed: boolean; done: boolean }>;
   /** Let every live follow-up claim's lease run out (a crashed request). */
   expireFollowUpClaims(): void;
   /** Seed a keyword row in `sms_consents`, as an earlier STOP or START would. */
@@ -135,6 +127,12 @@ export interface InMemoryTicketStore extends TicketStore {
   messagesFor(ticketId: string): DeskMessage[];
 }
 
+/** A follow-up send's attempt and delivery flags (`*_attempted_at`, `*_delivered_at`). */
+const followUpSendKeys = {
+  reply: ["replyAttempted", "replyDelivered"],
+  kyle_alert: ["kyleAlertAttempted", "kyleAlerted"],
+} as const;
+
 export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
   const contactPhones: FakeContactPhone[] = [];
@@ -160,15 +158,24 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   let resetSeq = 0;
   // Tickets whose Notion reset is claimed (reset_claimed_at within the lease).
   const claimedResets = new Set<string>();
+  // Tickets reopened again while their reset was claimed (reset_requested_again).
+  const resetRequestedAgain = new Set<string>();
 
   /**
    * A Done Ticket was reopened: in the same fake transaction, mark its
    * Notion task's reset as pending, as the reopen functions do.
    */
   function markNotionResetPending(ticketId: string) {
+    // Like desk_mark_notion_task_reset: a live claim keeps its token and
+    // the reset is asked for again when its holder finishes.
+    if (claimedResets.has(ticketId) && notionTasks.get(ticketId)?.resetPending) {
+      resetRequestedAgain.add(ticketId);
+      return;
+    }
     writeTask(ticketId, { resetPending: `reset-${(resetSeq += 1)}` });
     // A new reopen starts unclaimed (reset_claimed_at = null).
     claimedResets.delete(ticketId);
+    resetRequestedAgain.delete(ticketId);
   }
 
   /**
@@ -181,6 +188,13 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     const next = { ...task, ...patch };
     const changed = next.status !== task.status || next.resetPending !== task.resetPending;
     notionTasks.set(ticketId, { ...next, revision: changed ? task.revision + 1 : task.revision });
+  }
+
+  /** The client's most recently active Ticket. */
+  function latestTicketOf(organizationId: string): DeskTicket | undefined {
+    return [...tickets.values()]
+      .filter((ticket) => ticket.organizationId === organizationId)
+      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
   }
 
   /** The number that last texted about a Ticket (latest received; ties: recorded last). */
@@ -455,18 +469,19 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async findLatestTicket(organizationId) {
-      const latest = [...tickets.values()]
-        .filter((ticket) => ticket.organizationId === organizationId)
-        .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+      const latest = latestTicketOf(organizationId);
       return latest ? { ...latest } : null;
     },
 
-    async openTextTicket({ claim, organizationId, title, description }) {
+    async openTextTicket({ claim, organizationId, title, description, joinSince }) {
       // One transaction, like desk_open_text_ticket: all or nothing.
       if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
         return { status: "duplicate" as const };
       }
       if (!numberSavedTo(claim.fromNumber, organizationId)) return { status: "rerouted" as const };
+      // The join decision, re-made under the client's intake lock.
+      const latest = latestTicketOf(organizationId);
+      if (latest && latest.lastActivityAt >= joinSince) return { status: "join" as const, ticket: { ...latest } };
       if (!claimInTransaction(claim, true)) return { status: "duplicate" as const };
       const ticket = insertTicket({
         organizationId,
@@ -553,6 +568,28 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return { status: "authorized", to, outboundId };
     },
 
+    async confirmClientText({ outboundId, organizationId }) {
+      // Like desk_confirm_client_text: the same checks, under the number's
+      // lock, right before the send; the row becomes the reservation.
+      const entry = outboundTexts.find((text) => text.id === outboundId);
+      if (!entry || entry.organizationId !== organizationId || entry.outcome !== "authorized") {
+        return { status: "wrong_client" };
+      }
+      const phone = contactPhones.find((candidate) => candidate.phoneE164 === entry.to);
+      const status =
+        tickets.get(entry.ticketId)?.organizationId !== organizationId
+          ? "wrong_client"
+          : !phone || phone.organizationId !== organizationId
+            ? "not_client_number"
+            : phone.textingEnabled === false
+              ? "texting_off"
+              : optedOutNow(entry.to)
+                ? "opted_out"
+                : "confirmed";
+      entry.outcome = status === "confirmed" ? "sending" : "revoked";
+      return status === "confirmed" ? { status, to: entry.to } : { status };
+    },
+
     async recordClientTextResult(outboundId, providerMessageId) {
       const entry = outboundTexts.find((text) => text.id === outboundId);
       if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
@@ -568,24 +605,44 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       const entry = followUps.get(ticketId);
       if (!entry || entry.done || entry.claimed) return null;
       entry.claimed = true;
-      return {
-        ticketId: entry.ticketId,
-        kind: entry.kind,
-        splitFromTicketId: entry.splitFromTicketId,
-        replyMessageId: entry.replyMessageId,
-        welcomePhone: entry.welcomePhone,
-        replyDelivered: entry.replyDelivered,
-        kyleAlerted: entry.kyleAlerted,
+      const followUp: TicketFollowUp & { claimed?: boolean; done?: boolean } = {
+        ...entry,
+        triage: entry.triage ? { ...entry.triage, flags: [...entry.triage.flags] } : null,
       };
+      delete followUp.claimed;
+      delete followUp.done;
+      return followUp;
     },
 
-    async markTicketFollowUpStep(ticketId, step) {
+    async saveTicketFollowUpTriage(ticketId, triage) {
+      const entry = followUps.get(ticketId);
+      if (entry) entry.triage = { ...triage, flags: [...triage.flags] };
+    },
+
+    async listUnfinishedTicketFollowUps() {
+      return [...followUps.values()].filter((entry) => !entry.done && !entry.claimed).map((entry) => entry.ticketId);
+    },
+
+    async startTicketFollowUpSend(ticketId, send) {
       const entry = followUps.get(ticketId);
       if (!entry) return false;
-      const key = step === "reply_delivered" ? "replyDelivered" : step === "kyle_alerted" ? "kyleAlerted" : "done";
-      if (entry[key]) return false;
-      entry[key] = true;
+      const [attempted, delivered] = followUpSendKeys[send];
+      if (entry[attempted] || entry[delivered]) return false;
+      entry[attempted] = true;
       return true;
+    },
+
+    async settleTicketFollowUpSend(ticketId, send, outcome) {
+      const entry = followUps.get(ticketId);
+      const [attempted, delivered] = followUpSendKeys[send];
+      if (!entry || entry[delivered]) return;
+      if (outcome === "sent") entry[delivered] = true;
+      else entry[attempted] = false;
+    },
+
+    async markTicketFollowUpDone(ticketId) {
+      const entry = followUps.get(ticketId);
+      if (entry) entry.done = true;
     },
 
     async getMessage(messageId) {
@@ -650,19 +707,27 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       const token = `reset-${(resetSeq += 1)}`;
       writeTask(ticketId, { resetPending: token });
       claimedResets.add(ticketId);
+      resetRequestedAgain.delete(ticketId);
       return token;
     },
 
     async finishNotionTaskReset(ticketId, token) {
       const task = notionTasks.get(ticketId);
-      if (!task || task.resetPending !== token) return false;
-      writeTask(ticketId, { status: "To do", resetPending: null });
+      if (!task || task.resetPending !== token) return "stale";
       claimedResets.delete(ticketId);
-      return true;
+      if (resetRequestedAgain.delete(ticketId)) {
+        writeTask(ticketId, { status: "To do", resetPending: `reset-${(resetSeq += 1)}` });
+        return "again";
+      }
+      writeTask(ticketId, { status: "To do", resetPending: null });
+      return "finished";
     },
 
     async releaseNotionTaskReset(ticketId, token) {
-      if (notionTasks.get(ticketId)?.resetPending === token) claimedResets.delete(ticketId);
+      if (notionTasks.get(ticketId)?.resetPending === token) {
+        claimedResets.delete(ticketId);
+        resetRequestedAgain.delete(ticketId);
+      }
     },
 
     expireNotionResetClaims() {
@@ -793,9 +858,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         replyMessageId: replyMessage?.id ?? null,
         welcomePhone: null,
         claimed: false,
+        replyAttempted: false,
         replyDelivered: false,
+        kyleAlertAttempted: false,
         kyleAlerted: false,
         done: false,
+        triage: null,
       });
       maybeLoseResponse();
       return { ticket: { ...tickets.get(ticket.id)! }, replyMessageId: replyMessage?.id ?? null };
@@ -955,9 +1023,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         replyMessageId: null,
         welcomePhone: owner ? null : clicked.fromNumber,
         claimed: false,
+        replyAttempted: false,
         replyDelivered: false,
+        kyleAlertAttempted: false,
         kyleAlerted: false,
         done: false,
+        triage: null,
       });
       maybeLoseResponse();
       return { status: "assigned", ticket: { ...tickets.get(ticket.id)! }, savedContact: !owner };
@@ -968,23 +1039,28 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
 export interface RecordingMailer extends Mailer {
   readonly sent: DeskEmail[];
+  /** Make every send fail, as Resend erroring would. */
+  failing: boolean;
   /** Emails of one kind. */
   sentOf(kind: DeskEmail["kind"]): DeskEmail[];
 }
 
 export function createRecordingMailer(): RecordingMailer {
   const sent: DeskEmail[] = [];
-  return {
+  const fake: RecordingMailer = {
     sent,
+    failing: false,
     async send(email) {
       // Mirrors the Resend adapter: an email with nobody to send to is dropped.
       if (email.to.length === 0) return;
+      if (fake.failing) throw new Error("Resend is down");
       sent.push(email);
     },
     sentOf(kind) {
       return sent.filter((email) => email.kind === kind);
     },
   };
+  return fake;
 }
 
 export interface RecordingSmsGateway extends SmsGateway {

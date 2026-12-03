@@ -474,3 +474,47 @@ describe("ticket desk: a number removed or moved while its text is routed", () =
     expect(world.store.inboundTexts).toEqual([]);
   });
 });
+
+describe("ticket desk: two texts arriving together open one Ticket", () => {
+  /**
+   * Text A reads the client's latest Ticket (none recent), then, before it
+   * writes, text B is routed all the way through. A then decides from its
+   * stale read.
+   */
+  async function race(secondFrom: string) {
+    const world = setup();
+    world.store.addContactPhone({ organizationId: "org-1", contactName: "Sam", phoneE164: "+14785550102" });
+    const read = world.store.findLatestTicket.bind(world.store);
+    let interleaved = false;
+    world.store.findLatestTicket = async (organizationId) => {
+      const latest = await read(organizationId);
+      if (!interleaved) {
+        interleaved = true;
+        const second = await world.desk.receiveClientText(text("Also the footer link is dead", { from: secondFrom }));
+        expect(second.status).toBe("opened");
+      }
+      return latest;
+    };
+
+    const first = await world.desk.receiveClientText(text("The contact form is broken"));
+    return { world, first };
+  }
+
+  for (const [label, from] of [
+    ["the same number", janePhone],
+    ["another of the client's numbers", "+14785550102"],
+  ] as const) {
+    it(`joins the Ticket the other text opened, from ${label}`, async () => {
+      const { world, first } = await race(from);
+
+      const tickets = [...world.store.tickets.values()];
+      expect(tickets).toHaveLength(1);
+      expect(first).toMatchObject({ status: "joined", ticket: { id: tickets[0].id } });
+      expect(world.store.messagesFor(tickets[0].id).map((message) => message.body)).toContain(
+        "The contact form is broken",
+      );
+      // One acknowledgement, for the one Ticket.
+      expect(world.sms.sent.filter((message) => message.body === TEXT_ACKNOWLEDGEMENT)).toHaveLength(1);
+    });
+  }
+});

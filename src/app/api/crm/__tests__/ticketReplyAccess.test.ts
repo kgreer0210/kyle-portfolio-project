@@ -39,9 +39,10 @@ const OWN = "6f1c2a52-6a52-4d0c-9a5e-3c4c7f9b2d11";
 const OTHER = "0d9b0c55-3b7f-4a8e-8d9a-1b2c3d4e5f60";
 const MISSING = "11111111-2222-4333-8444-555555555555";
 
-function reply(ticketId: string) {
+function reply(ticketId: string, visibility?: string) {
   const form = new FormData();
   form.set("body", "Any update?");
+  if (visibility !== undefined) form.set("visibility", visibility);
   return POST(
     new NextRequest(`http://localhost/api/crm/tickets/${ticketId}/messages`, { method: "POST", body: form }),
     { params: Promise.resolve({ ticketId }) },
@@ -81,6 +82,18 @@ describe("portal ticket replies", () => {
     world.membership = null;
     expect((await reply(OWN)).status).toBe(404);
     expect(world.replies).toEqual([]);
+  });
+
+  it("refuses an unknown visibility instead of posting it as public", async () => {
+    world.role = "admin";
+    world.membership = null;
+    for (const value of ["Internal", "private", "internal "]) {
+      const response = await reply(OWN, value);
+      expect(response.status).toBe(400);
+    }
+    expect(world.replies).toEqual([]);
+    expect((await reply(OWN, "internal")).status).toBe(201);
+    expect((await reply(OWN, "public")).status).toBe(201);
   });
 
   it("lets Kyle reply on any Ticket", async () => {

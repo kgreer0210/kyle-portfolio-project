@@ -150,12 +150,13 @@ describe("suggestLoggedTicket", () => {
 });
 
 describe("parseLoggedTicketInput", () => {
-  const valid = { organizationId: "org-acme", title: " Swap the hero photo ", sharedText: ` ${text} ` };
+  const ORG = "6f1c2a52-6a52-4d0c-9a5e-3c4c7f9b2d11";
+  const valid = { organizationId: ORG, title: " Swap the hero photo ", sharedText: ` ${text} ` };
 
   it("accepts a client, title and shared text, trimmed", () => {
     expect(parseLoggedTicketInput(valid)).toEqual({
       ok: true,
-      value: { organizationId: "org-acme", title: "Swap the hero photo", sharedText: text },
+      value: { organizationId: ORG, title: "Swap the hero photo", sharedText: text },
     });
   });
 
@@ -163,6 +164,7 @@ describe("parseLoggedTicketInput", () => {
     for (const body of [
       null,
       { ...valid, organizationId: "" },
+      { ...valid, organizationId: "org-acme" },
       { ...valid, title: "  " },
       { ...valid, sharedText: 42 },
       { ...valid, title: "t".repeat(201) },

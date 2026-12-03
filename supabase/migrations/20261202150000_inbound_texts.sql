@@ -147,12 +147,11 @@ begin
 
   -- A Done Ticket reopened: mark its Notion task's reset as pending, with
   -- the reopen, so the Notion poll can't finish it again from the task's
-  -- old Done (ticket_notion_tasks.reset_pending, added by
+  -- old Done (desk_mark_notion_task_reset, added by
   -- 20261202170000_notion_sync.sql; PL/pgSQL resolves it when this runs).
+  -- A live reset claim is kept, not replaced.
   if v_status = 'done' then
-    update public.ticket_notion_tasks n
-    set reset_pending = gen_random_uuid(), reset_claimed_at = null
-    where n.ticket_id = p_ticket_id;
+    perform public.desk_mark_notion_task_reset(p_ticket_id);
   end if;
 
   return query select 'appended'::text, v_message_id, v_status;
@@ -164,15 +163,26 @@ $$;
 -- login), and link the text to it as its opener. out_status is 'opened'
 -- (out_ticket is the new Ticket's row with organizations.name, so the desk
 -- needs no separate read that could fail after this commits), 'duplicate'
--- (already claimed: a retried webhook opens nothing twice) or 'rerouted'
--- (the number is no longer saved to p_organization_id).
+-- (already claimed: a retried webhook opens nothing twice), 'rerouted'
+-- (the number is no longer saved to p_organization_id) or 'join'.
+--
+-- The desk chose to open a Ticket from a read made before this call (no
+-- Ticket of that client active since p_join_since: the 3-day join rule,
+-- TEXT_JOIN_WINDOW_MS in src/lib/ticketDesk/rules.ts). Two texts arriving
+-- close together, from one number or from two numbers of the same client,
+-- would both have read that and both opened a Ticket. So the decision is
+-- checked again here under a per-client intake lock (taken after the
+-- number's lock, like every desk function): if the client now has a Ticket
+-- active since p_join_since, nothing is written and the result is 'join'
+-- with that Ticket in out_ticket, and the desk joins the text to it.
 create or replace function public.desk_open_text_ticket(
   p_provider_message_id text,
   p_from_number text,
   p_received_at timestamptz,
   p_organization_id uuid,
   p_title text,
-  p_description text
+  p_description text,
+  p_join_since timestamptz
 )
 returns table (out_status text, out_ticket jsonb)
 language plpgsql
@@ -182,6 +192,7 @@ as $$
 declare
   v_ticket public.tickets%rowtype;
   v_owner uuid;
+  v_latest public.tickets%rowtype;
 begin
   perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || p_from_number, 0));
 
@@ -198,6 +209,23 @@ begin
   for update;
   if not found or v_owner <> p_organization_id then
     return query select 'rerouted'::text, null::jsonb;
+    return;
+  end if;
+
+  -- One Ticket-opening text per client at a time; the join decision is
+  -- re-made under it, against what earlier texts committed.
+  perform pg_advisory_xact_lock(hashtextextended('text_intake:' || p_organization_id::text, 0));
+  select t.* into v_latest
+  from public.tickets t
+  where t.organization_id = p_organization_id
+  order by t.last_activity_at desc
+  limit 1;
+  if found and v_latest.last_activity_at >= p_join_since then
+    return query
+    select 'join'::text,
+      to_jsonb(v_latest) || jsonb_build_object('organizations', jsonb_build_object('name', o.name))
+    from public.organizations o
+    where o.id = p_organization_id;
     return;
   end if;
 
@@ -229,9 +257,9 @@ begin
 end;
 $$;
 
-revoke execute on function public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text)
+revoke execute on function public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text, timestamptz)
   from public, anon, authenticated;
-grant execute on function public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text)
+grant execute on function public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text, timestamptz)
   to service_role;
 
 revoke execute on function public.desk_append_client_text(text, text, timestamptz, uuid, uuid, text)

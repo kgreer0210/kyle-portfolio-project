@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
+import { isRowId } from "@/lib/adminRouteInput";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 
 interface RouteParams {
@@ -19,6 +20,7 @@ export async function DELETE(_request: NextRequest, { params }: RouteParams) {
 
   try {
     const { organizationId, noteId } = await params;
+    if (!isRowId(organizationId) || !isRowId(noteId)) return jsonError("Note not found.");
     const adminSupabase = createAdminSupabaseClient();
 
     const { data: note, error: noteLookupError } = await adminSupabase
