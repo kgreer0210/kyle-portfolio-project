@@ -622,14 +622,14 @@ describe("ticket desk: retried webhooks after a failure", () => {
     const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
     const text = { from: janePhone, body: "the one on the home page", providerMessageId: "SMin2", mediaCount: 0 };
 
-    // The text is saved, then Kyle's alert fails to be logged.
-    const record = world.store.recordRelayAlert;
-    world.store.recordRelayAlert = async () => {
+    // The text is saved, then logging Kyle's alert fails (so it isn't sent).
+    const record = world.store.startRelayAlert;
+    world.store.startRelayAlert = async () => {
       throw new Error("database went away");
     };
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const first = await world.desk.receiveClientText(text);
-    world.store.recordRelayAlert = record;
+    world.store.startRelayAlert = record;
     const retry = await world.desk.receiveClientText(text);
     error.mockRestore();
 

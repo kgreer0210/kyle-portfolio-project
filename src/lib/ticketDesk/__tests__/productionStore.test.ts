@@ -254,3 +254,97 @@ describe("welcomeContactNumbers", () => {
     error.mockRestore();
   });
 });
+
+/** A minimal PostgREST query chain: every filter returns itself; awaiting gives `result`. */
+function chain(result: { data: unknown; error: unknown }, record: Array<[string, unknown[]]> = []) {
+  const query: Record<string, unknown> = {};
+  for (const method of ["insert", "update", "delete", "select", "eq", "is", "or", "gte", "order", "limit"]) {
+    query[method] = (...args: unknown[]) => {
+      record.push([method, args]);
+      return query;
+    };
+  }
+  query.single = async () => result;
+  query.maybeSingle = async () => result;
+  query.then = (resolve: (value: unknown) => unknown) => Promise.resolve(result).then(resolve);
+  return query;
+}
+
+describe("Supabase ticket store: Notion task create claim", () => {
+  it("starts a claim, and reads back an earlier one on a unique violation", async () => {
+    const results = [
+      { data: null, error: { code: "23505" } },
+      {
+        data: { attempted_at: "2026-12-02T15:00:00+00:00", notion_task_id: "task-1", uncertain_at: null },
+        error: null,
+      },
+    ];
+    const from = vi.fn(() => chain(results.shift()!));
+    const store = createSupabaseTicketStore({ from } as unknown as StoreClient);
+
+    expect(await store.startNotionTaskCreate("t1", "2026-12-02T15:00:00.000Z")).toEqual({
+      status: "attempted",
+      attemptedAt: "2026-12-02T15:00:00+00:00",
+      taskId: "task-1",
+      uncertainNoticed: false,
+    });
+    const fresh = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, error: null })),
+    } as unknown as StoreClient);
+    expect(await fresh.startNotionTaskCreate("t1", "2026-12-02T15:00:00.000Z")).toEqual({ status: "started" });
+  });
+
+  it("throws on any other error, carrying no database message", async () => {
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, error: { code: "42501", message: "+14785550188" } })),
+    } as unknown as StoreClient);
+    await expect(store.startNotionTaskCreate("t1", "2026-12-02T15:00:00.000Z")).rejects.toThrow(
+      /^startNotionTaskCreate failed$/,
+    );
+  });
+});
+
+describe("Supabase ticket store: Relay alerts", () => {
+  it("counts a pending alert as routable and marks it pending", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() =>
+        chain(
+          {
+            data: {
+              ticket_id: "t1",
+              unmatched_text_id: null,
+              message_id: null,
+              body: "[#1 Acme] hi",
+              sent_at: "2026-12-02T15:00:00+00:00",
+              provider_message_id: null,
+              pending: true,
+            },
+            error: null,
+          },
+          record,
+        ),
+      ),
+    } as unknown as StoreClient);
+
+    const alert = await store.findLatestRelayAlert({ since: "2026-11-25T15:00:00.000Z" });
+
+    expect(alert).toMatchObject({ ticketId: "t1", providerMessageId: null, pending: true });
+    expect(record).toContainEqual(["or", ["provider_message_id.not.is.null,pending.is.true"]]);
+  });
+
+  it("logs an alert as pending before the send, and finishes only a pending one", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: { id: "alert-1" }, error: null }, record)),
+    } as unknown as StoreClient);
+
+    expect(
+      await store.startRelayAlert({ ticketId: "t1", messageId: null, body: "b", sentAt: "2026-12-02T15:00:00.000Z" }),
+    ).toBe("alert-1");
+    expect(record[0]).toEqual(["insert", [expect.objectContaining({ pending: true, provider_message_id: null })]]);
+    await store.finishRelayAlert("alert-1", "SM1");
+    expect(record).toContainEqual(["update", [{ provider_message_id: "SM1", pending: false }]]);
+    expect(record).toContainEqual(["eq", ["pending", true]]);
+  });
+});

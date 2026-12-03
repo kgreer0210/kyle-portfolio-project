@@ -11,10 +11,16 @@
 --    and why. A row is written only together with its outcome, never as a
 --    bare claim: an interrupted request leaves nothing, so the retry does
 --    the work instead of finding a claim with no outcome.
--- 3. Only an alert Twilio accepted can be answered. A row with no
---    provider_message_id (texting off, or the gateway disabled before A2P
---    approval) was never delivered, so reply routing and the 7-day guard
---    ignore it; the indexes below cover only routable alerts.
+-- 3. Only an alert Twilio accepted, or one still pending, can be answered.
+--    The desk writes the row as pending right before the send (nothing is
+--    sent if that write fails) and records Twilio's answer after it. A row
+--    that stays pending (a timeout, or a failed save after Twilio took it)
+--    may be on Kyle's phone: a plain reply isn't routed past it to an older
+--    alert (the desk asks for the ticket number instead). A row with no
+--    provider_message_id that isn't pending (texting off, the gateway
+--    disabled before A2P approval, or a refused send) was never delivered,
+--    so reply routing and the 7-day guard ignore it; the indexes below
+--    cover only routable alerts.
 -- 4. desk_post_relay_reply and desk_split_text insert a Relay reply's
 --    relay_replies row (its claim) in one transaction with the message or
 --    split it caused, so a retried webhook never posts or splits twice and
@@ -50,16 +56,18 @@ create table if not exists public.relay_alerts (
   body text not null,
   sent_at timestamptz not null default timezone('utc', now()),
   provider_message_id text,
+  -- True from right before the send until Twilio's answer is recorded.
+  pending boolean not null default false,
   created_at timestamptz not null default timezone('utc', now())
 );
 
 create index if not exists relay_alerts_routable_sent_at_idx
   on public.relay_alerts (sent_at desc)
-  where provider_message_id is not null;
+  where provider_message_id is not null or pending;
 
 create index if not exists relay_alerts_routable_ticket_id_sent_at_idx
   on public.relay_alerts (ticket_id, sent_at desc)
-  where provider_message_id is not null;
+  where provider_message_id is not null or pending;
 
 create table if not exists public.relay_replies (
   id uuid primary key default gen_random_uuid(),

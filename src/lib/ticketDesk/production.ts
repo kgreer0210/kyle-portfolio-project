@@ -548,6 +548,57 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data ? toTicketNotionTask(data) : null;
     },
 
+    async startNotionTaskCreate(ticketId, at) {
+      const { error } = await supabase
+        .from("ticket_notion_task_creates")
+        .insert({ ticket_id: ticketId, attempted_at: at });
+      if (!error) return { status: "started" };
+      // Unique violation: an earlier create claimed it.
+      if (error.code !== "23505") throw safeOperationError("startNotionTaskCreate", error);
+      const { data, error: readError } = await supabase
+        .from("ticket_notion_task_creates")
+        .select("attempted_at, notion_task_id, uncertain_at")
+        .eq("ticket_id", ticketId)
+        .single();
+      if (readError || !data) throw safeOperationError("startNotionTaskCreate", readError);
+      return {
+        status: "attempted",
+        attemptedAt: data.attempted_at as string,
+        taskId: (data.notion_task_id as string | null) ?? null,
+        uncertainNoticed: data.uncertain_at != null,
+      };
+    },
+
+    async releaseNotionTaskCreate(ticketId) {
+      const { error } = await supabase
+        .from("ticket_notion_task_creates")
+        .delete()
+        .eq("ticket_id", ticketId)
+        .is("notion_task_id", null);
+      if (error) throw safeOperationError("releaseNotionTaskCreate", error);
+    },
+
+    async recordNotionTaskCreated(ticketId, taskId) {
+      const { error } = await supabase
+        .from("ticket_notion_task_creates")
+        .update({ notion_task_id: taskId })
+        .eq("ticket_id", ticketId);
+      if (error) throw safeOperationError("recordNotionTaskCreated", error);
+    },
+
+    async markNotionTaskCreateUncertain(ticketId, at) {
+      const { data, error } = await supabase
+        .from("ticket_notion_task_creates")
+        .update({ uncertain_at: at })
+        .eq("ticket_id", ticketId)
+        .is("notion_task_id", null)
+        .is("uncertain_at", null)
+        .select("ticket_id")
+        .maybeSingle();
+      if (error) throw safeOperationError("markNotionTaskCreateUncertain", error);
+      return Boolean(data);
+    },
+
     async saveTicketNotionTask(input) {
       const { error } = await supabase.from("ticket_notion_tasks").insert({
         ticket_id: input.ticketId,
@@ -558,24 +609,45 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("saveTicketNotionTask", error);
     },
 
-    async recordRelayAlert(alert) {
-      const { error } = await supabase.from("relay_alerts").insert({
-        ticket_id: alert.ticketId,
-        unmatched_text_id: alert.unmatchedTextId ?? null,
-        message_id: alert.messageId,
-        body: alert.body,
-        sent_at: alert.sentAt,
-        provider_message_id: alert.providerMessageId,
-      });
-      if (error) throw safeOperationError("recordRelayAlert", error);
+    async startRelayAlert(alert) {
+      const { data, error } = await supabase
+        .from("relay_alerts")
+        .insert({
+          ticket_id: alert.ticketId,
+          unmatched_text_id: alert.unmatchedTextId ?? null,
+          message_id: alert.messageId,
+          body: alert.body,
+          sent_at: alert.sentAt,
+          provider_message_id: null,
+          pending: true,
+        })
+        .select("id")
+        .single();
+      if (error || !data) throw safeOperationError("startRelayAlert", error);
+      return data.id as string;
+    },
+
+    async finishRelayAlert(alertId, providerMessageId) {
+      const { error } = await supabase
+        .from("relay_alerts")
+        .update({ provider_message_id: providerMessageId, pending: false })
+        .eq("id", alertId)
+        .eq("pending", true);
+      if (error) throw safeOperationError("finishRelayAlert", error);
+    },
+
+    async discardRelayAlert(alertId) {
+      const { error } = await supabase.from("relay_alerts").delete().eq("id", alertId).eq("pending", true);
+      if (error) throw safeOperationError("discardRelayAlert", error);
     },
 
     async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
-      // Only alerts Twilio accepted (a provider SID) can be answered.
+      // Alerts Twilio accepted (a provider SID) or still pending (outcome
+      // never recorded) can be answered; one known not to have gone can't.
       let query = supabase
         .from("relay_alerts")
-        .select("ticket_id, unmatched_text_id, message_id, body, sent_at, provider_message_id")
-        .not("provider_message_id", "is", null)
+        .select("ticket_id, unmatched_text_id, message_id, body, sent_at, provider_message_id, pending")
+        .or("provider_message_id.not.is.null,pending.is.true")
         .gte("sent_at", since);
       if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
       const { data, error } = await query
@@ -592,6 +664,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         body: data.body as string,
         sentAt: data.sent_at as string,
         providerMessageId: (data.provider_message_id as string | null) ?? null,
+        ...(data.pending === true ? { pending: true } : {}),
       };
     },
 

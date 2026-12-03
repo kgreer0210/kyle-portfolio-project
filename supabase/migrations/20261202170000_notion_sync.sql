@@ -115,6 +115,26 @@ using (public.is_admin()) with check (public.is_admin());
 -- signed-in page reads them.
 revoke all on table public.ticket_notion_tasks from anon, authenticated;
 
+-- One Notion task per Ticket, even when Notion's answer is lost. The desk
+-- claims the create here right before calling Notion, and deletes the claim
+-- only when Notion refused it (nothing was made). A task Notion made whose
+-- link (ticket_notion_tasks) failed to save keeps its ID here, so a later
+-- run links it instead of creating a second one. A claim with no task ID
+-- after a timeout, or from a request that died (older than the 10-minute
+-- lease), has an unknown outcome: the desk never creates again, and sets
+-- uncertain_at when it tells Kyle to check Notion (once).
+create table if not exists public.ticket_notion_task_creates (
+  ticket_id uuid primary key references public.tickets (id) on delete cascade,
+  attempted_at timestamptz not null default timezone('utc', now()),
+  notion_task_id text,
+  uncertain_at timestamptz
+);
+
+alter table public.ticket_notion_task_creates enable row level security;
+-- Service role only: no policy, no client or admin-session access.
+revoke all on table public.ticket_notion_task_creates from anon, authenticated;
+grant select, insert, update, delete on table public.ticket_notion_task_creates to service_role;
+
 -- A client reopened a Done Ticket: its Notion task must go back to To do.
 -- Called inside the reopen's transaction (desk_post_ticket_reply,
 -- desk_append_client_text). With no live claim it marks the reset pending

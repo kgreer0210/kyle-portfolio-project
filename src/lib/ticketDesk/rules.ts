@@ -184,3 +184,24 @@ export function formatUnmatchedAlert(fromNumber: string, text: string): string {
 export function isIgnoreReply(text: string): boolean {
   return /^ignore[.!]?$/i.test(text.trim());
 }
+
+/**
+ * HTTP statuses after which a provider (Twilio, Notion) may still have
+ * applied the request: a request timeout, an internal error, or a gateway
+ * that gave up waiting for the server.
+ */
+const UNCERTAIN_PROVIDER_STATUSES = new Set([408, 500, 502, 504]);
+
+/**
+ * Whether a failed Twilio or Notion call may still have taken effect. Only
+ * an answer the provider sent back with a status outside
+ * `UNCERTAIN_PROVIDER_STATUSES` (a 4xx refusal, 429, 503) proves nothing was
+ * done. A timeout, a dropped connection or any error without a status is
+ * uncertain: the side effect must not be repeated.
+ */
+export function providerOutcomeUncertain(error: unknown): boolean {
+  const status =
+    error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
+  if (typeof status !== "number" || !Number.isInteger(status)) return true;
+  return UNCERTAIN_PROVIDER_STATUSES.has(status);
+}

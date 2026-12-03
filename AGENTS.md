@@ -203,7 +203,11 @@ use it for texting.
   item again on the server, since a browser's own scrubbing can't be
   trusted: the header's DSC, events, transactions, spans, sessions (their
   IP and user agent attributes removed) and client reports. Any other item
-  type, such as an attachment, is dropped. Don't switch back to the SDK's
+  type, such as an attachment, is dropped. The envelope and item headers
+  are rebuilt from known fields only (envelope: `event_id`, `sent_at`, our
+  `dsn`, `sdk.name`/`sdk.version`, the scrubbed `trace`; item: `type`, the
+  recomputed `length`, `content_type`, `item_count`): never pass the
+  browser's other header fields through. Don't switch back to the SDK's
   `tunnelRoute`, which forwards those headers. Span attributes under
   `network.local.`, `network.peer.`, `net.peer.`, `net.host.` and `net.sock.`
   (addresses) are dropped by the central scrubber.
@@ -412,9 +416,16 @@ after triage and carries its triage flags (`⚠ likely out of scope`,
 `⚠ urgent`, `⚠ major work`, `⚠ missing info`); later alerts don't. Format and
 flags live in `src/lib/ticketDesk/rules.ts`. Each alert is logged in
 `relay_alerts` (Ticket, message, text, time sent, Twilio SID; admins read,
-service role writes). Only an alert Twilio accepted (a non-null SID) can be
-answered: one the gateway didn't send (`SMS_GATEWAY_MODE` not `live`) is
-logged for the record, but reply routing and the 7-day guard skip it.
+service role writes). The row is written as `pending` right before the send
+(`startRelayAlert`; if that write fails nothing is sent) and finished with
+Twilio's answer after it (`finishRelayAlert`). Only an alert Twilio accepted
+(a non-null SID) or one still pending can be answered: one the gateway
+didn't send (`SMS_GATEWAY_MODE` not `live`) or Twilio refused is logged for
+the record, but reply routing and the 7-day guard skip it. An alert that
+stays pending (a timeout, or a failed save after Twilio took it) may be on
+Kyle's phone, so a plain reply while it is his latest alert is rejected
+(`unconfirmed_alert`: he is asked to start with the ticket number) instead
+of being routed by an older alert.
 Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
 
 Kyle's text back to the Business number is a Relay reply:
@@ -444,17 +455,29 @@ Kyle's text back to the Business number is a Relay reply:
   `kyle_alerted_at`). A send that failed clears its attempt, so a retry
   sends it again. An attempt with no outcome (the request died mid-send) is
   uncertain and is never sent again: it is settled as sent, and for the
-  reply Kyle gets a text saying it may not have reached the client. On a
+  reply Kyle gets a text saying it may not have reached the client. A
+  request that finds another one already started a send doesn't settle it
+  or close the follow-up: it stays open, and a resume after the lease finds
+  the attempt and treats it as uncertain. A provider error whose outcome is
+  unknown (`providerOutcomeUncertain` in `rules.ts`: a timeout, a lost
+  connection, or a 408/500/502/504) counts as possibly done, never as
+  failed: the split alert is settled, not resent. Only a refusal (any other
+  status Twilio or Notion sent back) is retried. On a
   resume, Kyle's reply is read back first (a failed read leaves it owed; a
   deleted message or missing admin profile texts Kyle a notice). Triage's
   summary and flags are saved on the follow-up (`ticket_follow_ups.triage`)
   before the Ticket is marked triaged, so a resume after triage still has
   them for Kyle's alert. The follow-up is marked done only when every send
-  is settled and the Notion task and welcome text didn't fail; otherwise
-  it stays open. A retry that finds the committed `#new` or assignment
+  is settled, triage ran (a failed run or save leaves the Ticket untriaged
+  and is run again; triage that is off counts as done) and the Notion task
+  and welcome text didn't fail; otherwise it stays open. A retry that finds the committed `#new` or assignment
   resumes the unfinished steps, and the daily cron
   (`/api/cron/notion-sync`, `resumeUnfinishedFollowUps`) resumes any left
-  unfinished in the last 7 days.
+  unfinished in the last 7 days. The cron runs `syncNotionTasks` first and
+  gives the sweep a deadline inside `maxDuration`, so a slow sweep never
+  delays closing Tickets done in Notion. Any route that can run triage must
+  be in `outputFileTracingIncludes` in `next.config.ts` (it reads
+  `ticket-triage.md`).
 - It is accepted only if it answers an alert from the last 7 days (for `#12`,
   an alert about Ticket 12). This guards against caller-ID spoofing. Never
   log or treat any other text as an alert.
@@ -644,7 +667,14 @@ database (`src/lib/notionTasks.ts`, plain `fetch`): Name is the Ticket title,
 Status (a select) is To do, Client relates to the organization's Notion Client
 page, and Notes holds the triage summary and the admin Ticket link. The desk
 creates it in `announceNewTicket`, the shared follow-up every new Ticket runs
-(Portal and Text); any new Ticket entry point must use it too. A client
+(Portal and Text); any new Ticket entry point must use it too. A Ticket
+gets at most one task, even when Notion's answer is lost: the create is
+claimed in `ticket_notion_task_creates` right before the call, and the claim
+is given back only when Notion refused it. A task made whose link
+(`ticket_notion_tasks`) failed to save keeps its ID on the claim and is
+linked by a later run, never created again. A timeout, or a claim past the
+10-minute lease with no task ID, is unknown: the desk never creates again
+and texts Kyle once to check Notion. A client
 message on a Done Ticket (a portal or email reply, or a text that reopens it)
 sets the task back to To do. Nothing else syncs.
 
@@ -685,8 +715,10 @@ poll's or the follow-up's, never sets a task back to To do after a fresh
 Done. Accepted risk: a Done Kyle sets in Notion while a claim is live,
 before its PATCH lands, is overwritten by that PATCH; the Ticket is never
 finished while a reset is pending, and the next sync sees To do. If
-Notion fails, the holder releases the claim and the marker stays for the
-next sync or reopen; a claim older than 10 minutes (longer than any
+Notion refuses the PATCH, the holder releases the claim and the marker
+stays for the next sync or reopen. If it times out (the PATCH may still
+land) the claim is kept until its lease runs out, so no later reset
+finishes, and lets Kyle's next Done stand, before that PATCH could land; a claim older than 10 minutes (longer than any
 request) belongs to a request that died and can be taken over. The sync
 skips the reset's Notion update only when the task's status is exactly
 "To do". The schedule is

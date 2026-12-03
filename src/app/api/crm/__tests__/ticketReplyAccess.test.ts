@@ -96,6 +96,26 @@ describe("portal ticket replies", () => {
     expect((await reply(OWN, "public")).status).toBe(201);
   });
 
+  it("defaults to public only when the field is missing, never when it is blank", async () => {
+    world.role = "admin";
+    world.membership = null;
+    for (const value of ["", " "]) {
+      expect((await reply(OWN, value)).status).toBe(400);
+    }
+    expect(world.replies).toEqual([]);
+    // A file in the field isn't a visibility either.
+    const form = new FormData();
+    form.set("body", "Any update?");
+    form.set("visibility", new File(["public"], "v.txt"));
+    const fileResponse = await POST(
+      new NextRequest(`http://localhost/api/crm/tickets/${OWN}/messages`, { method: "POST", body: form }),
+      { params: Promise.resolve({ ticketId: OWN }) },
+    );
+    expect(fileResponse.status).toBe(400);
+    expect(world.replies).toEqual([]);
+    expect((await reply(OWN)).status).toBe(201);
+  });
+
   it("lets Kyle reply on any Ticket", async () => {
     world.role = "admin";
     world.membership = null;

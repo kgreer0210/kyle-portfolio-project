@@ -39,6 +39,8 @@ const nextConfig: NextConfig = {
     "/api/admin/tickets/logged": ["./src/data/knowledge/**/*.md"],
     // Assigning an Unmatched text opens a Ticket and triages it.
     "/api/admin/unmatched-texts/*/assign": ["./src/data/knowledge/**/*.md"],
+    // The daily cron resumes unfinished follow-ups, which can run triage.
+    "/api/cron/notion-sync": ["./src/data/knowledge/**/*.md"],
   },
 };
 

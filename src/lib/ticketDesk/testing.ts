@@ -8,6 +8,7 @@
  * Notion links) rather than writing their own.
  */
 import { dedupeEmails } from "@/lib/emailAddresses";
+import { SafeOperationError } from "@/lib/safeError";
 import { createTicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   AttachFilesInput,
@@ -113,6 +114,8 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
   /** Each Ticket's Notion task, by Ticket ID. */
   readonly notionTasks: Map<string, TicketNotionTask>;
+  /** Each Ticket's Notion task create claim (`ticket_notion_task_creates`), by Ticket ID. */
+  readonly notionTaskCreates: Map<string, { attemptedAt: string; taskId: string | null; uncertainAt: string | null }>;
   /** Let every live Notion reset claim's lease run out (a crashed holder). */
   expireNotionResetClaims(): void;
   /** Unmatched texts (admin-only), oldest first. */
@@ -145,6 +148,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
   const notionTasks = new Map<string, TicketNotionTask>();
+  const notionTaskCreates: InMemoryTicketStore["notionTaskCreates"] = new Map();
+  // Relay alerts by ID, and the ones still pending (sent or being sent, outcome unrecorded).
+  const alertsById = new Map<string, RelayAlert>();
+  const pendingAlerts = new Set<RelayAlert>();
+  let alertSeq = 0;
   const unmatchedTexts: UnmatchedText[] = [];
   const outboundTexts: InMemoryTicketStore["outboundTexts"] = [];
   const followUps: InMemoryTicketStore["followUps"] = new Map();
@@ -339,6 +347,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     messages,
     attachments,
     notionTasks,
+    notionTaskCreates,
     unmatchedTexts,
 
     addOrganization(organization) {
@@ -687,6 +696,36 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return task ? { ...task } : null;
     },
 
+    async startNotionTaskCreate(ticketId, at) {
+      const claim = notionTaskCreates.get(ticketId);
+      if (!claim) {
+        notionTaskCreates.set(ticketId, { attemptedAt: at, taskId: null, uncertainAt: null });
+        return { status: "started" };
+      }
+      return {
+        status: "attempted",
+        attemptedAt: claim.attemptedAt,
+        taskId: claim.taskId,
+        uncertainNoticed: claim.uncertainAt !== null,
+      };
+    },
+
+    async releaseNotionTaskCreate(ticketId) {
+      if (notionTaskCreates.get(ticketId)?.taskId === null) notionTaskCreates.delete(ticketId);
+    },
+
+    async recordNotionTaskCreated(ticketId, taskId) {
+      const claim = notionTaskCreates.get(ticketId);
+      if (claim) claim.taskId = taskId;
+    },
+
+    async markNotionTaskCreateUncertain(ticketId, at) {
+      const claim = notionTaskCreates.get(ticketId);
+      if (!claim || claim.taskId !== null || claim.uncertainAt !== null) return false;
+      claim.uncertainAt = at;
+      return true;
+    },
+
     async saveTicketNotionTask({ ticketId, taskId }) {
       // Mirrors the unique Ticket key: a Ticket has at most one task.
       if (notionTasks.has(ticketId)) throw new Error("Ticket already has a Notion task");
@@ -761,21 +800,42 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         .map((task) => ({ ...task, ticketRevision: tickets.get(task.ticketId)?.revision ?? "" }));
     },
 
-    async recordRelayAlert(alert) {
-      relayAlerts.push({ ...alert });
+    async startRelayAlert(alert) {
+      const row: RelayAlert = { ...alert, providerMessageId: null };
+      const id = `alert-${(alertSeq += 1)}`;
+      relayAlerts.push(row);
+      alertsById.set(id, row);
+      pendingAlerts.add(row);
+      return id;
+    },
+
+    async finishRelayAlert(alertId, providerMessageId) {
+      const row = alertsById.get(alertId);
+      if (!row || !pendingAlerts.has(row)) return;
+      row.providerMessageId = providerMessageId;
+      pendingAlerts.delete(row);
+    },
+
+    async discardRelayAlert(alertId) {
+      const row = alertsById.get(alertId);
+      if (!row || !pendingAlerts.has(row)) return;
+      pendingAlerts.delete(row);
+      alertsById.delete(alertId);
+      relayAlerts.splice(relayAlerts.indexOf(row), 1);
     },
 
     async findLatestRelayAlert({ since, ticketId }) {
       // Latest sent wins; among equal times, the one recorded last.
       let latest: RelayAlert | null = null;
       for (const alert of relayAlerts) {
-        // Only alerts Twilio accepted can be answered.
-        if (alert.providerMessageId === null) continue;
+        // Only alerts Twilio accepted, or still pending, can be answered.
+        if (alert.providerMessageId === null && !pendingAlerts.has(alert)) continue;
         if (alert.sentAt < since) continue;
         if (ticketId !== undefined && alert.ticketId !== ticketId) continue;
         if (!latest || alert.sentAt >= latest.sentAt) latest = alert;
       }
-      return latest ? { ...latest } : null;
+      if (!latest) return null;
+      return pendingAlerts.has(latest) ? { ...latest, pending: true } : { ...latest };
     },
 
     async findTicketByNumber(number) {
@@ -1065,10 +1125,27 @@ export function createRecordingMailer(): RecordingMailer {
 
 export interface RecordingSmsGateway extends SmsGateway {
   readonly sent: Array<{ to: string; body: string }>;
-  /** Make every send fail, to prove SMS failures never block the desk. */
+  /** Make every send fail, refused by Twilio (a 503: nothing was sent). */
   failing: boolean;
+  /**
+   * Make every send time out after Twilio took it: the text goes out, but
+   * the desk only sees a timeout (its outcome is unknown).
+   */
+  timingOut: boolean;
   /** Act like the gateway before A2P approval: log, send nothing. */
   disabled: boolean;
+}
+
+/** A provider's answer that proves nothing was done (Twilio or Notion said 503). */
+export function providerRefusal(operation: string) {
+  return new SafeOperationError(operation, undefined, 503);
+}
+
+/** What a fetch aborted by `AbortSignal.timeout` throws: no status, outcome unknown. */
+export function providerTimeout() {
+  const error = new Error("The operation was aborted due to timeout");
+  error.name = "TimeoutError";
+  return error;
 }
 
 export function createRecordingSmsGateway(): RecordingSmsGateway {
@@ -1076,11 +1153,13 @@ export function createRecordingSmsGateway(): RecordingSmsGateway {
   const fake: RecordingSmsGateway = {
     sent,
     failing: false,
+    timingOut: false,
     disabled: false,
     async send(message) {
-      if (fake.failing) throw new Error("Twilio is down");
+      if (fake.failing) throw providerRefusal("twilio send");
       if (fake.disabled) return { providerMessageId: null };
       sent.push(message);
+      if (fake.timingOut) throw providerTimeout();
       return { providerMessageId: `SM${sent.length}` };
     },
   };
@@ -1099,8 +1178,16 @@ export interface FakeNotionTask {
 export interface FakeNotionTasks extends NotionTasks {
   /** The HQ Tasks database, by task ID. */
   readonly tasks: Map<string, FakeNotionTask>;
-  /** Make every call fail, to prove Notion failures never block the desk. */
+  /** Make every call fail, refused by Notion (a 503: nothing was done). */
   failing: boolean;
+  /**
+   * Make every create and status change time out: a create is made in
+   * Notion anyway, and a status change lands only when
+   * `deliverLateUpdates` runs (a PATCH that arrives after the desk gave up).
+   */
+  timingOut: boolean;
+  /** Apply the status changes that timed out. */
+  deliverLateUpdates(): void;
   /** Kyle changes a task's Status in Notion. */
   setStatusInNotion(taskId: string, status: string): void;
   /** The task for a Ticket, if one exists. */
@@ -1110,11 +1197,19 @@ export interface FakeNotionTasks extends NotionTasks {
 export function createFakeNotionTasks(): FakeNotionTasks {
   const tasks: FakeNotionTasks["tasks"] = new Map();
   let taskSeq = 0;
+  const lateUpdates: Array<[string, NotionTaskStatus]> = [];
   const fake: FakeNotionTasks = {
     tasks,
     failing: false,
+    timingOut: false,
+    deliverLateUpdates() {
+      for (const [taskId, status] of lateUpdates.splice(0)) {
+        const task = tasks.get(taskId);
+        if (task) tasks.set(taskId, { ...task, status });
+      }
+    },
     async createTask({ ticket, triageSummary, clientPageId }) {
-      if (fake.failing) throw new Error("Notion is down");
+      if (fake.failing) throw providerRefusal("notion create");
       taskSeq += 1;
       const taskId = `notion-task-${taskSeq}`;
       tasks.set(taskId, {
@@ -1124,15 +1219,20 @@ export function createFakeNotionTasks(): FakeNotionTasks {
         clientPageId,
         triageSummary,
       });
+      if (fake.timingOut) throw providerTimeout();
       return { taskId };
     },
     async setTaskStatus(taskId, status: NotionTaskStatus) {
-      if (fake.failing) throw new Error("Notion is down");
+      if (fake.failing) throw providerRefusal("notion update");
+      if (fake.timingOut) {
+        lateUpdates.push([taskId, status]);
+        throw providerTimeout();
+      }
       const task = tasks.get(taskId);
       if (task) tasks.set(taskId, { ...task, status });
     },
     async getTaskStatus(taskId) {
-      if (fake.failing) throw new Error("Notion is down");
+      if (fake.failing) throw providerRefusal("notion read");
       return tasks.get(taskId)?.status ?? null;
     },
     setStatusInNotion(taskId, status) {

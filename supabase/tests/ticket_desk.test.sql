@@ -1638,5 +1638,50 @@ begin
   values ('00000000-0000-0000-0000-0000000000f6', 'assignment', '{"summary": null, "flags": ["urgent"]}');
 end $$;
 
+-- 24. A Notion task create claim is service-role only, one per Ticket.
+do $$
+begin
+  assert not has_table_privilege('authenticated', 'public.ticket_notion_task_creates', 'select'),
+    'authenticated cannot select ticket_notion_task_creates';
+  assert not has_table_privilege('anon', 'public.ticket_notion_task_creates', 'select'),
+    'anon cannot select ticket_notion_task_creates';
+  assert has_table_privilege('service_role', 'public.ticket_notion_task_creates', 'insert'),
+    'service_role can claim a Notion task create';
+end $$;
+set role service_role;
+do $$
+begin
+  insert into public.ticket_notion_task_creates (ticket_id) values ('00000000-0000-0000-0000-0000000000f6');
+  begin
+    insert into public.ticket_notion_task_creates (ticket_id) values ('00000000-0000-0000-0000-0000000000f6');
+    assert false, 'notion create claim: a second claim must be refused';
+  exception when unique_violation then null;
+  end;
+end $$;
+reset role;
+
+-- 25. A pending Relay alert is routable; a finished one with no SID isn't.
+--     The reply log accepts the unconfirmed_alert rejection.
+set role service_role;
+do $$
+declare
+  v_pending uuid;
+begin
+  insert into public.relay_alerts (ticket_id, body, sent_at, pending)
+  values ('00000000-0000-0000-0000-0000000000f6', '[#x] pending', '2030-01-01 10:00Z', true)
+  returning id into v_pending;
+  assert (select pending from public.relay_alerts
+          where (provider_message_id is not null or pending) and sent_at >= '2030-01-01'
+          order by sent_at desc limit 1),
+    'relay alert: a pending alert is the latest routable one';
+  update public.relay_alerts set pending = false, provider_message_id = null where id = v_pending;
+  assert not exists (select 1 from public.relay_alerts
+          where (provider_message_id is not null or pending) and sent_at >= '2030-01-01'),
+    'relay alert: a finished alert with no SID is not routable';
+  insert into public.relay_replies (provider_message_id, body, outcome, reason)
+  values ('SMunconfirmed', 'On it', 'rejected', 'unconfirmed_alert');
+end $$;
+reset role;
+
 \o
 select 'ticket_desk database tests passed';

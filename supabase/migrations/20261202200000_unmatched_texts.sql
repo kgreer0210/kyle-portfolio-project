@@ -96,7 +96,8 @@ alter table public.relay_replies
       'nothing_to_split',
       'no_admin_profile',
       'unmatched_text',
-      'already_assigned'
+      'already_assigned',
+      'unconfirmed_alert'
     )
   );
 

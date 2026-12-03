@@ -78,6 +78,59 @@ function parseJson(bytes: Uint8Array): unknown {
   }
 }
 
+/** A string field, kept only if it is a short string (IDs, versions, timestamps). */
+function shortString(value: unknown, max = 200): string | undefined {
+  return typeof value === "string" && value.length <= max ? value : undefined;
+}
+
+/** Keep only the defined entries. */
+function defined(fields: Rec): Rec {
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+}
+
+/**
+ * The envelope header, rebuilt from the fields Sentry needs: the DSN (ours),
+ * the event ID, when it was sent, the SDK's name and version, and the DSC
+ * (`trace`) after scrubbing. Anything else the browser put there is dropped.
+ */
+function rebuildEnvelopeHeader(header: Rec): Rec {
+  scrubEnvelopeHeader([header]);
+  const sdk = isRecord(header.sdk)
+    ? defined({ name: shortString(header.sdk.name), version: shortString(header.sdk.version) })
+    : undefined;
+  let trace: Rec | undefined;
+  if (isRecord(header.trace)) {
+    trace = {};
+    // Already reduced to the DSC's known keys; keep only scalar values.
+    for (const [key, value] of Object.entries(header.trace)) {
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") trace[key] = value;
+    }
+  }
+  return defined({
+    event_id: shortString(header.event_id, 64),
+    sent_at: shortString(header.sent_at, 64),
+    dsn: SENTRY_DSN,
+    sdk: sdk && Object.keys(sdk).length > 0 ? sdk : undefined,
+    trace,
+  });
+}
+
+/**
+ * An item header, rebuilt: its type, the recomputed length, and for span
+ * containers the content type and item count Sentry needs to read them.
+ */
+function rebuildItemHeader(itemHeader: Rec, type: string, length: number): Rec {
+  return defined({
+    type,
+    length,
+    content_type: shortString(itemHeader.content_type, 100),
+    item_count:
+      typeof itemHeader.item_count === "number" && Number.isInteger(itemHeader.item_count)
+        ? itemHeader.item_count
+        : undefined,
+  });
+}
+
 /** The next line of `body` from `offset`: its bytes and where the one after starts. */
 function readLine(body: Uint8Array, offset: number): { line: Uint8Array; next: number } {
   const newline = body.indexOf(0x0a, offset);
@@ -88,18 +141,17 @@ function readLine(body: Uint8Array, offset: number): { line: Uint8Array; next: n
 
 /**
  * Validates the envelope's header line (our DSN only) and returns the body to
- * forward: the header's DSC scrubbed, each known item re-scrubbed and
- * re-serialized (with its `length` recomputed), unknown or malformed items
- * dropped.
+ * forward: the header rebuilt from its known fields (DSC scrubbed), each
+ * known item re-scrubbed and re-serialized under a rebuilt item header (with
+ * its `length` recomputed), unknown or malformed items dropped. No other
+ * field the browser sent in a header is passed through.
  */
 export function prepareTunnelEnvelope(body: Uint8Array): PreparedEnvelope {
   const first = readLine(body, 0);
   const header = parseJson(first.line);
   if (!isRecord(header)) return { ok: false, status: 400 };
   if (header.dsn !== SENTRY_DSN) return { ok: false, status: 403 };
-  scrubEnvelopeHeader([header]);
-
-  const lines: string[] = [JSON.stringify(header)];
+  const lines: string[] = [JSON.stringify(rebuildEnvelopeHeader(header))];
   let offset = first.next;
   while (offset < body.byteLength) {
     const itemHeaderLine = readLine(body, offset);
@@ -123,13 +175,17 @@ export function prepareTunnelEnvelope(body: Uint8Array): PreparedEnvelope {
       offset = payloadLine.next;
     }
 
-    const scrub = typeof itemHeader.type === "string" ? ITEM_SCRUBBERS[itemHeader.type] : undefined;
+    const type = typeof itemHeader.type === "string" ? itemHeader.type : "";
+    const scrub = Object.prototype.hasOwnProperty.call(ITEM_SCRUBBERS, type) ? ITEM_SCRUBBERS[type] : undefined;
     if (!scrub) continue;
     const payload = parseJson(payloadBytes);
     if (!isRecord(payload)) continue;
     scrub(payload);
     const serialized = JSON.stringify(payload);
-    lines.push(JSON.stringify({ ...itemHeader, length: encoder.encode(serialized).byteLength }), serialized);
+    lines.push(
+      JSON.stringify(rebuildItemHeader(itemHeader, type, encoder.encode(serialized).byteLength)),
+      serialized,
+    );
   }
 
   return { ok: true, body: encoder.encode(`${lines.join("\n")}\n`) };

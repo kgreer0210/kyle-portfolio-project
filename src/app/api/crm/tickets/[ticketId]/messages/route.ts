@@ -24,9 +24,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const { ticketId } = await params;
     const formData = await request.formData();
     const body = String(formData.get("body") || "").trim();
-    const requestedVisibility = String(formData.get("visibility") || "public");
-    // Never guess: an unknown value (a typo, "Internal", "private") would
-    // otherwise post a note as public and text or email it to the client.
+    // Public only when the field is missing. Never guess otherwise: a blank
+    // or unknown value (a typo, "Internal", "private") would post a note as
+    // public and text or email it to the client.
+    const visibilityField = formData.get("visibility");
+    const requestedVisibility = visibilityField === null ? "public" : visibilityField;
     if (requestedVisibility !== "public" && requestedVisibility !== "internal") {
       return jsonError("Visibility must be public or internal.");
     }

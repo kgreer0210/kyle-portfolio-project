@@ -300,6 +300,26 @@ export interface TicketStore {
   /** The organization's Notion Client page ID, if Kyle linked one. */
   getOrganizationNotionClient(organizationId: string): Promise<string | null>;
   getTicketNotionTask(ticketId: string): Promise<TicketNotionTask | null>;
+  /**
+   * Claim the right to create a Ticket's Notion task, right before the
+   * Notion call (`ticket_notion_task_creates`). `started`: this caller may
+   * create it. `attempted`: an earlier call claimed it and never released
+   * it; `taskId` is the task it made if that call kept the ID after linking
+   * failed, `attemptedAt` when it claimed, `uncertainNoticed` whether Kyle
+   * was already told its outcome is unknown. A claim is never re-created:
+   * one Ticket gets at most one task, even when Notion's answer is lost.
+   */
+  startNotionTaskCreate(ticketId: string, at: string): Promise<NotionTaskCreateClaim>;
+  /** Notion refused the create (nothing was made): free the claim for a retry. */
+  releaseNotionTaskCreate(ticketId: string): Promise<void>;
+  /** Notion made the task but linking it failed: keep its ID on the claim. */
+  recordNotionTaskCreated(ticketId: string, taskId: string): Promise<void>;
+  /**
+   * The create's outcome is unknown (a timeout, or a claim whose request
+   * died): mark it so Kyle is told once. Returns false when it was already
+   * marked or the task's ID is known.
+   */
+  markNotionTaskCreateUncertain(ticketId: string, at: string): Promise<boolean>;
   /** Record a Ticket's new Notion task (Status To do). A Ticket has at most one. */
   saveTicketNotionTask(input: {
     ticketId: string;
@@ -358,13 +378,26 @@ export interface TicketStore {
    */
   listNotionTasksForUnfinishedTickets(): Promise<WatchedNotionTask[]>;
 
-  /** Log a Relay alert sent to Kyle's phone (admin-only). */
-  recordRelayAlert(alert: RelayAlert): Promise<void>;
+  /**
+   * Log a Relay alert as pending, right before it is texted to Kyle's phone
+   * (admin-only). Returns its ID. Until `finishRelayAlert` records Twilio's
+   * answer, it counts as Kyle's latest alert, so a plain reply can't be
+   * routed by an older one while it may be on his phone.
+   */
+  startRelayAlert(alert: Omit<RelayAlert, "providerMessageId" | "pending">): Promise<string>;
+  /**
+   * Record a pending alert's outcome: Twilio's SID (sent, answerable), or
+   * null (not sent: it no longer counts).
+   */
+  finishRelayAlert(alertId: string, providerMessageId: string | null): Promise<void>;
+  /** Forget a pending alert that was never sent (Kyle's phone opted out). */
+  discardRelayAlert(alertId: string): Promise<void>;
   /**
    * The most recent routable Relay alert sent at or after `since`,
-   * optionally only alerts about one Ticket. Only alerts Twilio accepted
-   * (a non-null `providerMessageId`) count: an alert that was never
-   * delivered can't be answered.
+   * optionally only alerts about one Ticket. Alerts Twilio accepted (a
+   * non-null `providerMessageId`) and pending ones (`pending`: sent or
+   * being sent, but Twilio's answer was never recorded) count; an alert
+   * known not to have gone can't be answered.
    */
   findLatestRelayAlert(query: { since: string; ticketId?: string }): Promise<RelayAlert | null>;
 
@@ -526,6 +559,10 @@ export interface FollowUpTriage {
 
 export type TicketFollowUpSend = "reply" | "kyle_alert";
 
+export type NotionTaskCreateClaim =
+  | { status: "started" }
+  | { status: "attempted"; attemptedAt: string; taskId: string | null; uncertainNoticed: boolean };
+
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
   ticketId: string;
@@ -641,7 +678,13 @@ export type RelayReplyRejection =
   /** The alert was about an Unmatched text: only IGNORE is accepted. */
   | "unmatched_text"
   /** IGNORE for an Unmatched text that was already assigned. */
-  | "already_assigned";
+  | "already_assigned"
+  /**
+   * A plain reply while Kyle's latest alert is pending (its send's outcome
+   * was never recorded): it may answer that alert, so it isn't routed by
+   * an older one. A `#12` reply still works.
+   */
+  | "unconfirmed_alert";
 
 /** The Relay reply log's record of what happened to a reply. */
 export interface RelayReplyOutcome {
@@ -667,6 +710,12 @@ export interface RelayAlert {
   messageId: string | null;
   body: string;
   sentAt: string;
+  /**
+   * Set by `findLatestRelayAlert` on an alert whose send was started but
+   * whose outcome was never recorded (a timeout, a lost save): it may be on
+   * Kyle's phone, so a plain reply is not routed past it.
+   */
+  pending?: boolean;
   /**
    * Provider message ID (Twilio SID); null when nothing was sent (texting
    * off or the gateway disabled). Such an alert is logged but can't be
@@ -716,7 +765,9 @@ export interface Mailer {
 export interface SmsGateway {
   /**
    * Send a text from the Business number. `providerMessageId` is null when
-   * nothing was sent (the gateway is disabled until A2P approval).
+   * nothing was sent (the gateway is disabled until A2P approval). Throws
+   * on failure; see `providerOutcomeUncertain` for which errors mean the
+   * text may still have gone out.
    */
   send(message: { to: string; body: string }): Promise<{ providerMessageId: string | null }>;
 }
@@ -725,7 +776,9 @@ export type NotionTaskStatus = "To do" | "Done";
 
 /**
  * Tasks in the KYGR Solutions HQ Tasks database (ADR-0001). Errors thrown
- * here must not carry Ticket content; the desk logs them as-is.
+ * here must not carry Ticket content; the desk logs them as-is. An error
+ * whose outcome is unknown (`providerOutcomeUncertain`: a timeout, a lost
+ * connection) may still have been applied by Notion.
  */
 export interface NotionTasks {
   /** Returns null when Notion sync is switched off. */

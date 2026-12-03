@@ -21,6 +21,8 @@ import type {
   TextContact,
   ClientTextConfirmation,
   FollowUpTriage,
+  NotionTaskCreateClaim,
+  RelayAlert,
   TicketFollowUp,
   TicketStore,
   TriageEmailSummary,
@@ -36,6 +38,7 @@ import {
   messagesClient,
   newTicketAlertText,
   parseRelayReply,
+  providerOutcomeUncertain,
   RELAY_REPLY_WINDOW_MS,
   relayTriageFlags,
   sendsRelayAlert,
@@ -159,6 +162,13 @@ const MAX_ROUTING_ATTEMPTS = 3;
 
 /** Resets one claim holder runs when client reopens keep asking for another. */
 const MAX_NOTION_RESET_ROUNDS = 3;
+/**
+ * A Notion task create claimed this long ago with no task linked belongs to
+ * a request that died (longer than any request runs): its outcome is
+ * unknown, so Kyle is told instead of creating a second task. The same
+ * lease as follow-up and reset claims.
+ */
+const NOTION_CREATE_LEASE_MS = 10 * 60 * 1000;
 
 /*
  * Every text a client can get from the Business number. Each names the
@@ -198,6 +208,9 @@ export const TEXT_START_REPLY =
 
 /** Twilio Advanced Opt-Out: the Help (HELP, INFO) reply. */
 export const TEXT_HELP_REPLY = `${LEGAL_ENTITY_NAME}: Kyle's business line. For help, text ${SMS_BUSINESS_NUMBER} or email ${LEGAL_CONTACT_EMAIL}. Msg & data rates may apply. Reply STOP to opt out.`;
+
+/** What happened to one Relay alert (see `sendRelayAlert`). */
+type RelayAlertOutcome = "sent" | "failed" | "uncertain" | "not_due";
 
 /**
  * A text the desk tried to send. `not_sent` covers a disabled gateway (no
@@ -272,7 +285,18 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
   unmatched_text:
     "Not sent: that alert was a text from an unknown number. Reply IGNORE to dismiss it, or assign it to a client in the admin.",
   already_assigned: "Not ignored: that text was already assigned to a client.",
+  unconfirmed_alert:
+    "Not sent: your latest alert may not have gone through, so this reply could answer the wrong ticket. Start it with the ticket number, like #12.",
 };
+
+/**
+ * A Ticket's Notion task whose create may have happened but isn't linked
+ * (Notion's answer was lost, or saving the link failed): it is never
+ * created again, so Kyle checks by hand.
+ */
+export function notionTaskUncertainNotice(ticketNumber: number): string {
+  return `Check Notion: the task for #${ticketNumber} may not have been made or linked. Add it by hand if it's missing.`;
+}
 
 /** A resumed `#new` split whose reply can't be read back (deleted message or no admin profile). */
 export function followUpReplyLostNotice(ticketNumber: number): string {
@@ -461,6 +485,20 @@ export function createTicketDesk(ports: DeskPorts) {
     ticket: DeskTicket,
     billingType: BillingType | null,
     attachmentNames: string[],
+  ): Promise<TriageEmailSummary | null> {
+    return (await triageTicket(ticket, billingType, attachmentNames)).summary;
+  }
+
+  /**
+   * `runTriage`, also saying whether triage is settled. `complete` is false
+   * when it failed (the provider threw, or saving it did) and the Ticket
+   * wasn't marked triaged: a follow-up then stays open and runs it again.
+   * Triage that is switched off or returned nothing is complete.
+   */
+  async function triageTicket(
+    ticket: DeskTicket,
+    billingType: BillingType | null,
+    attachmentNames: string[],
     /**
      * Saves what a follow-up needs from triage (`ticket_follow_ups.triage`)
      * before the Ticket is marked triaged, so a resume never finds it
@@ -468,10 +506,10 @@ export function createTicketDesk(ports: DeskPorts) {
      * failed and the Ticket isn't marked.
      */
     persist?: (summary: TriageEmailSummary) => Promise<void>,
-  ): Promise<TriageEmailSummary | null> {
+  ): Promise<{ summary: TriageEmailSummary | null; complete: boolean }> {
     try {
       const analysis = await triage.analyze({ ticket, billingType, attachmentNames });
-      if (!analysis) return null;
+      if (!analysis) return { summary: null, complete: true };
       const result = analysis.triage;
 
       const appliedPriority = resolveTriagedPriority(ticket.priority, result.suggested_priority);
@@ -499,7 +537,7 @@ export function createTicketDesk(ports: DeskPorts) {
         category: appliedCategory,
         aiTriagedAt: nowIso(),
       });
-      if (!saved) return null;
+      if (!saved) return { summary: null, complete: false };
 
       // Internal note; last activity is intentionally not bumped.
       await store
@@ -522,10 +560,10 @@ export function createTicketDesk(ports: DeskPorts) {
         })
         .catch(logFailure("triage note insert failed"));
 
-      return summary;
+      return { summary, complete: true };
     } catch (error) {
       logFailure("triage failed")(error);
-      return null;
+      return { summary: null, complete: false };
     }
   }
 
@@ -606,26 +644,84 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Give a new Ticket its Notion task (ADR-0001), at most once. A Notion
-   * failure is logged and never undoes the Ticket. Returns false only when
-   * it failed (a follow-up then stays open); true when the task exists, was
-   * made, or sync is off.
+   * Give a new Ticket its Notion task (ADR-0001), at most once, even when
+   * Notion's answer is lost. The create is claimed right before the Notion
+   * call (`startNotionTaskCreate`) and the claim is only given back when
+   * Notion refused it, so nothing was made:
+   * - made, but saving the link failed: the task's ID is kept on the claim
+   *   and a later run links it; Notion is never asked again;
+   * - a timeout or lost connection (it may exist): Kyle is told once;
+   * - a claim another request still holds: left for a later run;
+   * - a claim whose request died (past the lease, no task ID): unknown, so
+   *   Kyle is told once.
+   * A Notion failure never undoes the Ticket. Returns false only when the
+   * task is still owed (a follow-up then stays open); true when it exists,
+   * was made, sync is off, or Kyle was told to check.
    */
   async function startNotionTask(ticket: DeskTicket, triageSummary: string | null): Promise<boolean> {
     try {
       if (await store.getTicketNotionTask(ticket.id)) return true;
+      const claim = await store.startNotionTaskCreate(ticket.id, nowIso());
+      if (claim.status === "attempted") return settleEarlierNotionCreate(ticket, claim);
       const clientPageId = await store.getOrganizationNotionClient(ticket.organizationId);
-      const created = await notion.createTask({ ticket, triageSummary, clientPageId });
-      if (!created) return true;
-      await store.saveTicketNotionTask({
-        ticketId: ticket.id,
-        organizationId: ticket.organizationId,
-        taskId: created.taskId,
-      });
-      return true;
+      let created: { taskId: string } | null;
+      try {
+        created = await notion.createTask({ ticket, triageSummary, clientPageId });
+      } catch (error) {
+        if (providerOutcomeUncertain(error)) {
+          logNotionFailure("task create (outcome unknown)")(error);
+          await tellKyleNotionCreateUncertain(ticket);
+          return true;
+        }
+        await store.releaseNotionTaskCreate(ticket.id).catch(logNotionFailure("task create release"));
+        throw error;
+      }
+      if (!created) {
+        // Sync is off: nothing was made.
+        await store.releaseNotionTaskCreate(ticket.id).catch(logNotionFailure("task create release"));
+        return true;
+      }
+      return linkNotionTask(ticket, created.taskId);
     } catch (error) {
       logNotionFailure("task create")(error);
       return false;
+    }
+  }
+
+  /**
+   * Save the link to a task Notion made. If that fails the task's ID is
+   * kept on the create claim, so a later run links it without asking
+   * Notion again. Returns whether it is linked.
+   */
+  async function linkNotionTask(ticket: DeskTicket, taskId: string): Promise<boolean> {
+    try {
+      await store.saveTicketNotionTask({ ticketId: ticket.id, organizationId: ticket.organizationId, taskId });
+      return true;
+    } catch (error) {
+      logNotionFailure(`task link for #${ticket.number} (task made; not created again)`)(error);
+      await store
+        .recordNotionTaskCreated(ticket.id, taskId)
+        .catch(logNotionFailure("task ID record"));
+      return false;
+    }
+  }
+
+  /** An earlier create claim was found: link, wait, or tell Kyle; never create. */
+  async function settleEarlierNotionCreate(
+    ticket: DeskTicket,
+    claim: Extract<NotionTaskCreateClaim, { status: "attempted" }>,
+  ): Promise<boolean> {
+    if (claim.taskId) return linkNotionTask(ticket, claim.taskId);
+    if (claim.uncertainNoticed) return true;
+    // Another request may still be waiting on Notion: leave it to finish.
+    if (clock.now().getTime() - Date.parse(claim.attemptedAt) < NOTION_CREATE_LEASE_MS) return false;
+    await tellKyleNotionCreateUncertain(ticket);
+    return true;
+  }
+
+  async function tellKyleNotionCreateUncertain(ticket: DeskTicket) {
+    if (await store.markNotionTaskCreateUncertain(ticket.id, nowIso())) {
+      await noticeToKyle(notionTaskUncertainNotice(ticket.number));
     }
   }
 
@@ -638,8 +734,10 @@ export function createTicketDesk(ports: DeskPorts) {
    * revision read with the task (every Done or reset write bumps it) and
    * on the Ticket not being Done. `alreadyToDo` skips the remote call only
    * when the sync just read exactly To do. Returns whether this call reset it.
-   * Throws on store errors; a Notion failure releases the claim (the
-   * marker stays for the next sync or reopen) and rethrows.
+   * Throws on store errors; a Notion refusal releases the claim (the marker
+   * stays for the next sync or reopen) and rethrows. A timeout keeps the
+   * claim until its lease runs out (the PATCH may still land), then the
+   * next sync takes it over and resets again.
    */
   async function resetNotionTask(
     task: { ticketId: string; taskId: string; resetPending: string | null; revision: number },
@@ -657,7 +755,13 @@ export function createTicketDesk(ports: DeskPorts) {
         try {
           await notion.setTaskStatus(current.taskId, "To do");
         } catch (error) {
-          await store.releaseNotionTaskReset(current.ticketId, token).catch(() => undefined);
+          // A timeout or lost connection may still land in Notion later: keep
+          // the claim until its lease runs out, so no later reset finishes
+          // (and lets Kyle's next Done stand) before this PATCH could land.
+          // Only a refusal gives the claim back at once.
+          if (!providerOutcomeUncertain(error)) {
+            await store.releaseNotionTaskReset(current.ticketId, token).catch(() => undefined);
+          }
           throw error;
         }
         reset = true;
@@ -695,8 +799,8 @@ export function createTicketDesk(ports: DeskPorts) {
    * Text Kyle's personal phone about a Ticket event and log the alert
    * (ADR-0002). Never for Logged tickets, except a Business-number text
    * that joins one: nobody else would see it. Failures are logged; they
-   * never undo the event. Returns false only when the gateway errored (a
-   * follow-up retries that alert); true when it was sent or isn't due.
+   * never undo the event. Returns what happened to the alert (see
+   * `sendRelayAlert`); `not_due` when none was owed.
    */
   async function relayToKyle(
     ticket: DeskTicket,
@@ -704,35 +808,65 @@ export function createTicketDesk(ports: DeskPorts) {
     messageId: string | null,
     flags: string[] = [],
     incomingChannel?: TicketChannel,
-  ): Promise<boolean> {
-    if (incomingChannel !== "text" && !sendsRelayAlert(ticket.channel)) return true;
-    const to = config.kylePersonalPhone;
-    if (!to) {
+  ): Promise<RelayAlertOutcome> {
+    if (incomingChannel !== "text" && !sendsRelayAlert(ticket.channel)) return "not_due";
+    if (!config.kylePersonalPhone) {
       console.warn(`[ticket-desk] KYLE_PERSONAL_PHONE unset; no Relay alert for #${ticket.number}`);
-      return true;
+      return "not_due";
     }
-    const body = formatRelayAlert(ticket, text, flags);
+    return sendRelayAlert({ ticketId: ticket.id, messageId, body: formatRelayAlert(ticket, text, flags) });
+  }
+
+  /**
+   * Text a Relay alert to Kyle's phone. It is logged as pending before the
+   * send, so it is never on his phone without a record: if the log fails,
+   * nothing is sent (`failed`). Until Twilio's answer is recorded, a plain
+   * reply from Kyle isn't routed by an older alert (it may answer this
+   * one). Returns:
+   * - `sent`: Twilio took it, or the gateway is disabled;
+   * - `failed`: nothing went out (the log failed, or Twilio refused it); a
+   *   follow-up retries it;
+   * - `uncertain`: it may have gone out (a timeout), so it is never sent
+   *   again; it stays pending;
+   * - `not_due`: Kyle's phone opted out or has texting off.
+   * Never throws.
+   */
+  async function sendRelayAlert(
+    alert: Omit<RelayAlert, "providerMessageId" | "sentAt" | "pending">,
+  ): Promise<RelayAlertOutcome> {
+    const to = config.kylePersonalPhone;
+    if (!to) return "not_due";
+    let alertId: string;
+    try {
+      alertId = await store.startRelayAlert({ ...alert, sentAt: nowIso() });
+    } catch (error) {
+      logFailure("Relay alert record failed; alert not sent")(error);
+      return "failed";
+    }
     let sent: Awaited<ReturnType<typeof sms.send>>;
     try {
-      sent = await sms.send({ to, body });
+      sent = await sms.send({ to, body: alert.body });
     } catch (error) {
+      if (providerOutcomeUncertain(error)) {
+        // It may be on Kyle's phone: it stays pending, and is not resent.
+        logFailure("Relay alert outcome unknown")(error);
+        return "uncertain";
+      }
       logFailure("Relay alert failed")(error);
-      return false;
+      await store.finishRelayAlert(alertId, null).catch(logFailure("Relay alert record failed"));
+      return "failed";
     }
     if (sent.optedOut || sent.textingOff) {
-      console.warn(`[ticket-desk] Kyle's phone opted out; Relay alert for #${ticket.number} not sent`);
-      return true;
+      console.warn("[ticket-desk] Kyle's phone opted out; Relay alert not sent");
+      await store.discardRelayAlert(alertId).catch(logFailure("Relay alert record failed"));
+      return "not_due";
     }
+    // If this save fails the alert stays pending: plain replies then ask
+    // Kyle for the ticket number instead of reaching an older alert.
     await store
-      .recordRelayAlert({
-        ticketId: ticket.id,
-        messageId,
-        body,
-        sentAt: nowIso(),
-        providerMessageId: sent.providerMessageId,
-      })
+      .finishRelayAlert(alertId, sent.providerMessageId)
       .catch(logFailure("Relay alert record failed"));
-    return true;
+    return "sent";
   }
 
   /** Text Kyle a notice (not an alert: it is never logged, so it can't be answered). */
@@ -829,17 +963,17 @@ export function createTicketDesk(ports: DeskPorts) {
           store.findAdminAuthor(),
         ]);
         if (!message || !author) {
-          if (await store.startTicketFollowUpSend(ticket.id, "reply")) {
-            await store.settleTicketFollowUpSend(ticket.id, "reply", "sent");
-            await noticeToKyle(followUpReplyLostNotice(ticket.number));
-          }
+          if (!(await store.startTicketFollowUpSend(ticket.id, "reply"))) return false;
+          await store.settleTicketFollowUpSend(ticket.id, "reply", "sent");
+          await noticeToKyle(followUpReplyLostNotice(ticket.number));
           return true;
         }
         delivery = { author, body: message.body };
       }
-      // Someone else started it: theirs to settle (or, if they died, the
-      // next resume's to flag as uncertain).
-      if (!(await store.startTicketFollowUpSend(ticket.id, "reply"))) return true;
+      // Someone else started it: theirs to settle. Not settled here, so the
+      // follow-up stays open: if that request died, the next resume finds
+      // the attempt and tells Kyle.
+      if (!(await store.startTicketFollowUpSend(ticket.id, "reply"))) return false;
       const delivered = await deliverKyleReply(ticket, delivery.author, delivery.body);
       await store.settleTicketFollowUpSend(ticket.id, "reply", delivered ? "sent" : "failed");
       if (!delivered) console.warn(`[ticket-desk] reply on #${ticket.number} not delivered; it stays owed`);
@@ -853,9 +987,9 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * Kyle's confirming alert for a split, like the reply: the attempt is
    * recorded before the send and the alert marked sent only after the
-   * gateway took it; a gateway error clears the attempt (still owed). An
-   * attempt with no outcome may have gone out and is not sent again.
-   * Returns whether it is settled. Never throws.
+   * gateway took it; a refused send clears the attempt (still owed). A
+   * timeout, or an attempt with no outcome, may have gone out and is not
+   * sent again. Returns whether it is settled. Never throws.
    */
   async function alertKyleAboutSplit(
     ticket: DeskTicket,
@@ -869,11 +1003,19 @@ export function createTicketDesk(ports: DeskPorts) {
         return true;
       }
       const from = followUp.splitFromTicketId ? await store.getTicket(followUp.splitFromTicketId) : null;
-      if (!(await store.startTicketFollowUpSend(ticket.id, "kyle_alert"))) return true;
+      // Someone else started it: not settled here (see deliverFollowUpReply).
+      if (!(await store.startTicketFollowUpSend(ticket.id, "kyle_alert"))) return false;
       // Confirms the new number to Kyle; plain replies now reach the new Ticket.
-      const sent = await relayToKyle(ticket, `Split from #${from?.number ?? "?"}: ${ticket.description}`, null, flags);
-      await store.settleTicketFollowUpSend(ticket.id, "kyle_alert", sent ? "sent" : "failed");
-      return sent;
+      const outcome = await relayToKyle(
+        ticket,
+        `Split from #${from?.number ?? "?"}: ${ticket.description}`,
+        null,
+        flags,
+      );
+      // An uncertain alert may be on Kyle's phone: never sent twice.
+      const settled = outcome !== "failed";
+      await store.settleTicketFollowUpSend(ticket.id, "kyle_alert", settled ? "sent" : "failed");
+      return settled;
     } catch (error) {
       logFailure("split alert failed")(error);
       return false;
@@ -887,8 +1029,9 @@ export function createTicketDesk(ports: DeskPorts) {
    * triaged), Kyle's confirming alert for a split (marked sent only after
    * it was), the Notion task (at most one per Ticket), the welcome text for
    * an assignment that saved the number (once per number). The follow-up
-   * is marked done only when a split's reply is settled and nothing failed;
-   * otherwise it stays open for a retry of the request or the daily sweep
+   * is marked done only when a split's reply is settled, triage ran (or is
+   * off) and nothing failed, and no other request is mid-send on one of
+   * its sends; otherwise it stays open for a retry of the request or the daily sweep
    * (`resumeUnfinishedFollowUps`) once the claim's lease runs out, which
    * skips whatever an earlier run finished. Never throws.
    */
@@ -901,8 +1044,9 @@ export function createTicketDesk(ports: DeskPorts) {
     try {
       let triage: FollowUpTriage | null = followUp.triage;
       let triaged = ticket;
+      let triageComplete = true;
       if (!ticket.aiTriagedAt) {
-        const summary = await runTriage(
+        const run = await triageTicket(
           ticket,
           billingType === undefined ? await textTicketBillingType(ticket) : billingType,
           [],
@@ -912,6 +1056,10 @@ export function createTicketDesk(ports: DeskPorts) {
               flags: relayTriageFlags(found),
             }),
         );
+        // A failed run (or a failed save) leaves the Ticket untriaged: the
+        // follow-up stays open, so the next resume triages it again.
+        triageComplete = run.complete;
+        const summary = run.summary;
         if (summary) {
           triaged = { ...ticket, priority: summary.appliedPriority, category: summary.appliedCategory };
           triage = { summary: summary.summary ?? null, flags: relayTriageFlags(summary) };
@@ -932,7 +1080,7 @@ export function createTicketDesk(ports: DeskPorts) {
           logFailure("welcome text failed")(error);
         }
       }
-      if (replySettled && alertSettled && notionOk && welcomeOk) {
+      if (replySettled && triageComplete && alertSettled && notionOk && welcomeOk) {
         await store.markTicketFollowUpDone(ticket.id);
       }
     } catch (error) {
@@ -1233,6 +1381,9 @@ export function createTicketDesk(ports: DeskPorts) {
     } else {
       const alert = await store.findLatestRelayAlert({ since });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
+      // Kyle may be answering an alert whose send was never confirmed: don't
+      // guess between it and an older one.
+      if (alert.pending) return { status: "rejected", reason: "unconfirmed_alert", ticketId: null };
       let ticketId = alert.ticketId;
       if (ticketId === null) {
         const unmatched = alert.unmatchedTextId
@@ -1262,29 +1413,16 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /** Text Kyle an "[unknown]" Relay alert and log it. Never throws. */
   async function relayUnmatchedToKyle(unmatched: UnmatchedText) {
-    const to = config.kylePersonalPhone;
-    if (!to) {
+    if (!config.kylePersonalPhone) {
       console.warn("[ticket-desk] KYLE_PERSONAL_PHONE unset; no Relay alert for an Unmatched text");
       return;
     }
-    try {
-      const body = formatUnmatchedAlert(unmatched.fromNumber, unmatched.body);
-      const { providerMessageId, optedOut, textingOff } = await sms.send({ to, body });
-      if (optedOut || textingOff) {
-        console.warn("[ticket-desk] Kyle's phone opted out; Unmatched text alert not sent");
-        return;
-      }
-      await store.recordRelayAlert({
-        ticketId: null,
-        unmatchedTextId: unmatched.id,
-        messageId: null,
-        body,
-        sentAt: nowIso(),
-        providerMessageId,
-      });
-    } catch (error) {
-      logFailure("Relay alert failed")(error);
-    }
+    await sendRelayAlert({
+      ticketId: null,
+      unmatchedTextId: unmatched.id,
+      messageId: null,
+      body: formatUnmatchedAlert(unmatched.fromNumber, unmatched.body),
+    });
   }
 
   /**
@@ -1700,9 +1838,13 @@ export function createTicketDesk(ports: DeskPorts) {
      * The daily sweep: finish follow-ups (`#new` splits, assignments) made in
      * the last 7 days that are not done and that nobody holds (their request
      * died, or the Notion task or welcome text failed). A split's reply is
-     * still delivered at most once. Never throws.
+     * still delivered at most once. With a `deadline` (epoch ms, by the
+     * desk's clock) it starts no follow-up after it; the rest wait for the
+     * next run. Never throws.
      */
-    async resumeUnfinishedFollowUps(): Promise<{ resumed: number; errors: number }> {
+    async resumeUnfinishedFollowUps(
+      options: { deadline?: number } = {},
+    ): Promise<{ resumed: number; errors: number }> {
       const result = { resumed: 0, errors: 0 };
       let ticketIds: string[];
       try {
@@ -1711,7 +1853,13 @@ export function createTicketDesk(ports: DeskPorts) {
         logFailure("follow-up sweep failed")(error);
         return { resumed: 0, errors: 1 };
       }
-      for (const ticketId of ticketIds) {
+      for (const [index, ticketId] of ticketIds.entries()) {
+        if (options.deadline !== undefined && clock.now().getTime() >= options.deadline) {
+          console.warn(
+            `[ticket-desk] follow-up sweep reached its time limit; ${ticketIds.length - index} left for the next run`,
+          );
+          break;
+        }
         try {
           const finish = await resumeFollowUp(ticketId);
           if (!finish) continue;

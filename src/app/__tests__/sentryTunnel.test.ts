@@ -161,6 +161,44 @@ describe("/monitoring (Sentry tunnel)", () => {
     }
   });
 
+  it("rebuilds the envelope and item headers from known fields only", () => {
+    const header = {
+      dsn: SENTRY_DSN,
+      event_id: "0123456789abcdef0123456789abcdef",
+      sent_at: "2026-12-03T10:00:00.000Z",
+      sdk: { name: "sentry.javascript.nextjs", version: "11.21.0", packages: [{ name: PHONE }] },
+      trace: { trace_id: "abc", sample_rand: 0.4785550123, nested: { phone: PHONE } },
+      forwarded_for: IP,
+      user_agent: "Mozilla/5.0 test",
+      referer: `https://www.kygrsolutions.com/admin?share=${SHARE_REF}`,
+    };
+    const itemHeader = {
+      type: "span",
+      length: 2,
+      content_type: "application/vnd.sentry.items.span.v2+json",
+      item_count: 1,
+      filename: PHONE,
+      origin: "https://www.kygrsolutions.com",
+    };
+    const raw = `${JSON.stringify(header)}\n${JSON.stringify({ ...itemHeader, length: undefined })}\n{"items":[]}\n`;
+    const result = prepareTunnelEnvelope(new TextEncoder().encode(raw));
+    if (!result.ok) throw new Error("expected ok");
+    const [sentHeader, sentItemHeader] = new TextDecoder().decode(result.body).trim().split("\n").map((line) => JSON.parse(line));
+    expect(sentHeader).toEqual({
+      event_id: header.event_id,
+      sent_at: header.sent_at,
+      dsn: SENTRY_DSN,
+      sdk: { name: "sentry.javascript.nextjs", version: "11.21.0" },
+      trace: { trace_id: "abc", sample_rand: 0.4785550123 },
+    });
+    expect(sentItemHeader).toEqual({
+      type: "span",
+      length: new TextEncoder().encode('{"items":[]}').byteLength,
+      content_type: itemHeader.content_type,
+      item_count: 1,
+    });
+  });
+
   it("prepareTunnelEnvelope keeps a header-only envelope", () => {
     const result = prepareTunnelEnvelope(new TextEncoder().encode(JSON.stringify({ dsn: SENTRY_DSN })));
     expect(result.ok).toBe(true);
