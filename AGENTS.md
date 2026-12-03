@@ -178,12 +178,19 @@ use it for texting.
   to the target database **before** deploying the `/sms` form. Without the
   table every `/sms` submission returns the generic error and stores
   nothing. Kyle applies it; agents never apply migrations to production.
-- Sentry must never see `/sms` form data. `src/lib/sentryScrub.ts` is wired
-  in `sentry.server.config.ts` (httpIntegration `ignoreRequestBody`,
-  `beforeSend`, `beforeSendSpan`) and `sentry.edge.config.ts` (`beforeSend`,
-  `beforeSendSpan`): the request body is never read, and error events and
-  spans for `/api/sms-consent` and the `/sms` page lose the body, cookies,
-  headers, query, and client IP. Keep those hooks if you change the Sentry configs. The route
+- Sentry must never see `/sms` form data, a client's texts or numbers, or a
+  shared text. `src/lib/sentryScrub.ts` is wired in `sentry.server.config.ts`
+  (httpIntegration `ignoreRequestBody`, `beforeSend`, `beforeSendSpan`) and
+  `sentry.edge.config.ts` (`beforeSend`, `beforeSendSpan`). For the
+  sensitive routes (`/api/sms-consent`, the `/sms` page, `/api/twilio/sms`,
+  `/api/share-target`, the quick-add page `/admin/tickets/new`, and
+  `/api/admin/tickets/logged` with `/suggest`) the request body is never
+  read, and error events and spans lose the body, cookies, headers, query
+  (also in span names and descriptions), and client IP. On every route the
+  value of any `kygr_share_*` handoff cookie is blanked wherever it appears.
+  Add a route to `SENSITIVE_PATHS` when it receives a client's text, number
+  or consent data. Keep those hooks if you change the Sentry configs. The
+  `/api/sms-consent` route
   catches everything it throws and logs only the error name, so nothing
   reaches `onRequestError` with submitted data in its message.
 - Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use
@@ -271,12 +278,20 @@ opens the Ticket with `?attachments=failed`, which shows that message, so
 the client never resubmits and duplicates the Ticket.
 
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
-`text`, or `logged`). Tickets also have a human-facing `number`, which
-only the database assigns: a BEFORE INSERT trigger
-(`assign_ticket_number`, `tickets_number_seq`) overwrites any supplied
-value on every insert, because the member insert policy lets a signed-in
-client insert its own Ticket and a chosen number could collide with the
-sequence. Clients have no privileges on the sequence. Never insert or
+`text`, or `logged`). Only the desk picks it: an insert by a client
+connection (`anon` or `authenticated`, e.g. through the member insert
+policies) is forced to `portal` by a BEFORE INSERT trigger
+(`force_client_channel`), so a client can't pick `logged` and silence
+every message to them; service-role writes keep what they set. Tickets
+also have a human-facing `number`, which only the database assigns and
+which never changes: a BEFORE INSERT trigger (`assign_ticket_number`,
+security definer, `tickets_number_seq`) overwrites any supplied value on
+every insert, and a BEFORE UPDATE trigger (`keep_ticket_number`) rejects
+any change. No role but the owner has any privilege on the sequence (not
+even `service_role`), and nobody has UPDATE on `tickets.number`: table
+UPDATE is replaced by column-level UPDATE on every other column, so a
+column added to `tickets` later needs its own
+`grant update (col) ... to authenticated, service_role`. Never insert or
 set `number` from code.
 `tickets.created_by` is null for Tickets with no client author (Text and
 Logged).
@@ -304,11 +319,23 @@ webhook must be configured with exactly that URL. It then calls the desk's
   after that commit (the Notion reopen, Kyle's alert) are logged on failure,
   never thrown. A text that opens a Ticket is written the same way
   (`desk_open_text_ticket`: the claim, the Text Ticket, and the text's link
-  to it as the Ticket's opener, `inbound_texts.opens_ticket`), and so are a
+  to it as the Ticket's opener, `inbound_texts.opens_ticket`; it returns the
+  new Ticket's row, so no read after the commit can fail and turn the retry
+  into a duplicate that skips the acknowledgement and follow-up), and so are a
   carrier keyword (`desk_record_text_keyword`: the claim and its
   `sms_consents` row) and an Unmatched text (`desk_record_unmatched_text`).
   An interrupted request leaves nothing behind, so the replay does the work;
   never claim a text in one write and act on it in another.
+- The desk looks the sender up before it writes, and an admin can remove
+  the number or move it to another client in between. So both
+  `desk_append_client_text` and `desk_open_text_ticket` take the per-number
+  advisory lock the assignment uses, lock the number's
+  `contact_phone_numbers` row (`for update`, which `replace_contact_phones`
+  waits on) and check it is still saved to the expected client (and that
+  the Ticket is that client's). If not they write nothing and return
+  `rerouted`, and the desk routes the text again from a fresh lookup (the
+  new client, or Unmatched); after three changes in a row it throws so
+  Twilio retries.
 - The 3-day join rule: a text joins the organization's most recently active
   Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
   reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
@@ -552,9 +579,16 @@ the task's reset as pending (`ticket_notion_tasks.reset_pending`, a token
 for that reopen) in the same transaction. While it is set the sync never
 finishes the Ticket (Kyle may have closed it in the admin with the task
 already Done in Notion): it sets the task back to To do instead. The
-reopen's follow-up does the same reset and clears the marker, only if it
-still holds the token it read, so a newer reopen's marker survives. If
-Notion fails, the marker stays for the next sync or reopen. The schedule is
+reopen's follow-up does the same reset. Both must claim it right before
+calling Notion (`desk_claim_notion_task_reset`): the claim applies only if
+the marker still holds the value they read and no live claim exists, swaps
+in a token of its own and stamps `reset_claimed_at`. Only the token's
+holder calls Notion, then clears the marker only if it still holds that
+token (a newer reopen's marker survives). So a stale read, the poll's or
+the follow-up's, never sets a task back to To do after a fresh Done. If
+Notion fails, the holder releases the claim and the marker stays for the
+next sync or reopen; a claim older than 10 minutes (longer than any
+request) belongs to a request that died and can be taken over. The schedule is
 daily because Vercel Hobby only allows daily crons; on Pro, change it to e.g.
 `*/15 * * * *`. A portal, email or admin reply is one transaction
 (`desk_post_ticket_reply`: the message, last activity, and the reopen
@@ -594,7 +628,9 @@ log secrets, challenges, magic links, or full authentication assertions.
 ## Database work
 
 Use a new timestamped file in `supabase/migrations/` for schema changes. Do not
-rewrite an applied migration. Preserve RLS and grants, and consider both admin
+rewrite an applied migration. `20261202160000_sms_consents.sql` (#175) is
+applied in production: never edit it; a change to `sms_consents` goes in a
+new migration. Preserve RLS and grants, and consider both admin
 and organization-member access for CRM tables. Grant table privileges
 explicitly (`grant select ... to authenticated` next to the RLS policies for
 anything the signed-in connection reads); new tables don't get default

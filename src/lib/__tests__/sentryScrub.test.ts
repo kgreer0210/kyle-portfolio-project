@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
-  ignoreSmsConsentRequestBody,
+  ignoreSensitiveRequestBody,
+  isSensitiveUrl,
   isSmsConsentUrl,
   isSmsFormUrl,
-  scrubSmsConsentEvent,
-  scrubSmsConsentSpan,
+  scrubSensitiveEvent,
+  scrubSensitiveSpan,
 } from "@/lib/sentryScrub";
 
 // Dummy form data only.
@@ -65,7 +66,7 @@ describe("isSmsConsentUrl", () => {
     "http://localhost:3000/API/SMS-CONSENT#frag",
   ])("matches %s", (url) => {
     expect(isSmsConsentUrl(url)).toBe(true);
-    expect(ignoreSmsConsentRequestBody(url)).toBe(true);
+    expect(ignoreSensitiveRequestBody(url)).toBe(true);
   });
 
   it.each(["/api/contact", "/sms", "/api/sms-consent-extra", "/api/sms", "", undefined, 42])(
@@ -85,7 +86,7 @@ describe("isSmsFormUrl", () => {
     "/api/sms-consent",
   ])("matches %s", (url) => {
     expect(isSmsFormUrl(url)).toBe(true);
-    expect(ignoreSmsConsentRequestBody(url)).toBe(true);
+    expect(ignoreSensitiveRequestBody(url)).toBe(true);
   });
 
   it.each(["/", "/smsx", "/sms/other", "/privacy", "", undefined])("does not match %s", (url) => {
@@ -93,9 +94,9 @@ describe("isSmsFormUrl", () => {
   });
 });
 
-describe("scrubSmsConsentEvent", () => {
+describe("scrubSensitiveEvent", () => {
   it("removes cookies, headers, query, and IP for the /sms page", () => {
-    const event = scrubSmsConsentEvent({
+    const event = scrubSensitiveEvent({
       transaction: "GET /sms",
       request: {
         url: "https://www.kygrsolutions.com/sms?status=checked",
@@ -110,7 +111,7 @@ describe("scrubSmsConsentEvent", () => {
   });
 
   it("removes the form body, cookies, headers, query, and IP for /api/sms-consent", () => {
-    const event = scrubSmsConsentEvent(smsConsentEvent());
+    const event = scrubSensitiveEvent(smsConsentEvent());
 
     expect(event.request).toEqual({
       url: "https://www.kygrsolutions.com/api/sms-consent",
@@ -127,19 +128,19 @@ describe("scrubSmsConsentEvent", () => {
     const byContext = smsConsentEvent();
     delete (byContext.request as { url?: string }).url;
     byContext.transaction = "";
-    assertNoFormData(scrubSmsConsentEvent(byContext));
+    assertNoFormData(scrubSensitiveEvent(byContext));
 
     const byTransaction = smsConsentEvent();
     delete (byTransaction.request as { url?: string }).url;
     byTransaction.contexts = { nextjs: {} as never };
-    assertNoFormData(scrubSmsConsentEvent(byTransaction));
+    assertNoFormData(scrubSensitiveEvent(byTransaction));
   });
 
   it("handles a urlencoded string body", () => {
     const event = smsConsentEvent();
     (event.request as { data: unknown }).data =
       `name=Test+Visitor&phone=${encodeURIComponent(PHONE_LOCAL)}&consent=on&consentVersion=v`;
-    assertNoFormData(scrubSmsConsentEvent(event));
+    assertNoFormData(scrubSensitiveEvent(event));
   });
 
   it("leaves events for other routes unchanged", () => {
@@ -156,18 +157,18 @@ describe("scrubSmsConsentEvent", () => {
       contexts: { nextjs: { request_path: "/api/contact" } },
     };
     const event = structuredClone(original);
-    expect(scrubSmsConsentEvent(event)).toEqual(original);
+    expect(scrubSensitiveEvent(event)).toEqual(original);
   });
 
   it("leaves events with no request at all unchanged", () => {
     const event = { message: "plain", user: { ip_address: "198.51.100.1" } };
-    expect(scrubSmsConsentEvent(structuredClone(event))).toEqual(event);
+    expect(scrubSensitiveEvent(structuredClone(event))).toEqual(event);
   });
 });
 
-describe("scrubSmsConsentSpan", () => {
+describe("scrubSensitiveSpan", () => {
   it("removes body, header, cookie, query, and IP attributes from /api/sms-consent spans", () => {
-    const span = scrubSmsConsentSpan({
+    const span = scrubSensitiveSpan({
       name: "POST /api/sms-consent",
       attributes: {
         "http.request.method": "POST",
@@ -190,7 +191,7 @@ describe("scrubSmsConsentSpan", () => {
   });
 
   it("matches a span by its URL attribute and scrubs static-lifecycle span data", () => {
-    const span = scrubSmsConsentSpan({
+    const span = scrubSensitiveSpan({
       description: "handler",
       data: {
         "url.path": "/api/sms-consent",
@@ -201,7 +202,7 @@ describe("scrubSmsConsentSpan", () => {
   });
 
   it("removes query, cookie, and header attributes from /sms page spans", () => {
-    const span = scrubSmsConsentSpan({
+    const span = scrubSensitiveSpan({
       name: "GET /sms",
       attributes: {
         "url.full": "https://www.kygrsolutions.com/sms?status=checked",
@@ -226,6 +227,182 @@ describe("scrubSmsConsentSpan", () => {
         "http.request.header.cookie": "a=b",
       },
     };
-    expect(scrubSmsConsentSpan(structuredClone(original))).toEqual(original);
+    expect(scrubSensitiveSpan(structuredClone(original))).toEqual(original);
+  });
+});
+
+// Synthetic client data for the texting and share routes.
+const CLIENT_PHONE = "+14785550188";
+const CLIENT_TEXT = "Synthetic client text: please swap the hero image";
+const SHARE_COOKIE_VALUE = "eyJyZWYiOiJhYmMiLCJ0ZXh0IjoiU3ludGhldGljIn0";
+const SHARE_REF = "0123456789abcdef0123456789abcdef";
+
+function assertNoClientData(value: unknown) {
+  const text = JSON.stringify(value);
+  for (const needle of [
+    CLIENT_PHONE,
+    encodeURIComponent(CLIENT_PHONE),
+    "4785550188",
+    CLIENT_TEXT,
+    encodeURIComponent(CLIENT_TEXT),
+    "swap the hero",
+    SHARE_COOKIE_VALUE,
+    SHARE_REF,
+    "203.0.113.9",
+    "twilio-signature-value",
+  ]) {
+    expect(text).not.toContain(needle);
+  }
+}
+
+describe("isSensitiveUrl", () => {
+  it.each([
+    "/api/twilio/sms",
+    "https://www.kygrsolutions.com/api/twilio/sms?x=1",
+    "/api/share-target",
+    "/admin/tickets/new",
+    `/admin/tickets/new?share=${SHARE_REF}`,
+    "/api/admin/tickets/logged",
+    "/api/admin/tickets/logged/suggest",
+    "/sms",
+    "/api/sms-consent",
+  ])("matches %s", (url) => {
+    expect(isSensitiveUrl(url)).toBe(true);
+    expect(ignoreSensitiveRequestBody(url)).toBe(true);
+  });
+
+  it.each(["/api/twilio", "/api/twilio/sms/x", "/admin/tickets", "/admin/tickets/123", "/api/contact"])(
+    "does not match %s",
+    (url) => {
+      expect(isSensitiveUrl(url)).toBe(false);
+      expect(ignoreSensitiveRequestBody(url)).toBe(false);
+    },
+  );
+});
+
+describe("texting and share routes", () => {
+  it("strips the Twilio webhook's form body, signature, query, and IP from error events", () => {
+    const event = scrubSensitiveEvent({
+      message: "boom",
+      transaction: "POST /api/twilio/sms",
+      request: {
+        url: `https://www.kygrsolutions.com/api/twilio/sms?From=${encodeURIComponent(CLIENT_PHONE)}`,
+        data: `From=${encodeURIComponent(CLIENT_PHONE)}&Body=${encodeURIComponent(CLIENT_TEXT)}&MessageSid=SM1`,
+        headers: { "x-twilio-signature": "twilio-signature-value", "x-real-ip": "203.0.113.9" },
+        cookies: {},
+        query_string: `From=${encodeURIComponent(CLIENT_PHONE)}`,
+      },
+      user: { ip_address: "203.0.113.9" },
+      contexts: { nextjs: { request_path: "/api/twilio/sms" } },
+    });
+    expect(event.request).toEqual({ url: "https://www.kygrsolutions.com/api/twilio/sms" });
+    expect(event.message).toBe("boom");
+    assertNoClientData(event);
+  });
+
+  it("strips the Twilio webhook's body and query from spans, matched by URL attribute", () => {
+    const span = scrubSensitiveSpan({
+      name: "POST",
+      attributes: {
+        "http.request.method": "POST",
+        "http.target": `/api/twilio/sms?From=${encodeURIComponent(CLIENT_PHONE)}`,
+        "http.request.body.data": JSON.stringify({ From: CLIENT_PHONE, Body: CLIENT_TEXT }),
+        "http.request.header.x_twilio_signature": "twilio-signature-value",
+        "client.address": "203.0.113.9",
+        "http.response.status_code": 200,
+      },
+    });
+    expect(span.attributes).toEqual({
+      "http.request.method": "POST",
+      "http.target": "/api/twilio/sms",
+      "http.response.status_code": 200,
+    });
+    assertNoClientData(span);
+  });
+
+  it("strips the shared text from /api/share-target events and spans", () => {
+    const event = scrubSensitiveEvent({
+      transaction: "POST /api/share-target",
+      request: {
+        url: "https://www.kygrsolutions.com/api/share-target",
+        data: { text: CLIENT_TEXT, title: CLIENT_PHONE },
+        headers: { "content-type": "multipart/form-data" },
+      },
+    });
+    assertNoClientData(event);
+
+    const span = scrubSensitiveSpan({
+      name: "POST /api/share-target",
+      attributes: {
+        "http.request.body.data": `text=${encodeURIComponent(CLIENT_TEXT)}`,
+        "url.path": "/api/share-target",
+      },
+    });
+    expect(span.attributes).toEqual({ "url.path": "/api/share-target" });
+    assertNoClientData(span);
+  });
+
+  it("strips the handoff cookie and ?share= query from quick-add page events", () => {
+    const event = scrubSensitiveEvent({
+      transaction: `GET /admin/tickets/new?share=${SHARE_REF}`,
+      request: {
+        url: `https://www.kygrsolutions.com/admin/tickets/new?share=${SHARE_REF}`,
+        cookies: { kygr_share_0: SHARE_COOKIE_VALUE, "sb-auth": "x" },
+        headers: { cookie: `kygr_share_0=${SHARE_COOKIE_VALUE}; sb-auth=x` },
+        query_string: `share=${SHARE_REF}`,
+      },
+    });
+    expect(event.transaction).toBe("GET /admin/tickets/new");
+    expect(event.request).toEqual({ url: "https://www.kygrsolutions.com/admin/tickets/new" });
+    assertNoClientData(event);
+  });
+
+  it("strips the query from quick-add span names and descriptions", () => {
+    const span = scrubSensitiveSpan({
+      name: `GET /admin/tickets/new?share=${SHARE_REF}`,
+      description: `GET /admin/tickets/new?share=${SHARE_REF}`,
+      attributes: {
+        "url.full": `https://www.kygrsolutions.com/admin/tickets/new?share=${SHARE_REF}`,
+        "http.request.header.cookie": `kygr_share_0=${SHARE_COOKIE_VALUE}`,
+      },
+    });
+    expect(span.name).toBe("GET /admin/tickets/new");
+    expect(span.description).toBe("GET /admin/tickets/new");
+    expect(span.attributes).toEqual({ "url.full": "https://www.kygrsolutions.com/admin/tickets/new" });
+    assertNoClientData(span);
+  });
+
+  it("strips the logged-ticket post body", () => {
+    const span = scrubSensitiveSpan({
+      name: "POST /api/admin/tickets/logged",
+      attributes: { "http.request.body.data": JSON.stringify({ body: CLIENT_TEXT }) },
+    });
+    assertNoClientData(span);
+  });
+
+  it("blanks the handoff cookie wherever it appears, on any route", () => {
+    const event = scrubSensitiveEvent({
+      message: "render failed",
+      transaction: "GET /admin/tickets",
+      request: {
+        url: "https://www.kygrsolutions.com/admin/tickets",
+        cookies: { kygr_share_1: SHARE_COOKIE_VALUE, other: "kept" },
+        headers: { cookie: `a=1; kygr_share_0=${SHARE_COOKIE_VALUE}; b=2` },
+      },
+      extra: { note: `saw kygr_share_2=${SHARE_COOKIE_VALUE}` },
+      breadcrumbs: [{ message: `cookie kygr_share_0=${SHARE_COOKIE_VALUE}` }],
+    } as Parameters<typeof scrubSensitiveEvent>[0]);
+    assertNoClientData(event);
+    expect(event.request?.cookies).toEqual({ kygr_share_1: "[Filtered]", other: "kept" });
+    expect(event.request?.headers).toEqual({ cookie: "a=1; kygr_share_0=[Filtered]; b=2" });
+    expect(event.request?.url).toBe("https://www.kygrsolutions.com/admin/tickets");
+
+    const span = scrubSensitiveSpan({
+      name: "middleware GET",
+      description: `GET /login?next=x kygr_share_0=${SHARE_COOKIE_VALUE}`,
+      attributes: { "http.request.header.cookie": `kygr_share_0=${SHARE_COOKIE_VALUE}; a=b` },
+    });
+    assertNoClientData(span);
+    expect(span.attributes).toEqual({ "http.request.header.cookie": "kygr_share_0=[Filtered]; a=b" });
   });
 });

@@ -146,6 +146,12 @@ export type SetTicketStateResult =
   | { status: "not_found" }
   | { status: "conflict" };
 
+/**
+ * How many times a client text is routed again when its number is saved,
+ * removed or moved to another client between the lookup and the write.
+ */
+const MAX_ROUTING_ATTEMPTS = 3;
+
 /*
  * Every text a client can get from the Business number. Each names the
  * brand, because carriers check the campaign's sample messages against
@@ -532,9 +538,37 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
+   * Reset a task to To do in Notion for the marker value `read`, only as
+   * the claim's holder: the claim re-checks the marker right before the
+   * remote call and swaps in a token of its own, so a stale read (the
+   * sync's, or a reopen's whose reset someone else already did) never
+   * PATCHes Notion after a fresh Done. `alreadyToDo` skips the remote call
+   * when the sync just read To do. Returns whether this call reset it.
+   * Throws on store errors; a Notion failure releases the claim (the
+   * marker stays for the next sync or reopen) and rethrows.
+   */
+  async function resetNotionTask(
+    task: { ticketId: string; taskId: string; resetPending: string | null },
+    alreadyToDo = false,
+  ): Promise<boolean> {
+    const token = await store.claimNotionTaskReset(task.ticketId, task.resetPending);
+    if (!token) return false;
+    if (!alreadyToDo) {
+      try {
+        await notion.setTaskStatus(task.taskId, "To do");
+      } catch (error) {
+        await store.releaseNotionTaskReset(task.ticketId, token).catch(() => undefined);
+        throw error;
+      }
+    }
+    await store.finishNotionTaskReset(task.ticketId, token);
+    return !alreadyToDo;
+  }
+
+  /**
    * A Done Ticket was reopened: set its Notion task back to To do. The
    * reopen itself marked the reset as pending (in the same transaction),
-   * so until it is cleared here the sync never finishes the Ticket from the
+   * so until it is cleared the sync never finishes the Ticket from the
    * task's old Done. If Notion fails the marker stays, and the next sync
    * or reopen does the reset.
    */
@@ -543,13 +577,7 @@ export function createTicketDesk(ports: DeskPorts) {
       const task = await store.getTicketNotionTask(ticketId);
       // Nothing pending: no task, or a sync already reset it.
       if (!task || (task.resetPending === null && task.status !== "Done")) return;
-      try {
-        await notion.setTaskStatus(task.taskId, "To do");
-      } catch (error) {
-        logNotionFailure("task reopen")(error);
-        return;
-      }
-      await store.finishNotionTaskReset(ticketId, task.resetPending);
+      await resetNotionTask(task);
     } catch (error) {
       logNotionFailure("task reopen")(error);
     }
@@ -711,21 +739,24 @@ export function createTicketDesk(ports: DeskPorts) {
    * A saved client's text joins their latest Ticket. The claim, the message
    * and the Ticket update commit together (`appendClientText`), so a retried
    * webhook finds the claim and posts nothing; what follows (the Notion
-   * reopen, Kyle's Relay alert) never throws.
+   * reopen, Kyle's Relay alert) never throws. `rerouted` means the number
+   * left that client after the lookup: nothing was written, route again.
    */
   async function joinClientText(
     input: ClientTextInput,
     contact: TextContact,
     latest: DeskTicket,
     receivedAt: string,
-  ): Promise<ClientTextResult> {
+  ): Promise<ClientTextResult | "rerouted"> {
     const body = textBodyWithMedia(input.body, input.mediaCount);
     const appended = await store.appendClientText({
       claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt },
+      organizationId: contact.organizationId,
       ticketId: latest.id,
       body,
     });
-    if (!appended) return { status: "duplicate" };
+    if (appended.status === "rerouted") return "rerouted";
+    if (appended.status === "duplicate") return { status: "duplicate" };
 
     if (appended.previousStatus === "done") {
       await reopenNotionTask(latest.id);
@@ -736,23 +767,26 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * A saved client's text opens a Text Ticket. The claim, the Ticket and the
-   * text's link to it commit together (`openTextTicket`), so an interrupted
-   * request leaves nothing (the retry opens it) or a Ticket whose replies
-   * can be texted back; a retry after that finds the claim.
+   * text's link to it commit together (`openTextTicket`), which returns the
+   * Ticket itself, so an interrupted request leaves nothing (the retry opens
+   * it) or a Ticket whose replies can be texted back; a retry after that
+   * finds the claim. `rerouted` as for `joinClientText`.
    */
   async function openTextTicket(
     input: ClientTextInput,
     contact: TextContact,
     receivedAt: string,
-  ): Promise<ClientTextResult> {
-    const ticket = await store.openTextTicket({
+  ): Promise<ClientTextResult | "rerouted"> {
+    const opened = await store.openTextTicket({
       claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt },
       organizationId: contact.organizationId,
       // Clients describe what they need; triage (and Kyle) set the rest.
       title: textTicketTitle(input.body),
       description: textBodyWithMedia(input.body, input.mediaCount),
     });
-    if (!ticket) return { status: "duplicate" };
+    if (opened.status === "rerouted") return "rerouted";
+    if (opened.status === "duplicate") return { status: "duplicate" };
+    const { ticket } = opened;
 
     await sendText({ to: contact.phoneE164, body: TEXT_ACKNOWLEDGEMENT });
 
@@ -988,27 +1022,31 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * Route a client's (non-keyword) text by its sender: a saved number joins
-   * or opens a Ticket; any other becomes an Unmatched text. If the number
-   * was saved between the lookup and recording it (an assignment), look it
-   * up again and route it as a client text, once.
+   * or opens a Ticket; any other becomes an Unmatched text. Each write
+   * re-checks the number's owner under its lock, so if an admin saves,
+   * removes or moves the number between the lookup and the write, nothing
+   * is written and the text is routed again from a fresh lookup (to the
+   * new client, or Unmatched). After a few such changes in a row, throw so
+   * the provider retries later.
    */
   async function routeClientText(input: ClientTextInput): Promise<ClientTextResult> {
-    let contact = await store.findContactByPhone(input.from);
-    if (!contact) {
-      const unmatched = await receiveUnmatchedText(input);
-      if (unmatched !== "matched") return unmatched;
-      contact = await store.findContactByPhone(input.from);
-      // Saved, then removed again before this read: let the provider retry.
-      if (!contact) throw new Error("Client text: sender's number changed while routing");
-    }
+    for (let attempt = 0; attempt < MAX_ROUTING_ATTEMPTS; attempt += 1) {
+      const contact = await store.findContactByPhone(input.from);
+      if (!contact) {
+        const unmatched = await receiveUnmatchedText(input);
+        if (unmatched === "matched") continue;
+        return unmatched;
+      }
 
-    const receivedAt = nowIso();
-    const latest = await store.findLatestTicket(contact.organizationId);
-    if (latest && textJoinsTicket(latest, clock.now())) {
-      return joinClientText(input, contact, latest, receivedAt);
+      const receivedAt = nowIso();
+      const latest = await store.findLatestTicket(contact.organizationId);
+      const routed =
+        latest && textJoinsTicket(latest, clock.now())
+          ? await joinClientText(input, contact, latest, receivedAt)
+          : await openTextTicket(input, contact, receivedAt);
+      if (routed !== "rerouted") return routed;
     }
-
-    return openTextTicket(input, contact, receivedAt);
+    throw new Error("Client text: sender's number changed while routing");
   }
 
   function statusNote(from: TicketStatus, to: TicketStatus): string {
@@ -1370,11 +1408,8 @@ export function createTicketDesk(ports: DeskPorts) {
           const notionDone = (await notion.getTaskStatus(task.taskId)) === "Done";
 
           if (task.resetPending !== null || task.status === "Done") {
-            if (notionDone) {
-              await notion.setTaskStatus(task.taskId, "To do");
-              result.reopened += 1;
-            }
-            await store.finishNotionTaskReset(task.ticketId, task.resetPending);
+            // Only as the current token's holder (see resetNotionTask).
+            if (await resetNotionTask(task, !notionDone)) result.reopened += 1;
             continue;
           }
 

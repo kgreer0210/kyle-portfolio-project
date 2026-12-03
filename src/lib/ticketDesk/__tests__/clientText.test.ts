@@ -378,3 +378,99 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
     ]);
   });
 });
+
+describe("ticket desk: a number removed or moved while its text is routed", () => {
+  function withGlobex() {
+    const world = setup();
+    world.store.addOrganization({ id: "org-2", name: "Globex", memberEmails: ["hank@globex.com"] });
+    return world;
+  }
+
+  /** Run `change` once, right after the desk's next lookup of Jane's number. */
+  function afterLookup(world: ReturnType<typeof setup>, change: () => void) {
+    const lookup = world.store.findContactByPhone.bind(world.store);
+    let done = false;
+    world.store.findContactByPhone = async (phone) => {
+      const found = await lookup(phone);
+      if (!done && phone === janePhone) {
+        done = true;
+        change();
+      }
+      return found;
+    };
+  }
+
+  it("a joining text whose number was removed becomes an Unmatched text, not Acme's message", async () => {
+    const world = withGlobex();
+    const first = await world.desk.receiveClientText(text("The contact form is broken again"));
+    if (first.status !== "opened") throw new Error("expected a new Ticket");
+    afterLookup(world, () => world.store.removeContactPhone(janePhone));
+
+    const result = await world.desk.receiveClientText(text("Synthetic private follow-up"));
+
+    expect(result.status).toBe("unmatched");
+    expect(world.store.messagesFor(first.ticket.id).map((m) => m.body)).not.toContain(
+      "Synthetic private follow-up",
+    );
+    expect(world.store.unmatchedTexts.map((u) => u.body)).toEqual(["Synthetic private follow-up"]);
+  });
+
+  it("a joining text whose number moved to another client goes to that client", async () => {
+    const world = withGlobex();
+    const first = await world.desk.receiveClientText(text("The contact form is broken again"));
+    if (first.status !== "opened") throw new Error("expected a new Ticket");
+    afterLookup(world, () => {
+      world.store.removeContactPhone(janePhone);
+      world.store.addContactPhone({ organizationId: "org-2", contactName: "Jane", phoneE164: janePhone });
+    });
+
+    const result = await world.desk.receiveClientText(text("Synthetic private follow-up"));
+
+    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-2" } });
+    expect(world.store.messagesFor(first.ticket.id)).toEqual([]);
+    expect(world.store.unmatchedTexts).toEqual([]);
+  });
+
+  it("an opening text whose number moved opens the Ticket for the new client only", async () => {
+    const world = withGlobex();
+    afterLookup(world, () => {
+      world.store.removeContactPhone(janePhone);
+      world.store.addContactPhone({ organizationId: "org-2", contactName: "Jane", phoneE164: janePhone });
+    });
+
+    const result = await world.desk.receiveClientText(text("Synthetic new request"));
+
+    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-2" } });
+    expect([...world.store.tickets.values()].map((t) => t.organizationId)).toEqual(["org-2"]);
+    expect(world.store.inboundTexts).toHaveLength(1);
+  });
+
+  it("an opening text whose number was removed becomes an Unmatched text", async () => {
+    const world = withGlobex();
+    afterLookup(world, () => world.store.removeContactPhone(janePhone));
+
+    const result = await world.desk.receiveClientText(text("Synthetic new request"));
+
+    expect(result.status).toBe("unmatched");
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.sms.sent.filter((m) => m.to === janePhone)).toEqual([]);
+  });
+
+  it("throws, writing nothing, if the number keeps changing, so the provider retries", async () => {
+    const world = withGlobex();
+    const lookup = world.store.findContactByPhone.bind(world.store);
+    let owner = "org-1";
+    world.store.findContactByPhone = async (phone) => {
+      const found = await lookup(phone);
+      // Every lookup is stale by the time of the write.
+      owner = owner === "org-1" ? "org-2" : "org-1";
+      world.store.removeContactPhone(janePhone);
+      world.store.addContactPhone({ organizationId: owner, contactName: "Jane", phoneE164: janePhone });
+      return found;
+    };
+
+    await expect(world.desk.receiveClientText(text("Synthetic new request"))).rejects.toThrow();
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.inboundTexts).toEqual([]);
+  });
+});

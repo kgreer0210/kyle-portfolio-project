@@ -93,11 +93,15 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
   /** Each Ticket's Notion task, by Ticket ID. */
   readonly notionTasks: Map<string, TicketNotionTask>;
+  /** Let every live Notion reset claim's lease run out (a crashed holder). */
+  expireNotionResetClaims(): void;
   /** Unmatched texts (admin-only), oldest first. */
   readonly unmatchedTexts: UnmatchedText[];
   addOrganization(organization: FakeOrganization): FakeOrganization;
   /** Save a contact's mobile number, as Client setup does. */
   addContactPhone(phone: FakeContactPhone): FakeContactPhone;
+  /** Remove a saved number, as an admin's Client setup save would. */
+  removeContactPhone(phoneE164: string): void;
   /** Seed an existing Ticket; unspecified fields get sensible defaults. */
   seedTicket(ticket: Partial<DeskTicket> & { organizationId: string }): DeskTicket;
   messagesFor(ticketId: string): DeskMessage[];
@@ -124,6 +128,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const nextRevision = () => `rev-${(revisionSeq += 1)}`;
   // Stands in for gen_random_uuid() on ticket_notion_tasks.reset_pending.
   let resetSeq = 0;
+  // Tickets whose Notion reset is claimed (reset_claimed_at within the lease).
+  const claimedResets = new Set<string>();
 
   /**
    * A Done Ticket was reopened: in the same fake transaction, mark its
@@ -132,6 +138,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   function markNotionResetPending(ticketId: string) {
     const task = notionTasks.get(ticketId);
     if (task) notionTasks.set(ticketId, { ...task, resetPending: `reset-${(resetSeq += 1)}` });
+    // A new reopen starts unclaimed (reset_claimed_at = null).
+    claimedResets.delete(ticketId);
   }
 
   function insertMessage(input: NewMessage): DeskMessage {
@@ -163,6 +171,13 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
    * claimed; with `interruptNextIntake`, the claim is rolled back and the
    * call throws, like a transaction that failed after its first insert.
    */
+  /** Whether the number is saved to that client right now (the RPCs' re-check). */
+  function numberSavedTo(phoneE164: string, organizationId: string): boolean {
+    return contactPhones.some(
+      (entry) => entry.phoneE164 === phoneE164 && entry.organizationId === organizationId,
+    );
+  }
+
   function claimInTransaction(claim: InboundTextClaim, opensTicket = false): boolean {
     if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
       return false;
@@ -242,6 +257,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     addContactPhone(phone) {
       contactPhones.push(phone);
       return phone;
+    },
+
+    removeContactPhone(phoneE164) {
+      const index = contactPhones.findIndex((entry) => entry.phoneE164 === phoneE164);
+      if (index >= 0) contactPhones.splice(index, 1);
     },
 
     seedTicket(seed) {
@@ -365,7 +385,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async openTextTicket({ claim, organizationId, title, description }) {
       // One transaction, like desk_open_text_ticket: all or nothing.
-      if (!claimInTransaction(claim, true)) return null;
+      if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return { status: "duplicate" as const };
+      }
+      if (!numberSavedTo(claim.fromNumber, organizationId)) return { status: "rerouted" as const };
+      if (!claimInTransaction(claim, true)) return { status: "duplicate" as const };
       const ticket = insertTicket({
         organizationId,
         createdBy: null,
@@ -378,7 +402,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         createdAt: claim.receivedAt,
       });
       inboundTexts[inboundTexts.length - 1].ticketId = ticket.id;
-      return ticket;
+      return { status: "opened" as const, ticket: { ...ticket } };
     },
 
     async recordTextKeyword({ claim, consent }) {
@@ -390,13 +414,18 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return true;
     },
 
-    async appendClientText({ claim, ticketId, body }) {
+    async appendClientText({ claim, organizationId, ticketId, body }) {
       // One transaction, like desk_append_client_text: all or nothing.
       if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return null;
+        return { status: "duplicate" as const };
       }
       const ticket = tickets.get(ticketId);
       if (!ticket) throw new Error(`No ticket ${ticketId}`);
+      // The number must still be saved to the Ticket's client (it may have
+      // been removed or moved since the desk's lookup).
+      if (ticket.organizationId !== organizationId || !numberSavedTo(claim.fromNumber, organizationId)) {
+        return { status: "rerouted" as const };
+      }
       const message = insertMessage({
         ticketId,
         organizationId: ticket.organizationId,
@@ -414,7 +443,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         ...(reopens ? { status: "open" as const, doneAt: null } : {}),
       });
       if (ticket.status === "done") markNotionResetPending(ticketId);
-      return { messageId: message.id, previousStatus: ticket.status };
+      return { status: "appended" as const, messageId: message.id, previousStatus: ticket.status };
     },
 
     async findTextNumberForTicket(ticketId) {
@@ -478,16 +507,35 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       notionTasks.set(ticketId, { ticketId, taskId, status: "To do", resetPending: null });
     },
 
-    async finishNotionTaskReset(ticketId, resetPending) {
+    async claimNotionTaskReset(ticketId, resetPending) {
+      // Like desk_claim_notion_task_reset: one atomic compare-and-swap.
       const task = notionTasks.get(ticketId);
-      if (!task) return false;
+      if (!task) return null;
       const matches =
         resetPending === null
           ? task.resetPending === null && task.status === "Done"
           : task.resetPending === resetPending;
-      if (!matches) return false;
+      if (!matches || claimedResets.has(ticketId)) return null;
+      const token = `reset-${(resetSeq += 1)}`;
+      notionTasks.set(ticketId, { ...task, resetPending: token });
+      claimedResets.add(ticketId);
+      return token;
+    },
+
+    async finishNotionTaskReset(ticketId, token) {
+      const task = notionTasks.get(ticketId);
+      if (!task || task.resetPending !== token) return false;
       notionTasks.set(ticketId, { ...task, status: "To do", resetPending: null });
+      claimedResets.delete(ticketId);
       return true;
+    },
+
+    async releaseNotionTaskReset(ticketId, token) {
+      if (notionTasks.get(ticketId)?.resetPending === token) claimedResets.delete(ticketId);
+    },
+
+    expireNotionResetClaims() {
+      claimedResets.clear();
     },
 
     async completeTicketFromNotion({ ticketId, expectedRevision, at, note }) {

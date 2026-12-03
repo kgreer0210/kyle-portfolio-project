@@ -32,22 +32,22 @@ set role service_role;
 do $$
 declare
   r record;
-  v_count int;
 begin
   select * into r from public.desk_append_client_text(
-    'SMjoin1', '+14785550101', '2026-12-02 10:00Z',
+    'SMjoin1', '+14785550101', '2026-12-02 10:00Z', '00000000-0000-0000-0000-00000000c001'::uuid,
     '00000000-0000-0000-0000-0000000000f1'::uuid, 'the one on the home page');
-  assert r.message_id is not null, 'append: expected a message id';
-  assert r.previous_status = 'done', 'append: expected previous status done';
+  assert r.out_status = 'appended', 'append: appended';
+  assert r.out_message_id is not null, 'append: expected a message id';
+  assert r.out_previous_status = 'done', 'append: expected previous status done';
   assert (select status from public.tickets where number = 1) = 'open', 'append: Done Ticket reopens';
   assert (select done_at from public.tickets where number = 1) is null, 'append: done_at cleared';
-  assert (select message_id from public.inbound_texts where provider_message_id = 'SMjoin1') = r.message_id,
+  assert (select message_id from public.inbound_texts where provider_message_id = 'SMjoin1') = r.out_message_id,
     'append: inbound text links its message';
 
-  select count(*) into v_count from public.desk_append_client_text(
-    'SMjoin1', '+14785550101', '2026-12-02 10:01Z',
+  select * into r from public.desk_append_client_text(
+    'SMjoin1', '+14785550101', '2026-12-02 10:01Z', '00000000-0000-0000-0000-00000000c001'::uuid,
     '00000000-0000-0000-0000-0000000000f1'::uuid, 'the one on the home page');
-  assert v_count = 0, 'append retry: expected no row';
+  assert r.out_status = 'duplicate', 'append retry: duplicate';
   assert (select count(*) from public.ticket_messages where body = 'the one on the home page') = 1,
     'append retry: expected one message';
 end $$;
@@ -57,7 +57,8 @@ do $$
 begin
   begin
     perform public.desk_append_client_text(
-      'SMjoin2', '+14785550101', '2026-12-02 10:02Z', gen_random_uuid(), 'lost?');
+      'SMjoin2', '+14785550101', '2026-12-02 10:02Z', '00000000-0000-0000-0000-00000000c001'::uuid,
+      gen_random_uuid(), 'lost?');
     assert false, 'append to unknown ticket: expected an error';
   exception when no_data_found or foreign_key_violation then
     null;
@@ -250,17 +251,27 @@ begin
   assert (select count(*) from public.tickets) = v_tickets, 'split again: no new Ticket';
 end $$;
 
--- 6. A text that opens a Text Ticket: claim, Ticket and link in one call;
---    a retry opens nothing, and a failure leaves no claim.
+-- 6. A text that opens a Text Ticket: claim, Ticket and link in one call,
+--    returning the new Ticket's row; a retry opens nothing, and a failure
+--    leaves no claim.
 do $$
 declare
+  r record;
   v_ticket uuid;
-  v_again uuid;
 begin
-  v_ticket := public.desk_open_text_ticket(
+  select * into r from public.desk_open_text_ticket(
     'SMopen1', '+14785550101', '2026-12-02 11:00Z',
     '00000000-0000-0000-0000-00000000c001', 'The form is broken', 'The form is broken');
+  assert r.out_status = 'opened', 'open: opened';
+  v_ticket := (r.out_ticket ->> 'id')::uuid;
   assert v_ticket is not null, 'open: expected a Ticket';
+  assert (r.out_ticket ->> 'number')::bigint = (select number from public.tickets where id = v_ticket),
+    'open: returns the assigned number';
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Acme', 'open: returns the client''s name';
+  assert (r.out_ticket ->> 'updated_at')::timestamptz = (select updated_at from public.tickets where id = v_ticket),
+    'open: returns the revision';
+  assert r.out_ticket ->> 'channel' = 'text' and r.out_ticket ->> 'title' = 'The form is broken',
+    'open: returns the row';
   assert (select channel from public.tickets where id = v_ticket) = 'text', 'open: Text Ticket';
   assert (select created_by from public.tickets where id = v_ticket) is null, 'open: no created_by';
   assert (select ticket_id from public.inbound_texts where provider_message_id = 'SMopen1') = v_ticket,
@@ -268,22 +279,75 @@ begin
   assert (select opens_ticket from public.inbound_texts where provider_message_id = 'SMopen1'),
     'open: the text is the Ticket''s opener';
 
-  v_again := public.desk_open_text_ticket(
+  select * into r from public.desk_open_text_ticket(
     'SMopen1', '+14785550101', '2026-12-02 11:01Z',
     '00000000-0000-0000-0000-00000000c001', 'The form is broken', 'The form is broken');
-  assert v_again is null, 'open retry: expected nothing';
+  assert r.out_status = 'duplicate' and r.out_ticket is null, 'open retry: duplicate';
   assert (select count(*) from public.tickets where title = 'The form is broken') = 1,
     'open retry: one Ticket';
 
+  -- A client the number isn't saved to: rerouted, nothing written.
+  select * into r from public.desk_open_text_ticket(
+    'SMopen2', '+14785550101', '2026-12-02 11:02Z', gen_random_uuid(), 'lost?', 'lost?');
+  assert r.out_status = 'rerouted', 'open for another client: rerouted';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMopen2'),
+    'open rerouted: no claim';
+
+  -- A failure after the claim rolls the claim back.
   begin
     perform public.desk_open_text_ticket(
-      'SMopen2', '+14785550101', '2026-12-02 11:02Z', gen_random_uuid(), 'lost?', 'lost?');
-    assert false, 'open for unknown client: expected an error';
-  exception when foreign_key_violation then
+      'SMopen3', '+14785550101', '2026-12-02 11:02Z',
+      '00000000-0000-0000-0000-00000000c001', null, 'lost?');
+    assert false, 'open without a title: expected an error';
+  exception when not_null_violation then
     null;
   end;
-  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMopen2'),
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMopen3'),
     'failed open: claim rolled back';
+end $$;
+
+-- 6b. The number left the client between the desk's lookup and the write:
+--     both functions re-check it under its lock and write nothing.
+do $$
+declare
+  r record;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f1'::uuid;
+  v_messages int := (select count(*) from public.ticket_messages);
+  v_tickets int := (select count(*) from public.tickets);
+begin
+  insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+  values ('00000000-0000-0000-0000-00000000c001', 'Moving', '+14785550166');
+
+  -- Moved to Globex: an append to Acme's Ticket, or an open for Acme, is rerouted.
+  update public.contact_phone_numbers
+  set organization_id = '00000000-0000-0000-0000-00000000c002'
+  where phone_e164 = '+14785550166';
+  select * into r from public.desk_append_client_text(
+    'SMmove1', '+14785550166', '2026-12-02 11:03Z', '00000000-0000-0000-0000-00000000c001'::uuid,
+    v_ticket, 'Synthetic private text');
+  assert r.out_status = 'rerouted', 'append after the number moved: rerouted';
+  select * into r from public.desk_open_text_ticket(
+    'SMmove1', '+14785550166', '2026-12-02 11:03Z', '00000000-0000-0000-0000-00000000c001',
+    'Synthetic private text', 'Synthetic private text');
+  assert r.out_status = 'rerouted', 'open after the number moved: rerouted';
+
+  -- The expected client must own the Ticket too.
+  select * into r from public.desk_append_client_text(
+    'SMmove1', '+14785550166', '2026-12-02 11:03Z', '00000000-0000-0000-0000-00000000c002'::uuid,
+    v_ticket, 'Synthetic private text');
+  assert r.out_status = 'rerouted', 'append to another client''s Ticket: rerouted';
+
+  -- Removed: rerouted as well.
+  delete from public.contact_phone_numbers where phone_e164 = '+14785550166';
+  select * into r from public.desk_append_client_text(
+    'SMmove1', '+14785550166', '2026-12-02 11:03Z', '00000000-0000-0000-0000-00000000c001'::uuid,
+    v_ticket, 'Synthetic private text');
+  assert r.out_status = 'rerouted', 'append after the number was removed: rerouted';
+
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMmove1'),
+    'rerouted: no claim';
+  assert (select count(*) from public.ticket_messages) = v_messages, 'rerouted: no message';
+  assert (select count(*) from public.tickets) = v_tickets, 'rerouted: no Ticket';
 end $$;
 
 -- 7. A carrier keyword: claim and consent row in one call.
@@ -508,7 +572,8 @@ begin
   update public.ticket_notion_tasks set notion_status = 'To do' where ticket_id = v_ticket;
   update public.tickets set status = 'done', done_at = '2026-12-02 12:05Z' where id = v_ticket;
   perform public.desk_append_client_text(
-    'SMgap1', '+14785550101', '2026-12-02 12:06Z', v_ticket, 'still broken');
+    'SMgap1', '+14785550101', '2026-12-02 12:06Z', '00000000-0000-0000-0000-00000000c001'::uuid,
+    v_ticket, 'still broken');
   assert (select status from public.tickets where id = v_ticket) = 'open', 'joined text: reopened';
   assert (select reset_pending from public.ticket_notion_tasks where ticket_id = v_ticket) is not null,
     'joined text reopening a Done Ticket: Notion reset pending';
@@ -609,6 +674,69 @@ begin
     'ignore unknown: logged as rejected';
 end $$;
 
+-- 12b. Claiming a Notion reset: only for the marker value read, once while
+--      a claim is live, and only the claim's token clears the marker.
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+values ('00000000-0000-0000-0000-0000000000f2'::uuid, '00000000-0000-0000-0000-00000000c001', null,
+  'portal', 'open', 'Claim test', 'claim');
+insert into public.ticket_notion_tasks (ticket_id, organization_id, notion_task_id, notion_status, reset_pending)
+values ('00000000-0000-0000-0000-0000000000f2'::uuid, '00000000-0000-0000-0000-00000000c001',
+  'notion-task-claim', 'To do', '00000000-0000-0000-0000-00000000aaa1');
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f2'::uuid;
+  v_token uuid;
+  v_other uuid;
+  v_count int;
+begin
+  -- A stale read claims nothing.
+  assert public.desk_claim_notion_task_reset(v_ticket, gen_random_uuid()) is null,
+    'claim with a stale token: nothing';
+  assert public.desk_claim_notion_task_reset(v_ticket, null) is null,
+    'claim with a null read while a reset is pending: nothing';
+
+  v_token := public.desk_claim_notion_task_reset(v_ticket, '00000000-0000-0000-0000-00000000aaa1');
+  assert v_token is not null and v_token <> '00000000-0000-0000-0000-00000000aaa1',
+    'claim: swaps in a new token';
+  assert (select reset_pending from public.ticket_notion_tasks where ticket_id = v_ticket) = v_token,
+    'claim: marker holds the token';
+  -- Someone who read the old value, or the new one, can't claim while it's live.
+  assert public.desk_claim_notion_task_reset(v_ticket, '00000000-0000-0000-0000-00000000aaa1') is null,
+    'second claim with the old read: nothing';
+  assert public.desk_claim_notion_task_reset(v_ticket, v_token) is null,
+    'second claim while live: nothing';
+  -- The sync's Done still can't commit while the token is set.
+  select count(*) into v_count from public.desk_complete_ticket_from_notion(
+    v_ticket, (select updated_at from public.tickets where id = v_ticket), '2026-12-02 13:20Z', 'x');
+  assert v_count = 0, 'claimed reset: no Done';
+
+  -- A claim older than the lease (its request died) can be taken over.
+  update public.ticket_notion_tasks set reset_claimed_at = now() - interval '11 minutes'
+  where ticket_id = v_ticket;
+  v_other := public.desk_claim_notion_task_reset(v_ticket, v_token);
+  assert v_other is not null and v_other <> v_token, 'expired claim: taken over';
+
+  -- The dead holder's token no longer clears the marker; the new one does.
+  update public.ticket_notion_tasks set notion_status = 'To do', reset_pending = null, reset_claimed_at = null
+  where ticket_id = v_ticket and reset_pending = v_token;
+  get diagnostics v_count = row_count;
+  assert v_count = 0, 'old token: nothing cleared';
+  update public.ticket_notion_tasks set notion_status = 'To do', reset_pending = null, reset_claimed_at = null
+  where ticket_id = v_ticket and reset_pending = v_other;
+  get diagnostics v_count = row_count;
+  assert v_count = 1, 'current token: cleared';
+
+  -- A marker that says Done with no reopen is claimed from a null read.
+  update public.ticket_notion_tasks set notion_status = 'Done' where ticket_id = v_ticket;
+  v_token := public.desk_claim_notion_task_reset(v_ticket, null);
+  assert v_token is not null, 'claim of a Done marker from a null read';
+  -- A new reopen replaces the token and starts unclaimed.
+  update public.ticket_notion_tasks set reset_pending = gen_random_uuid(), reset_claimed_at = null
+  where ticket_id = v_ticket;
+  assert public.desk_claim_notion_task_reset(v_ticket, v_token) is null,
+    'claim with a token a newer reopen replaced: nothing';
+end $$;
+
 reset role;
 
 -- 5. Grants: the signed-in role reads phones and Notion links (RLS picks
@@ -628,7 +756,7 @@ begin
   assert not has_table_privilege('anon', 'public.contact_phone_numbers', 'select'),
     'anon cannot select contact_phone_numbers';
   assert not has_function_privilege('authenticated',
-    'public.desk_append_client_text(text, text, timestamptz, uuid, text)', 'execute'),
+    'public.desk_append_client_text(text, text, timestamptz, uuid, uuid, text)', 'execute'),
     'authenticated cannot append client texts';
   assert not has_function_privilege('authenticated',
     'public.desk_split_text(text, text, timestamptz, uuid, uuid, text, uuid, text, timestamptz)', 'execute'),
@@ -665,6 +793,12 @@ begin
     'public.desk_post_ticket_reply(uuid, uuid, public.ticket_message_visibility, public.ticket_channel, text, text, timestamptz, boolean)',
     'execute'),
     'service_role can post desk replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_claim_notion_task_reset(uuid, uuid)', 'execute'),
+    'authenticated cannot claim Notion resets';
+  assert has_function_privilege('service_role',
+    'public.desk_claim_notion_task_reset(uuid, uuid)', 'execute'),
+    'service_role can claim Notion resets';
   assert not has_function_privilege('authenticated',
     'public.desk_ignore_unmatched_text_by_relay(text, text, timestamptz, uuid, timestamptz)', 'execute'),
     'authenticated cannot ignore unmatched texts by relay';
@@ -754,6 +888,143 @@ begin
     'anon cannot setval the ticket number sequence';
 end $$;
 
+-- 13b. A Ticket's number never changes, and no one but the owner's trigger
+--      touches the sequence.
+do $$
+begin
+  assert not has_column_privilege('authenticated', 'public.tickets', 'number', 'update'),
+    'authenticated cannot update tickets.number';
+  assert not has_column_privilege('service_role', 'public.tickets', 'number', 'update'),
+    'service_role cannot update tickets.number';
+  assert not has_column_privilege('anon', 'public.tickets', 'number', 'update'),
+    'anon cannot update tickets.number';
+  assert has_column_privilege('service_role', 'public.tickets', 'status', 'update'),
+    'service_role can still update other columns';
+  assert has_column_privilege('authenticated', 'public.tickets', 'priority', 'update'),
+    'authenticated (admins, through RLS) can still update other columns';
+  assert not has_sequence_privilege('service_role', 'public.tickets_number_seq', 'usage'),
+    'service_role has no usage on the ticket number sequence';
+  assert not has_sequence_privilege('service_role', 'public.tickets_number_seq', 'update'),
+    'service_role cannot setval the ticket number sequence';
+  assert not has_sequence_privilege('service_role', 'public.tickets_number_seq', 'select'),
+    'service_role cannot read the ticket number sequence';
+end $$;
+
+set role service_role;
+do $$
+declare
+  v_number bigint := (select number from public.tickets where id = '00000000-0000-0000-0000-0000000000f1');
+begin
+  begin
+    update public.tickets set number = 999 where id = '00000000-0000-0000-0000-0000000000f1';
+    assert false, 'service_role changing a number: expected an error';
+  exception when insufficient_privilege then
+    null;
+  end;
+  begin
+    perform nextval('public.tickets_number_seq');
+    assert false, 'service_role nextval: expected an error';
+  exception when insufficient_privilege then
+    null;
+  end;
+  begin
+    perform setval('public.tickets_number_seq', 1);
+    assert false, 'service_role setval: expected an error';
+  exception when insufficient_privilege then
+    null;
+  end;
+  -- Other columns still update.
+  update public.tickets set priority = 'high' where id = '00000000-0000-0000-0000-0000000000f1';
+  assert (select number from public.tickets where id = '00000000-0000-0000-0000-0000000000f1') = v_number,
+    'number unchanged';
+end $$;
+reset role;
+
+-- An admin through the signed-in connection (RLS allows admins to update).
+set role authenticated;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000a1","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000a1';
+do $$
+begin
+  begin
+    update public.tickets set number = 998 where id = '00000000-0000-0000-0000-0000000000f1';
+    assert false, 'admin changing a number: expected an error';
+  exception when insufficient_privilege then
+    null;
+  end;
+  begin
+    perform setval('public.tickets_number_seq', 1);
+    assert false, 'authenticated setval: expected an error';
+  exception when insufficient_privilege then
+    null;
+  end;
+end $$;
+reset role;
+
+-- Even the owner (no privilege check) is stopped by the trigger.
+do $$
+begin
+  begin
+    update public.tickets set number = number + 1000 where id = '00000000-0000-0000-0000-0000000000f1';
+    assert false, 'owner changing a number: expected an error';
+  exception when insufficient_privilege then
+    null;
+  end;
+end $$;
+
+-- And inserts still get the next numbers in order.
+select case when is_called then last_value + 1 else last_value end as next_after
+from public.tickets_number_seq \gset
+insert into ticket_number_check values ('next_after', :next_after);
+set role service_role;
+with t as (
+  insert into public.tickets (organization_id, created_by, channel, title, description)
+  values ('00000000-0000-0000-0000-00000000c001', null, 'text', 'After 1', 'x'),
+         ('00000000-0000-0000-0000-00000000c001', null, 'text', 'After 2', 'x')
+  returning title, number
+)
+insert into ticket_number_check select title, number from t;
+reset role;
+do $$
+begin
+  assert (select n from ticket_number_check where label = 'After 1')
+      = (select n from ticket_number_check where label = 'next_after')
+    and (select n from ticket_number_check where label = 'After 2')
+      = (select n from ticket_number_check where label = 'next_after') + 1,
+    'ticket number: inserts after the lockdown are sequential';
+end $$;
+
+-- 13c. Channel is the desk's to choose: a client connection's insert is
+--      always 'portal'; the service role keeps what it sets.
+set role authenticated;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000b1","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000b1';
+with t as (
+  insert into public.tickets (organization_id, created_by, channel, title, description)
+  values ('00000000-0000-0000-0000-00000000c001', '00000000-0000-0000-0000-0000000000b1',
+    'logged', 'Client picks logged', 'silence me')
+  returning id
+)
+insert into ticket_number_check select 'channel:' || id::text, 0 from t;
+insert into public.ticket_messages (ticket_id, organization_id, author_id, visibility, channel, body)
+select substring(label from 9)::uuid, '00000000-0000-0000-0000-00000000c001',
+  '00000000-0000-0000-0000-0000000000b1', 'public', 'text', 'Client picks text'
+from ticket_number_check where label like 'channel:%';
+reset role;
+set role service_role;
+insert into public.tickets (organization_id, created_by, channel, title, description)
+values ('00000000-0000-0000-0000-00000000c001', null, 'logged', 'Desk logs one', 'desk');
+reset role;
+do $$
+begin
+  assert (select channel from public.tickets where title = 'Client picks logged') = 'portal',
+    'client insert: channel forced to portal';
+  assert (select channel from public.ticket_messages where body = 'Client picks text') = 'portal',
+    'client message insert: channel forced to portal';
+  assert (select channel from public.tickets where title = 'Desk logs one') = 'logged',
+    'service role insert: channel kept';
+end $$;
+
 -- 14. A text arriving during an assignment. The desk looked the number up
 --    (not saved), then an assignment took the per-number lock and saved
 --    it. Recording the text waits for that lock, then sees the saved
@@ -789,6 +1060,41 @@ begin
     'race: no Unmatched text left behind';
 end $$;
 select dblink_disconnect('racer') \g /dev/null
+
+-- 15. A joined text racing an admin's save that moves its number to another
+--    client. The save holds the number's row; the append waits on it, then
+--    sees the number gone from Acme: 'rerouted', with nothing written to
+--    Acme's Ticket.
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c001', 'Mover', '+14785550155');
+begin;
+delete from public.contact_phone_numbers where phone_e164 = '+14785550155';
+select dblink_connect('racer2', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer2', $q$
+  select out_status from public.desk_append_client_text(
+    'SMrace2', '+14785550155', '2026-12-02 14:05Z', '00000000-0000-0000-0000-00000000c001'::uuid,
+    '00000000-0000-0000-0000-0000000000f1'::uuid, 'Synthetic private text during a move')
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer2') = 1, 'move race: the append waits for the number''s row';
+end $$;
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c002', 'Mover', '+14785550155');
+commit;
+do $$
+declare
+  v_status text;
+begin
+  select out_status into v_status from dblink_get_result('racer2') as t(out_status text);
+  assert v_status = 'rerouted', 'move race: rerouted after the move';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMrace2'),
+    'move race: nothing claimed';
+  assert not exists (select 1 from public.ticket_messages where body = 'Synthetic private text during a move'),
+    'move race: nothing written to the old client''s Ticket';
+end $$;
+select dblink_disconnect('racer2') \g /dev/null
 
 \o
 select 'ticket_desk database tests passed';

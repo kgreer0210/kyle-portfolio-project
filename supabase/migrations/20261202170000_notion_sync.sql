@@ -48,6 +48,12 @@ create table if not exists public.ticket_notion_tasks (
   -- survives. While it is set the poll resets the task instead of
   -- completing the Ticket.
   reset_pending uuid,
+  -- When the current reset_pending token was claimed by the desk to call
+  -- Notion (desk_claim_notion_task_reset); null while unclaimed. Both the
+  -- sync and a reopen's follow-up must claim before they reset Notion, so
+  -- only the current token's holder resets, never one working from a stale
+  -- read after a fresh Done.
+  reset_claimed_at timestamptz,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   constraint ticket_notion_tasks_notion_task_id_key unique (notion_task_id)
@@ -144,7 +150,7 @@ begin
   -- the task's old Done before the desk resets it.
   if v_reopens and v_status = 'done' then
     update public.ticket_notion_tasks n
-    set reset_pending = gen_random_uuid()
+    set reset_pending = gen_random_uuid(), reset_claimed_at = null
     where n.ticket_id = p_ticket_id;
   end if;
 
@@ -226,3 +232,48 @@ revoke execute on function public.desk_complete_ticket_from_notion(uuid, timesta
   from public, anon, authenticated;
 grant execute on function public.desk_complete_ticket_from_notion(uuid, timestamptz, timestamptz, text)
   to service_role;
+
+-- Claim the right to set a task back to To do in Notion, right before the
+-- remote call. p_read_token is the reset_pending value the caller read (null
+-- for a task whose marker says Done with no pending reopen). The claim
+-- applies only if the marker still holds that value and nobody holds a live
+-- claim; it swaps in a new token, which it returns, and stamps the claim.
+-- Returns null otherwise. The desk calls Notion only with a token, then
+-- clears the marker where reset_pending = token (a newer reopen's marker
+-- survives), or on a Notion failure clears reset_claimed_at so the next
+-- sync or reopen can retry. A claim older than the lease (longer than any
+-- request: the cron route's maxDuration is 300 s) belongs to a request that
+-- died, and can be taken over. While any token is set,
+-- desk_complete_ticket_from_notion refuses, so no fresh Done can commit
+-- between the claim and the reset.
+create or replace function public.desk_claim_notion_task_reset(
+  p_ticket_id uuid,
+  p_read_token uuid
+)
+returns uuid
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_token uuid := gen_random_uuid();
+begin
+  update public.ticket_notion_tasks n
+  set reset_pending = v_token,
+      reset_claimed_at = now()
+  where n.ticket_id = p_ticket_id
+    and (
+      (p_read_token is null and n.reset_pending is null and n.notion_status = 'Done')
+      or (p_read_token is not null and n.reset_pending = p_read_token)
+    )
+    and (n.reset_claimed_at is null or n.reset_claimed_at < now() - interval '10 minutes');
+  if not found then
+    return null;
+  end if;
+  return v_token;
+end;
+$$;
+
+revoke execute on function public.desk_claim_notion_task_reset(uuid, uuid)
+  from public, anon, authenticated;
+grant execute on function public.desk_claim_notion_task_reset(uuid, uuid) to service_role;

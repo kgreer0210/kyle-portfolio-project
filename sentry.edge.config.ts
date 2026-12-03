@@ -5,8 +5,8 @@
 
 import * as Sentry from "@sentry/nextjs";
 import {
-  scrubSmsConsentEvent,
-  scrubSmsConsentSpan,
+  scrubSensitiveEvent,
+  scrubSensitiveSpan,
 } from "./src/lib/sentryScrub";
 
 Sentry.init({
@@ -15,12 +15,15 @@ Sentry.init({
   // Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.
   tracesSampleRate: 1,
 
-  // /api/sms-consent carries a name, mobile number, and opt-in choice. /privacy
-  // promises that never reaches Sentry: strip it from errors and spans for
-  // that route (src/lib/sentryScrub.ts). The route runs on Node.js; this
-  // covers middleware and anything else on the edge that sees the request.
-  beforeSend: scrubSmsConsentEvent,
-  beforeSendSpan: scrubSmsConsentSpan,
+  // /api/sms-consent and /sms carry opt-in data, /api/twilio/sms a client's
+  // number and text, and /api/share-target, the quick-add page and its
+  // /api/admin/tickets/logged posts a shared client text (also in the
+  // kygr_share_* cookies). /privacy promises none of that reaches Sentry:
+  // strip it from errors and spans (src/lib/sentryScrub.ts).
+  // The routes run on Node.js; this covers middleware and anything else on
+  // the edge that sees the request.
+  beforeSend: scrubSensitiveEvent,
+  beforeSendSpan: scrubSensitiveSpan,
 
   dataCollection: {
     // To disable sending user data and HTTP bodies, uncomment the lines below. For more info visit:

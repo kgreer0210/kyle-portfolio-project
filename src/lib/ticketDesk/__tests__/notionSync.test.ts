@@ -492,3 +492,90 @@ describe("ticket desk: Notion tasks for Text Tickets", () => {
     expect(store.notionTasks.get(opened.ticket.id)?.status).toBe("To do");
   });
 });
+
+describe("ticket desk: only the current reset token's holder resets Notion", () => {
+  it("a reopen's follow-up with a stale read never overwrites Kyle's fresh Done", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await closedInAdminAndNotion();
+    // The follow-up reads the reopen's marker, then stalls before its Notion
+    // call. Meanwhile the sync does the reset, Kyle finishes the work again
+    // in Notion, and the next sync closes the Ticket.
+    const read = store.getTicketNotionTask.bind(store);
+    let stalled = false;
+    store.getTicketNotionTask = async (ticketId) => {
+      const task = await read(ticketId);
+      if (!stalled && task?.resetPending) {
+        stalled = true;
+        await desk.syncNotionTasks();
+        notion.setStatusInNotion(taskId, "Done");
+        await desk.syncNotionTasks();
+      }
+      return task;
+    };
+
+    await desk.recordClientReply(clientReply(ticket.id));
+
+    expect(stalled).toBe(true);
+    // The stale follow-up didn't set the task back to To do.
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "Done", resetPending: null });
+    // Kyle's admin Done and his fresh Notion Done: one notice each.
+    expect(mailer.sentOf("done")).toHaveLength(2);
+  });
+
+  it("a sync with a stale read never overwrites Kyle's fresh Done", async () => {
+    const { desk, store, notion, mailer, ticket, taskId } = await closedInAdminAndNotion();
+    // The reopen's own reset fails, so the marker stays pending.
+    notion.failing = true;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await desk.recordClientReply(clientReply(ticket.id));
+    notion.failing = false;
+    expect(store.notionTasks.get(ticket.id)?.resetPending).not.toBeNull();
+
+    // Sync A reads the task and its old Done, then stalls; sync B resets
+    // it, Kyle finishes the work again, and sync C closes the Ticket.
+    const getStatus = notion.getTaskStatus.bind(notion);
+    let stalled = false;
+    notion.getTaskStatus = async (id) => {
+      const status = await getStatus(id);
+      if (!stalled) {
+        stalled = true;
+        await desk.syncNotionTasks();
+        notion.setStatusInNotion(taskId, "Done");
+        await desk.syncNotionTasks();
+      }
+      return status;
+    };
+
+    const resultA = await desk.syncNotionTasks();
+
+    expect(stalled).toBe(true);
+    expect(resultA).toMatchObject({ reopened: 0, errors: 0 });
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
+    expect(mailer.sentOf("done")).toHaveLength(2);
+  });
+
+  it("waits out a live claim, and takes over one whose holder died", async () => {
+    const { desk, store, notion, ticket, taskId } = await closedInAdminAndNotion();
+    notion.failing = true;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await desk.recordClientReply(clientReply(ticket.id));
+    notion.failing = false;
+    // Another request claims the reset and dies before calling Notion.
+    const pending = store.notionTasks.get(ticket.id)?.resetPending ?? null;
+    expect(await store.claimNotionTaskReset(ticket.id, pending)).not.toBeNull();
+
+    await desk.syncNotionTasks();
+    // Still held: no reset, and the Ticket isn't closed from the old Done.
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+
+    store.expireNotionResetClaims();
+    const result = await desk.syncNotionTasks();
+    expect(result).toMatchObject({ reopened: 1 });
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "To do", resetPending: null });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+  });
+});

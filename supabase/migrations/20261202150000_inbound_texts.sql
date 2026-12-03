@@ -51,35 +51,60 @@ alter table public.inbound_texts enable row level security;
 -- No policies: only the service role (the ticket desk) reads or writes.
 revoke all on table public.inbound_texts from anon, authenticated;
 
+-- Both functions below run after the desk looked the sender's number up in
+-- contact_phone_numbers, and an admin can remove the number or move it to
+-- another client before the write. So each takes the per-number lock that
+-- desk_assign_unmatched_texts and desk_record_unmatched_text take
+-- (20261202200000_unmatched_texts.sql), then locks the number's row
+-- (FOR UPDATE, so replace_contact_phones can't delete or move it until this
+-- commits) and checks it is still saved to p_organization_id. If not,
+-- nothing is written and the result is 'rerouted': the desk looks the
+-- number up again and routes the text from scratch (the new client, or
+-- Unmatched).
+
 -- A client text that joins a Ticket, as one transaction: claim the
 -- MessageSid, save the text as a public client message, link the two, and
 -- bump the Ticket's last activity, reopening a Waiting-on-client or Done
--- Ticket (statusAfterReply in src/lib/ticketDesk/rules.ts). Returns no row
--- when the MessageSid was already claimed (a retried webhook), so nothing is
--- posted twice. previous_status tells the desk whether a Done Ticket was
--- reopened (its Notion task goes back to To do).
+-- Ticket (statusAfterReply in src/lib/ticketDesk/rules.ts). out_status is:
+--   'appended'  written; out_previous_status tells the desk whether a Done
+--               Ticket was reopened (its Notion task goes back to To do);
+--   'duplicate' the MessageSid was already claimed (a retried webhook), so
+--               nothing is posted twice;
+--   'rerouted'  the number is no longer saved to the Ticket's client.
 create or replace function public.desk_append_client_text(
   p_provider_message_id text,
   p_from_number text,
   p_received_at timestamptz,
+  p_organization_id uuid,
   p_ticket_id uuid,
   p_body text
 )
-returns table (message_id uuid, previous_status public.ticket_status)
+returns table (out_status text, out_message_id uuid, out_previous_status public.ticket_status)
 language plpgsql
 security invoker
 set search_path = ''
 as $$
-#variable_conflict use_column
 declare
   v_organization_id uuid;
   v_status public.ticket_status;
   v_message_id uuid;
+  v_owner uuid;
 begin
-  insert into public.inbound_texts (provider_message_id, from_number, received_at, ticket_id)
-  values (p_provider_message_id, p_from_number, p_received_at, p_ticket_id)
-  on conflict (provider_message_id) do nothing;
-  if not found then
+  perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || p_from_number, 0));
+
+  if exists (
+    select 1 from public.inbound_texts i where i.provider_message_id = p_provider_message_id
+  ) then
+    return query select 'duplicate'::text, null::uuid, null::public.ticket_status;
+    return;
+  end if;
+
+  select c.organization_id into v_owner
+  from public.contact_phone_numbers c
+  where c.phone_e164 = p_from_number
+  for update;
+  if not found or v_owner <> p_organization_id then
+    return query select 'rerouted'::text, null::uuid, null::public.ticket_status;
     return;
   end if;
 
@@ -90,6 +115,18 @@ begin
   for update;
   if not found then
     raise exception 'ticket not found' using errcode = 'P0002';
+  end if;
+  if v_organization_id <> p_organization_id then
+    return query select 'rerouted'::text, null::uuid, null::public.ticket_status;
+    return;
+  end if;
+
+  insert into public.inbound_texts (provider_message_id, from_number, received_at, ticket_id)
+  values (p_provider_message_id, p_from_number, p_received_at, p_ticket_id)
+  on conflict (provider_message_id) do nothing;
+  if not found then
+    return query select 'duplicate'::text, null::uuid, null::public.ticket_status;
+    return;
   end if;
 
   insert into public.ticket_messages
@@ -114,18 +151,21 @@ begin
   -- 20261202170000_notion_sync.sql; PL/pgSQL resolves it when this runs).
   if v_status = 'done' then
     update public.ticket_notion_tasks n
-    set reset_pending = gen_random_uuid()
+    set reset_pending = gen_random_uuid(), reset_claimed_at = null
     where n.ticket_id = p_ticket_id;
   end if;
 
-  return query select v_message_id, v_status;
+  return query select 'appended'::text, v_message_id, v_status;
 end;
 $$;
 
 -- A client text that opens a Text Ticket, as one transaction: claim the
 -- MessageSid, create the Ticket (no created_by: Text Tickets have no client
--- login), and link the text to it as its opener. Returns null when the
--- MessageSid was already claimed (a retried webhook), so nothing opens twice.
+-- login), and link the text to it as its opener. out_status is 'opened'
+-- (out_ticket is the new Ticket's row with organizations.name, so the desk
+-- needs no separate read that could fail after this commits), 'duplicate'
+-- (already claimed: a retried webhook opens nothing twice) or 'rerouted'
+-- (the number is no longer saved to p_organization_id).
 create or replace function public.desk_open_text_ticket(
   p_provider_message_id text,
   p_from_number text,
@@ -134,19 +174,39 @@ create or replace function public.desk_open_text_ticket(
   p_title text,
   p_description text
 )
-returns uuid
+returns table (out_status text, out_ticket jsonb)
 language plpgsql
 security invoker
 set search_path = ''
 as $$
 declare
-  v_ticket_id uuid;
+  v_ticket public.tickets%rowtype;
+  v_owner uuid;
 begin
+  perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || p_from_number, 0));
+
+  if exists (
+    select 1 from public.inbound_texts i where i.provider_message_id = p_provider_message_id
+  ) then
+    return query select 'duplicate'::text, null::jsonb;
+    return;
+  end if;
+
+  select c.organization_id into v_owner
+  from public.contact_phone_numbers c
+  where c.phone_e164 = p_from_number
+  for update;
+  if not found or v_owner <> p_organization_id then
+    return query select 'rerouted'::text, null::jsonb;
+    return;
+  end if;
+
   insert into public.inbound_texts (provider_message_id, from_number, received_at, opens_ticket)
   values (p_provider_message_id, p_from_number, p_received_at, true)
   on conflict (provider_message_id) do nothing;
   if not found then
-    return null;
+    return query select 'duplicate'::text, null::jsonb;
+    return;
   end if;
 
   insert into public.tickets
@@ -155,13 +215,17 @@ begin
   values
     (p_organization_id, null, 'request', 'text', 'open', 'normal', null,
       p_title, p_description, p_received_at)
-  returning id into v_ticket_id;
+  returning * into v_ticket;
 
   update public.inbound_texts i
-  set ticket_id = v_ticket_id
+  set ticket_id = v_ticket.id
   where i.provider_message_id = p_provider_message_id;
 
-  return v_ticket_id;
+  return query
+  select 'opened'::text,
+    to_jsonb(v_ticket) || jsonb_build_object('organizations', jsonb_build_object('name', o.name))
+  from public.organizations o
+  where o.id = p_organization_id;
 end;
 $$;
 
@@ -170,7 +234,7 @@ revoke execute on function public.desk_open_text_ticket(text, text, timestamptz,
 grant execute on function public.desk_open_text_ticket(text, text, timestamptz, uuid, text, text)
   to service_role;
 
-revoke execute on function public.desk_append_client_text(text, text, timestamptz, uuid, text)
+revoke execute on function public.desk_append_client_text(text, text, timestamptz, uuid, uuid, text)
   from public, anon, authenticated;
-grant execute on function public.desk_append_client_text(text, text, timestamptz, uuid, text)
+grant execute on function public.desk_append_client_text(text, text, timestamptz, uuid, uuid, text)
   to service_role;

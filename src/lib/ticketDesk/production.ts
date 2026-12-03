@@ -258,14 +258,16 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_description: description,
       });
       if (error) throw safeOperationError("open text ticket", error);
-      if (!data) return null;
-      const { data: row, error: readError } = await supabase
-        .from("tickets")
-        .select(ticketColumns)
-        .eq("id", data as string)
-        .single();
-      if (readError || !row) throw safeOperationError("open text ticket", readError);
-      return toDeskTicket(row);
+      // The RPC returns the created Ticket itself: a separate read could fail
+      // after the commit, and the retry would then be a duplicate that skips
+      // the acknowledgement and follow-up.
+      const row = ((data ?? []) as Array<{ out_status: string; out_ticket: Record<string, unknown> | null }>)[0];
+      if (row?.out_status === "opened" && row.out_ticket) {
+        return { status: "opened", ticket: toDeskTicket(row.out_ticket) };
+      }
+      if (row?.out_status === "duplicate") return { status: "duplicate" };
+      if (row?.out_status === "rerouted") return { status: "rerouted" };
+      throw safeOperationError("open text ticket", null);
     },
 
     async recordTextKeyword({ claim, consent }) {
@@ -281,17 +283,33 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data === true;
     },
 
-    async appendClientText({ claim, ticketId, body }) {
+    async appendClientText({ claim, organizationId, ticketId, body }) {
       const { data, error } = await supabase.rpc("desk_append_client_text", {
         p_provider_message_id: claim.providerMessageId,
         p_from_number: claim.fromNumber,
         p_received_at: claim.receivedAt,
+        p_organization_id: organizationId,
         p_ticket_id: ticketId,
         p_body: body,
       });
       if (error) throw safeOperationError("append client text", error);
-      const row = ((data ?? []) as Array<{ message_id: string; previous_status: TicketStatus }>)[0];
-      return row ? { messageId: row.message_id, previousStatus: row.previous_status } : null;
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_message_id: string | null;
+          out_previous_status: TicketStatus | null;
+        }>
+      )[0];
+      if (row?.out_status === "appended" && row.out_message_id && row.out_previous_status) {
+        return {
+          status: "appended",
+          messageId: row.out_message_id,
+          previousStatus: row.out_previous_status,
+        };
+      }
+      if (row?.out_status === "duplicate") return { status: "duplicate" };
+      if (row?.out_status === "rerouted") return { status: "rerouted" };
+      throw safeOperationError("append client text", null);
     },
 
     async findTextNumberForTicket(ticketId) {
@@ -612,19 +630,35 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       }
     },
 
-    async finishNotionTaskReset(ticketId, resetPending) {
-      let query = supabase
+    async claimNotionTaskReset(ticketId, resetPending) {
+      const { data, error } = await supabase.rpc("desk_claim_notion_task_reset", {
+        p_ticket_id: ticketId,
+        p_read_token: resetPending,
+      });
+      if (error) throw safeOperationError("claimNotionTaskReset", error);
+      return (data as string | null) ?? null;
+    },
+
+    async finishNotionTaskReset(ticketId, token) {
+      // Only the claimed reset: a newer reopen's marker stays.
+      const { data, error } = await supabase
         .from("ticket_notion_tasks")
-        .update({ notion_status: "To do", reset_pending: null })
-        .eq("ticket_id", ticketId);
-      // Only the reset that was read: a newer reopen's marker stays.
-      query =
-        resetPending === null
-          ? query.is("reset_pending", null).eq("notion_status", "Done")
-          : query.eq("reset_pending", resetPending);
-      const { data, error } = await query.select("ticket_id").maybeSingle();
+        .update({ notion_status: "To do", reset_pending: null, reset_claimed_at: null })
+        .eq("ticket_id", ticketId)
+        .eq("reset_pending", token)
+        .select("ticket_id")
+        .maybeSingle();
       if (error) throw safeOperationError("finishNotionTaskReset", error);
       return Boolean(data);
+    },
+
+    async releaseNotionTaskReset(ticketId, token) {
+      const { error } = await supabase
+        .from("ticket_notion_tasks")
+        .update({ reset_claimed_at: null })
+        .eq("ticket_id", ticketId)
+        .eq("reset_pending", token);
+      if (error) throw safeOperationError("releaseNotionTaskReset", error);
     },
 
     async completeTicketFromNotion({ ticketId, expectedRevision, at, note }) {

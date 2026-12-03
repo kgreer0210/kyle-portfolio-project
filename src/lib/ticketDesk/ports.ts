@@ -122,6 +122,20 @@ export interface InboundTextClaim {
 }
 
 /** Tickets, their messages and attachments, and who to tell about them. */
+/** `TicketStore.openTextTicket`'s outcome. */
+export type OpenTextTicketResult =
+  | { status: "opened"; ticket: DeskTicket }
+  | { status: "duplicate" }
+  /** The number is no longer saved to that client: nothing written; route again. */
+  | { status: "rerouted" };
+
+/** `TicketStore.appendClientText`'s outcome. */
+export type AppendClientTextResult =
+  | { status: "appended"; messageId: string; previousStatus: TicketStatus }
+  | { status: "duplicate" }
+  /** The number is no longer saved to the Ticket's client: nothing written; route again. */
+  | { status: "rerouted" };
+
 export interface TicketStore {
   createTicket(input: NewTicket): Promise<DeskTicket>;
   getTicket(ticketId: string): Promise<DeskTicket | null>;
@@ -183,14 +197,17 @@ export interface TicketStore {
    * A client text opens a Text Ticket, in one transaction: claim its
    * provider message ID, create the Ticket (no `createdBy`), and link the
    * text to it as the Ticket's opener (never a `#new` split candidate).
-   * Returns null, writing nothing, when the ID was already claimed.
+   * Under the number's lock it first checks the number is still saved to
+   * `organizationId`. Returns the created Ticket (no separate read), or
+   * `duplicate` (already claimed) or `rerouted` (the number was removed or
+   * moved to another client since the caller's lookup), writing nothing.
    */
   openTextTicket(input: {
     claim: InboundTextClaim;
     organizationId: string;
     title: string;
     description: string;
-  }): Promise<DeskTicket | null>;
+  }): Promise<OpenTextTicketResult>;
   /**
    * A carrier keyword, in one transaction: claim its provider message ID
    * and, unless `consent` is null (HELP), append its keyword row to the
@@ -205,14 +222,19 @@ export interface TicketStore {
    * A client text joins a Ticket, in one transaction: claim its provider
    * message ID, save it as a public client message linked to the claim,
    * bump the Ticket's last activity and reopen it if it was Waiting on
-   * client or Done (`statusAfterReply`). Returns null, writing nothing, when
-   * the ID was already claimed, so a retried webhook never posts twice.
+   * client or Done (`statusAfterReply`). Under the number's lock it first
+   * checks the number is still saved to `organizationId` (the Ticket's
+   * client). Writes nothing and returns `duplicate` when the ID was
+   * already claimed (a retried webhook never posts twice), or `rerouted`
+   * when the number was removed or moved to another client since the
+   * caller's lookup.
    */
   appendClientText(input: {
     claim: InboundTextClaim;
+    organizationId: string;
     ticketId: string;
     body: string;
-  }): Promise<{ messageId: string; previousStatus: TicketStatus } | null>;
+  }): Promise<AppendClientTextResult>;
   /**
    * The number that most recently texted about this Ticket. Callers must
    * check it is still saved to the Ticket's client before texting it.
@@ -248,13 +270,27 @@ export interface TicketStore {
     taskId: string;
   }): Promise<void>;
   /**
-   * The task was set back to To do in Notion: record To do and clear the
-   * pending reset, but only if the marker is still `resetPending` (the
-   * value read before resetting; null for a task marked Done with no
-   * pending reopen). A newer reopen's marker is left for its own reset.
-   * Returns whether it applied.
+   * Claim the right to reset a task in Notion, right before the remote
+   * call. Applies only if the marker still holds `resetPending` (the value
+   * read; null for a task marked Done with no pending reopen) and no one
+   * else holds a live claim (a lease longer than any request). It swaps the
+   * marker for a new token and returns it, so the sync and a reopen's
+   * follow-up never reset from a stale read: only the current token's
+   * holder calls Notion. Returns null when someone else holds it or it
+   * changed (nothing to do).
    */
-  finishNotionTaskReset(ticketId: string, resetPending: string | null): Promise<boolean>;
+  claimNotionTaskReset(ticketId: string, resetPending: string | null): Promise<string | null>;
+  /**
+   * The claimed reset is done in Notion: record To do and clear the marker,
+   * only if it still holds `token` (a newer reopen's marker is left for
+   * its own reset). Returns whether it applied.
+   */
+  finishNotionTaskReset(ticketId: string, token: string): Promise<boolean>;
+  /**
+   * Notion failed: give the claim up (the marker stays pending) so the next
+   * sync or reopen can retry at once.
+   */
+  releaseNotionTaskReset(ticketId: string, token: string): Promise<void>;
   /**
    * The Notion sync's Done, in one transaction fenced on `expectedRevision`
    * (the Ticket's revision read with its task): set the Ticket to Done, add
