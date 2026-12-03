@@ -1,14 +1,12 @@
 import { Resend } from "resend";
-import { BUSINESS_EMAIL } from "@/data/contact";
+import { BUSINESS_EMAIL, LEGAL_CONTACT_EMAIL, SMS_BUSINESS_NUMBER } from "@/data/contact";
 import { createAdminSupabaseClient } from "@/lib/supabase";
-import {
-  getAdminNotificationEmails,
-  getSiteUrl,
-  ticketStatusLabels,
-} from "@/lib/crm";
+import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
-import type { TicketStatus } from "@/types/crm";
+import { dedupeEmails } from "@/lib/emailAddresses";
+import { errorSummary, SafeOperationError } from "@/lib/safeError";
+import type { ClientEmailRecipients, EmailAudience } from "@/lib/ticketDesk/ports";
 
 /**
  * Ticket titles are client-supplied and only trimmed/length-capped on the way in,
@@ -17,10 +15,6 @@ import type { TicketStatus } from "@/types/crm";
  */
 function toEmailSubject(value: string) {
   return value.replace(/[\u0000-\u001F\u007F]+/g, " ").trim();
-}
-
-function getAdminTicketUrl(ticketId: string) {
-  return `${getSiteUrl()}/admin/tickets/${ticketId}`;
 }
 
 function getPortalTicketUrl(ticketId: string) {
@@ -62,6 +56,14 @@ function ticketCallToActionText(url: string, label: string) {
   return `${label}: ${url}\n\nReplying to this email won't add your message to the ticket - please use the link above so everything stays in one place.`;
 }
 
+/**
+ * For contacts with no portal account: inbound email accepts replies only
+ * from portal members, so their emails never invite a reply or carry the
+ * signed reply address. They reach Kyle directly instead.
+ */
+const DIRECT_CONTACT_TEXT = `To reply, text me at ${SMS_BUSINESS_NUMBER} or email me at ${LEGAL_CONTACT_EMAIL}.`;
+const DIRECT_CONTACT_HTML = `<p>To reply, text me at <strong>${escapeHtml(SMS_BUSINESS_NUMBER)}</strong> or email me at <a href="mailto:${escapeHtml(LEGAL_CONTACT_EMAIL)}">${escapeHtml(LEGAL_CONTACT_EMAIL)}</a>.</p>`;
+
 function getResendClient() {
   const apiKey = process.env.RESEND_API_KEY;
 
@@ -72,20 +74,33 @@ function getResendClient() {
   return new Resend(apiKey);
 }
 
+/**
+ * Diagnostics stay content-free: subjects carry ticket titles (which can be a
+ * client's own text), recipients are personal data, and the provider's error
+ * message can echo either. Logs carry only the operation name and Resend's
+ * error name and HTTP status.
+ */
 async function sendEmail(args: {
+  operation: string;
   to: string[];
   subject: string;
   html: string;
   text: string;
   replyTo?: string;
   idempotencyKey?: string;
+  /**
+   * Throw a content-free SafeOperationError when Resend refuses the send
+   * (not when email is simply unconfigured), so a caller that must know
+   * the email went out (the ticket desk's follow-ups) can retry it.
+   */
+  throwOnFailure?: boolean;
 }): Promise<boolean> {
   const resend = getResendClient();
 
   if (!resend) {
-    console.warn(
-      `[crm-notifications] RESEND_API_KEY is not set; skipped email "${args.subject}".`,
-    );
+    console.warn("[crm-notifications] RESEND_API_KEY is not set; email skipped", {
+      operation: args.operation,
+    });
     return false;
   }
 
@@ -106,40 +121,50 @@ async function sendEmail(args: {
   );
 
   if (error) {
-    console.error("[crm-notifications] Resend send failed", {
-      subject: args.subject,
-      to: args.to,
-      error,
+    const { code } = errorSummary({ code: error.name });
+    console.error("[crm-notifications] email send failed", {
+      operation: args.operation,
+      ...(code ? { code } : {}),
+      ...(typeof error.statusCode === "number" ? { status: error.statusCode } : {}),
     });
+    if (args.throwOnFailure) {
+      throw new SafeOperationError(
+        args.operation,
+        code,
+        typeof error.statusCode === "number" ? error.statusCode : undefined,
+      );
+    }
     return false;
   }
 
   return true;
 }
 
+/**
+ * The organization's portal members' emails. A disabled profile can't
+ * reply by email (inbound email refuses it), so it is listed apart.
+ */
 async function getOrganizationMemberEmails(organizationId: string) {
   const supabase = createAdminSupabaseClient();
   const { data, error } = await supabase
     .from("organization_members")
-    .select("profiles(email)")
+    .select("profiles(email, status)")
     .eq("organization_id", organizationId);
 
+  const active: string[] = [];
+  const disabled: string[] = [];
   if (error || !data) {
-    return [];
+    return { active, disabled };
   }
 
-  const emails = new Set<string>();
-
   data.forEach((row) => {
-    const email = (row as { profiles?: { email?: string | null } | null })
-      .profiles?.email;
-
-    if (email) {
-      emails.add(email);
-    }
+    const profile = (row as { profiles?: { email?: string | null; status?: string | null } | null })
+      .profiles;
+    if (!profile?.email) return;
+    (profile.status === "disabled" ? disabled : active).push(profile.email);
   });
 
-  return [...emails];
+  return { active, disabled };
 }
 
 export async function sendInviteSentNotification(args: {
@@ -150,6 +175,7 @@ export async function sendInviteSentNotification(args: {
   const recipients = getAdminNotificationEmails();
 
   await sendEmail({
+    operation: "invite_sent",
     to: recipients,
     subject: `CRM invite sent for ${args.organizationName}`,
     html: `
@@ -169,6 +195,7 @@ export async function sendInviteAcceptedNotification(args: {
   const clientLabel = args.clientName || args.clientEmail;
 
   await sendEmail({
+    operation: "invite_accepted",
     to: recipients,
     subject: `Client activated portal access: ${clientLabel}`,
     html: `
@@ -183,180 +210,133 @@ export async function sendInviteAcceptedNotification(args: {
   });
 }
 
-export interface TicketTriageEmailData {
-  summary: string;
-  appliedPriorityLabel: string;
-  appliedCategoryLabel: string | null;
-  missingInfo: string[];
-  clarifyingQuestions: string[];
-  workScope: string;
-  billingAssessment: string;
-  /** null when the ticket isn't tied to a project with known scope. */
-  likelyOutOfScope?: boolean | null;
-}
-
-function formatTriageEmailHtml(triage: TicketTriageEmailData): string {
-  const missingInfoHtml = triage.missingInfo.length
-    ? `<p>Missing info:</p><ul>${triage.missingInfo
-        .map((item) => `<li>${escapeHtml(item)}</li>`)
-        .join("")}</ul>`
-    : "";
-  const questionsHtml = triage.clarifyingQuestions.length
-    ? `<p>Suggested questions for the client:</p><ol>${triage.clarifyingQuestions
-        .map((question) => `<li>${escapeHtml(question)}</li>`)
-        .join("")}</ol>`
-    : "";
-
-  return `
-      <hr />
-      <p><strong>AI triage</strong></p>
-      <p>${escapeHtml(triage.summary)}</p>
-      <p>Applied priority: <strong>${escapeHtml(triage.appliedPriorityLabel)}</strong>${
-        triage.appliedCategoryLabel
-          ? ` · Category: <strong>${escapeHtml(triage.appliedCategoryLabel)}</strong>`
-          : ""
-      }</p>
-      <p>Work scope: ${escapeHtml(triage.workScope)} · ${escapeHtml(triage.billingAssessment)}</p>
-      ${triage.likelyOutOfScope ? "<p><strong>Likely out of project scope</strong>: consider flagging as a change request.</p>" : ""}
-      ${missingInfoHtml}
-      ${questionsHtml}
-    `;
-}
-
-function formatTriageEmailText(triage: TicketTriageEmailData): string {
-  const parts = [
-    `AI triage: ${triage.summary}`,
-    `Applied priority: ${triage.appliedPriorityLabel}${
-      triage.appliedCategoryLabel
-        ? `. Category: ${triage.appliedCategoryLabel}`
-        : ""
-    }.`,
-    `Work scope: ${triage.workScope}. ${triage.billingAssessment}`,
-  ];
-
-  if (triage.likelyOutOfScope) {
-    parts.push("Likely out of project scope: consider flagging as a change request.");
-  }
-
-  if (triage.missingInfo.length) {
-    parts.push(`Missing info: ${triage.missingInfo.join("; ")}`);
-  }
-
-  if (triage.clarifyingQuestions.length) {
-    parts.push(
-      `Suggested questions: ${triage.clarifyingQuestions.join(" | ")}`,
-    );
-  }
-
-  return parts.join("\n");
-}
-
-export async function sendTicketCreatedNotifications(args: {
-  organizationId: string;
-  organizationName: string;
+/**
+ * A public reply on a Ticket, emailed to the client contacts (Kyle gets
+ * Relay alerts). `direct` contacts have no portal account: no portal link,
+ * no reply invitation or reply address, just how to reach Kyle.
+ */
+export async function sendTicketReplyEmail(args: {
+  to: string[];
+  audience: EmailAudience;
   ticketId: string;
   title: string;
-  createdByEmail: string;
-  priorityLabel?: string;
-  triage?: TicketTriageEmailData;
-}) {
-  const recipients = getAdminNotificationEmails();
-  const subjectPrefix = args.priorityLabel ? `[${args.priorityLabel}] ` : "";
-
-  await sendEmail({
-    to: recipients,
-    replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`${subjectPrefix}New client ticket: ${args.title}`),
-    html: `
-      <p><strong>${escapeHtml(args.organizationName)}</strong> created a new ticket.</p>
-      <p>Title: <strong>${escapeHtml(args.title)}</strong></p>
-      ${args.priorityLabel ? `<p>Priority: <strong>${escapeHtml(args.priorityLabel)}</strong></p>` : ""}
-      <p>Created by: ${escapeHtml(args.createdByEmail)}</p>
-      ${ticketCallToActionHtml(getAdminTicketUrl(args.ticketId), "Open ticket")}
-      ${args.triage ? formatTriageEmailHtml(args.triage) : ""}
-    `,
-    text: `${args.organizationName} created a new ticket: ${args.title}.${args.priorityLabel ? ` Priority: ${args.priorityLabel}.` : ""} Created by ${args.createdByEmail}.\n\n${ticketCallToActionText(getAdminTicketUrl(args.ticketId), "Open ticket")}${args.triage ? `\n\n${formatTriageEmailText(args.triage)}` : ""}`,
-  });
-}
-
-export async function sendTicketReplyNotifications(args: {
-  organizationId: string;
-  organizationName: string;
-  ticketId: string;
-  title: string;
-  authorEmail: string;
   body: string;
 }) {
   const excerpt = args.body.slice(0, 500);
   const subject = toEmailSubject(`New reply on ticket: ${args.title}`);
 
-  // Admins and clients need different destinations, so these go out as separate
-  // sends rather than one shared `to:` list.
-  const adminRecipients = new Set(getAdminNotificationEmails());
-  const clientRecipients = new Set(
-    await getOrganizationMemberEmails(args.organizationId),
-  );
-
-  adminRecipients.delete(args.authorEmail);
-  clientRecipients.delete(args.authorEmail);
-
-  const adminUrl = getAdminTicketUrl(args.ticketId);
-  const portalUrl = getPortalTicketUrl(args.ticketId);
-
-  await Promise.all([
-    sendEmail({
-      to: [...adminRecipients],
-      replyTo: getTicketReplyTo(args.ticketId),
-      subject,
-      html: `
-      <p><strong>${escapeHtml(args.organizationName)}</strong> has a new public reply.</p>
-      <p>Ticket: <strong>${escapeHtml(args.title)}</strong></p>
-      <p>Author: ${escapeHtml(args.authorEmail)}</p>
-      <p>${escapeHtml(excerpt)}</p>
-      ${ticketCallToActionHtml(adminUrl, "Open ticket")}
-    `,
-      text: `${args.organizationName} has a new public reply from ${args.authorEmail} on "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(adminUrl, "Open ticket")}`,
-    }),
-    sendEmail({
-      to: [...clientRecipients],
-      replyTo: getTicketReplyTo(args.ticketId),
+  if (args.audience === "direct") {
+    await sendEmail({
+      operation: "ticket_reply",
+    throwOnFailure: true,
+      to: args.to,
       subject,
       html: `
       <p>There&rsquo;s a new reply on your ticket <strong>${escapeHtml(args.title)}</strong>.</p>
       <p>${escapeHtml(excerpt)}</p>
+      ${DIRECT_CONTACT_HTML}
+    `,
+      text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${DIRECT_CONTACT_TEXT}`,
+    });
+    return;
+  }
+
+  const portalUrl = getPortalTicketUrl(args.ticketId);
+  await sendEmail({
+    operation: "ticket_reply",
+    throwOnFailure: true,
+    to: args.to,
+    replyTo: getTicketReplyTo(args.ticketId),
+    subject,
+    html: `
+      <p>There&rsquo;s a new reply on your ticket <strong>${escapeHtml(args.title)}</strong>.</p>
+      <p>${escapeHtml(excerpt)}</p>
       ${ticketCallToActionHtml(portalUrl, "View and reply in the portal")}
     `,
-      text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
-    }),
-  ]);
+    text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
+  });
 }
 
-export async function sendTicketStatusChangeNotifications(args: {
-  organizationId: string;
-  organizationName: string;
+/**
+ * Everyone a client email goes to: the organization's portal members and
+ * its primary contact email from Client setup (a client created without a
+ * portal invite has only that). Deduplicated case-insensitively. Only
+ * active portal members can reply by email, so everyone else (the primary
+ * contact, unless a member uses that address, and disabled members) is a
+ * direct contact.
+ */
+export async function listClientContactEmails(
+  organizationId: string,
+): Promise<ClientEmailRecipients> {
+  const supabase = createAdminSupabaseClient();
+  const [members, { data: organization, error }] = await Promise.all([
+    getOrganizationMemberEmails(organizationId),
+    supabase
+      .from("organizations")
+      .select("primary_contact_email")
+      .eq("id", organizationId)
+      .maybeSingle(),
+  ]);
+  if (error) {
+    console.error("[crm-notifications] primary contact lookup failed:", errorSummary(error));
+  }
+  const primary = String(
+    (organization as { primary_contact_email?: string | null } | null)?.primary_contact_email ?? "",
+  ).trim();
+  const portalMembers = dedupeEmails(members.active);
+  const memberKeys = new Set(portalMembers.map((email) => email.toLowerCase()));
+  const directContacts = dedupeEmails([...members.disabled, ...(primary ? [primary] : [])]).filter(
+    (email) => !memberKeys.has(email.toLowerCase()),
+  );
+  return { portalMembers, directContacts };
+}
+
+
+/**
+ * The one status email a client gets: their Ticket is Done. Other status
+ * changes are silent (see GLOSSARY.md, "Ticket state").
+ */
+export async function sendTicketDoneEmail(args: {
+  to: string[];
+  audience: EmailAudience;
   ticketId: string;
   title: string;
-  status: TicketStatus;
 }) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  const statusLabel = ticketStatusLabels[args.status] || args.status;
+  if (args.to.length === 0) return;
+  if (args.audience === "direct") {
+    // No portal account: no reply address, no portal link.
+    await sendEmail({
+      operation: "ticket_done",
+    throwOnFailure: true,
+      to: args.to,
+      subject: toEmailSubject(`Done: ${args.title}`),
+      html: `
+      <p>Your ticket <strong>${escapeHtml(args.title)}</strong> is done.</p>
+      <p>Something not right? Text me at <strong>${escapeHtml(SMS_BUSINESS_NUMBER)}</strong> or email me at <a href="mailto:${escapeHtml(LEGAL_CONTACT_EMAIL)}">${escapeHtml(LEGAL_CONTACT_EMAIL)}</a>.</p>
+    `,
+      text: `Your ticket "${args.title}" is done. Something not right? Text me at ${SMS_BUSINESS_NUMBER} or email me at ${LEGAL_CONTACT_EMAIL}.`,
+    });
+    return;
+  }
   const portalUrl = getPortalTicketUrl(args.ticketId);
-  const needsClientReply = args.status === "waiting_on_client";
-  const prompt = needsClientReply
-    ? "We need some more information from you before we can continue."
-    : "";
+  const replyTo = getTicketReplyTo(args.ticketId);
+  // Only promise an email reply reopens the Ticket when one can reach it.
+  const reopen = replyTo
+    ? "Something not right? Reply to this email and the ticket reopens."
+    : "Something not right? Reply on the ticket in the portal and it reopens.";
 
   await sendEmail({
-    to: recipients,
-    replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`Ticket update: ${args.title}`),
+    operation: "ticket_done",
+    throwOnFailure: true,
+    to: args.to,
+    replyTo,
+    subject: toEmailSubject(`Done: ${args.title}`),
     html: `
-      <p>Your ticket <strong>${escapeHtml(args.title)}</strong> was updated.</p>
-      <p>New status: <strong>${escapeHtml(statusLabel)}</strong></p>
-      ${prompt ? `<p>${escapeHtml(prompt)}</p>` : ""}
-      ${ticketCallToActionHtml(portalUrl, needsClientReply ? "View and reply in the portal" : "View ticket")}
+      <p>Your ticket <strong>${escapeHtml(args.title)}</strong> is done.</p>
+      <p>${reopen}</p>
+      ${ticketCallToActionHtml(portalUrl, "View ticket")}
     `,
-    text: `Your ticket "${args.title}" is now ${statusLabel}.${prompt ? ` ${prompt}` : ""}\n\n${ticketCallToActionText(portalUrl, needsClientReply ? "View and reply in the portal" : "View ticket")}`,
+    text: `Your ticket "${args.title}" is done. ${reopen}\n\n${ticketCallToActionText(portalUrl, "View ticket")}`,
   });
 }
 
@@ -373,119 +353,17 @@ export async function sendPortalAccessLinkEmail(args: {
   const greeting = args.clientName ? `Hi ${escapeHtml(args.clientName)},` : "Hi,";
 
   await sendEmail({
+    operation: "portal_access_link",
     to: [args.to],
     subject: `Your client portal access for ${args.organizationName}`,
     html: `
       <p>${greeting}</p>
-      <p>Here's your sign-in link for the <strong>${escapeHtml(args.organizationName)}</strong> client portal. Use it once to set up your access, then you can follow your project and send requests from there.</p>
+      <p>Here's your sign-in link for the <strong>${escapeHtml(args.organizationName)}</strong> client portal. Use it once to set up your access, then you can follow your support tickets and ask for help from there.</p>
       <p style="margin:24px 0;">
         <a href="${escapeHtml(args.actionLink)}" style="display:inline-block;padding:12px 20px;border-radius:9999px;background:#0b3c6b;color:#ffffff;text-decoration:none;font-weight:600;">Set up portal access</a>
       </p>
       <p style="font-size:12px;color:#6b7280;">This link is single-use and expires. If it has expired, reply to this email and we'll send a new one.</p>
     `,
-    text: `${args.clientName ? `Hi ${args.clientName},` : "Hi,"}\n\nHere's your sign-in link for the ${args.organizationName} client portal. Use it once to set up your access, then you can follow your project and send requests from there.\n\n${args.actionLink}\n\nThis link is single-use and expires. If it has expired, reply to this email and we'll send a new one.`,
+    text: `${args.clientName ? `Hi ${args.clientName},` : "Hi,"}\n\nHere's your sign-in link for the ${args.organizationName} client portal. Use it once to set up your access, then you can follow your support tickets and ask for help from there.\n\n${args.actionLink}\n\nThis link is single-use and expires. If it has expired, reply to this email and we'll send a new one.`,
   });
-}
-
-// ---------------------------------------------------------------------------
-// Daily automation and project updates (client-facing)
-// ---------------------------------------------------------------------------
-
-function getPortalHomeUrl() {
-  return `${getSiteUrl()}/portal`;
-}
-
-export async function sendWaitingNudgeEmail(args: {
-  organizationId: string;
-  ticketId: string;
-  title: string;
-  idempotencyKey?: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0) return false;
-  const portalUrl = getPortalTicketUrl(args.ticketId);
-
-  return sendEmail({
-    to: recipients,
-    replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`Quick reminder: ${args.title}`),
-    html: `
-      <p>Just a friendly reminder: your ticket <strong>${escapeHtml(args.title)}</strong> is waiting on a reply from you before Kyle can keep going.</p>
-      ${ticketCallToActionHtml(portalUrl, "View and reply in the portal")}
-    `,
-    text: `Just a friendly reminder: your ticket "${args.title}" is waiting on a reply from you before Kyle can keep going.\n\n${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
-    idempotencyKey: args.idempotencyKey,
-  });
-}
-
-export async function sendAutoResolvedEmail(args: {
-  organizationId: string;
-  ticketId: string;
-  title: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0) return;
-  const portalUrl = getPortalTicketUrl(args.ticketId);
-
-  await sendEmail({
-    to: recipients,
-    replyTo: getTicketReplyTo(args.ticketId),
-    subject: toEmailSubject(`Ticket closed for now: ${args.title}`),
-    html: `
-      <p>We haven't heard back on <strong>${escapeHtml(args.title)}</strong>, so it's been marked resolved for now.</p>
-      <p>Still need help? Reply on the ticket and it reopens automatically.</p>
-      ${ticketCallToActionHtml(portalUrl, "View ticket")}
-    `,
-    text: `We haven't heard back on "${args.title}", so it's been marked resolved for now. Still need help? Reply on the ticket and it reopens automatically.\n\n${ticketCallToActionText(portalUrl, "View ticket")}`,
-  });
-}
-
-export async function sendRequestReminderEmail(args: {
-  organizationId: string;
-  items: Array<{ title: string; due_date: string | null }>;
-  idempotencyKey?: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0 || args.items.length === 0) return false;
-  const portalUrl = getPortalHomeUrl();
-  const count = args.items.length;
-
-  return sendEmail({
-    to: recipients,
-    subject: count === 1 ? `Still needed: ${toEmailSubject(args.items[0].title)}` : `${count} items still needed for your project`,
-    html: `
-      <p>A few things are still needed to keep your project moving:</p>
-      <ul>${args.items.map((item) => `<li>${escapeHtml(item.title)}${item.due_date ? ` (was due ${escapeHtml(item.due_date)})` : ""}</li>`).join("")}</ul>
-      <p>You can upload files, mark items done, or ask for help right from your portal.</p>
-      <p style="margin:24px 0;">
-        <a href="${escapeHtml(portalUrl)}" style="display:inline-block;padding:12px 20px;border-radius:9999px;background:#0b3c6b;color:#ffffff;text-decoration:none;font-weight:600;">Open your portal</a>
-      </p>
-    `,
-    text: `A few things are still needed to keep your project moving:\n${args.items.map((item) => `- ${item.title}${item.due_date ? ` (was due ${item.due_date})` : ""}`).join("\n")}\n\nYou can upload files, mark items done, or ask for help from your portal: ${portalUrl}`,
-    idempotencyKey: args.idempotencyKey,
-  });
-}
-
-export async function sendProjectUpdateEmail(args: {
-  organizationId: string;
-  projectTitle: string;
-  body: string;
-}) {
-  const recipients = await getOrganizationMemberEmails(args.organizationId);
-  if (recipients.length === 0) return 0;
-  const portalUrl = getPortalHomeUrl();
-
-  const sent = await sendEmail({
-    to: recipients,
-    subject: toEmailSubject(`Project update: ${args.projectTitle}`),
-    html: `
-      <p style="white-space:pre-wrap;">${escapeHtml(args.body)}</p>
-      <p style="margin:24px 0;">
-        <a href="${escapeHtml(portalUrl)}" style="display:inline-block;padding:12px 20px;border-radius:9999px;background:#0b3c6b;color:#ffffff;text-decoration:none;font-weight:600;">See progress in your portal</a>
-      </p>
-    `,
-    text: `${args.body}\n\nSee progress in your portal: ${portalUrl}`,
-  });
-
-  return sent ? recipients.length : 0;
 }

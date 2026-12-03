@@ -10,18 +10,11 @@ import {
 } from "@/lib/crm";
 import { requireAdminUser } from "@/lib/auth";
 import { firstParam } from "@/lib/searchParams";
+import { isTicketStatus } from "@/lib/ticketStatus";
 import type { TicketCategory, TicketPriority, TicketStatus } from "@/types/crm";
+import { safeOperationError } from "@/lib/safeError";
 
 const pageSize = 20;
-
-const allStatuses: TicketStatus[] = [
-  "new",
-  "open",
-  "waiting_on_client",
-  "in_progress",
-  "resolved",
-  "closed",
-];
 
 interface AdminTicketsPageProps {
   searchParams?: Promise<{
@@ -46,9 +39,7 @@ export default async function AdminTicketsPage({
   const view = firstParam(resolvedSearchParams?.view) === "all" ? "all" : "active";
   const q = firstParam(resolvedSearchParams?.q).trim();
   const statusParam = firstParam(resolvedSearchParams?.status);
-  const statusFilter = allStatuses.includes(statusParam as TicketStatus)
-    ? (statusParam as TicketStatus)
-    : "";
+  const statusFilter = isTicketStatus(statusParam) ? statusParam : "";
   const priorityParam = firstParam(resolvedSearchParams?.priority);
   const priorityFilter =
     priorityParam && isTicketPriority(priorityParam) ? priorityParam : "";
@@ -83,10 +74,18 @@ export default async function AdminTicketsPage({
     query = query.ilike("title", `%${escapeIlikePattern(q)}%`);
   }
 
-  const [{ data, count }, { data: organizationsData }] = await Promise.all([
-    query,
-    supabase.from("organizations").select("id, name").order("name"),
-  ]);
+  const [{ data, count }, { data: organizationsData }, { count: unmatchedCount, error: unmatchedError }] =
+    await Promise.all([
+      query,
+      supabase.from("organizations").select("id, name").order("name"),
+      supabase
+        .from("unmatched_texts")
+        .select("id", { count: "exact", head: true })
+        .eq("outcome", "pending"),
+    ]);
+
+  // A failed count must not read as "no Unmatched texts waiting".
+  if (unmatchedError) throw safeOperationError("count unmatched texts", unmatchedError);
 
   const tickets = (data || []) as Array<{
     id: string;
@@ -125,14 +124,30 @@ export default async function AdminTicketsPage({
   return (
     <main className="space-y-6">
       <div className="flex flex-col gap-4">
-        <div>
-          <p className="text-xs font-medium text-blue-ncs">
-            Admin Ticket Queue
-          </p>
-          <h2 className="mt-2 text-3xl font-semibold text-white">Tickets</h2>
-          <p className="mt-3 max-w-3xl text-sm leading-7 text-text-secondary">
-            Search and manage client conversations.
-          </p>
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <p className="text-xs font-medium text-blue-ncs">
+              Admin Ticket Queue
+            </p>
+            <h2 className="mt-2 text-3xl font-semibold text-white">Tickets</h2>
+            <p className="mt-3 max-w-3xl text-sm leading-7 text-text-secondary">
+              Search and manage client conversations.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-3 self-start">
+            <Link
+              href="/admin/tickets/unmatched"
+              className="rounded-full border border-penn-blue px-5 py-3 font-medium text-text-secondary transition hover:border-blue-ncs hover:text-white"
+            >
+              Unmatched texts{unmatchedCount ? ` (${unmatchedCount})` : ""}
+            </Link>
+            <Link
+              href="/admin/tickets/new"
+              className="rounded-full bg-blue-ncs px-5 py-3 font-semibold text-white transition hover:bg-lapis-lazuli"
+            >
+              Log a ticket
+            </Link>
+          </div>
         </div>
 
         <TicketQueueFilters

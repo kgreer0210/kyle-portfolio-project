@@ -14,7 +14,7 @@ import {
 
 const MAX_DESCRIPTION_LENGTH = 5000;
 
-export default function NewTicketForm({ projectId }: { projectId?: string }) {
+export default function NewTicketForm() {
   const router = useRouter();
   const formRef = useRef<HTMLFormElement>(null);
   const [title, setTitle] = useState("");
@@ -63,16 +63,21 @@ export default function NewTicketForm({ projectId }: { projectId?: string }) {
       const payload = (await response.json()) as {
         error?: string;
         ticketId?: string;
+        attachmentError?: string;
       };
 
       if (!response.ok || !payload.ticketId) {
         throw new Error(payload.error || "Unable to create ticket.");
       }
 
+      // The Ticket exists even if its files didn't upload: go to it (so a
+      // resubmit can't duplicate it) and let that page say so.
       formRef.current?.reset();
       setTitle("");
       setDescription("");
-      router.push(`/portal/tickets/${payload.ticketId}`);
+      router.push(
+        `/portal/tickets/${payload.ticketId}${payload.attachmentError ? "?attachments=failed" : ""}`,
+      );
       router.refresh();
     } catch (submitError) {
       setError(
@@ -87,7 +92,6 @@ export default function NewTicketForm({ projectId }: { projectId?: string }) {
 
   return (
     <form ref={formRef} onSubmit={handleSubmit} className="space-y-5">
-      {projectId ? <input type="hidden" name="projectId" value={projectId} /> : null}
       <TicketAssistPanel
         draftTitle={title}
         draftDescription={description}

@@ -3,6 +3,7 @@ import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { inviteClientToOrganization } from "@/lib/crm-invites";
 import { sendInviteSentNotification } from "@/lib/crm-notifications";
+import { isRowId } from "@/lib/adminRouteInput";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 
 interface RouteParams {
@@ -18,6 +19,7 @@ export async function POST(_request: NextRequest, { params }: RouteParams) {
   }
 
   const { organizationId } = await params;
+  if (!isRowId(organizationId)) return jsonError("Client not found.");
   const supabase = createAdminSupabaseClient();
   const { data: organization, error } = await supabase
     .from("organizations")

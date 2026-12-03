@@ -14,7 +14,7 @@ export default async function AdminClientsPage({
   const { data, error } = await supabase
     .from("organizations")
     .select(
-      "id, name, slug, client_kind, primary_contact_name, primary_contact_email, created_at, projects(status)",
+      "id, name, slug, client_kind, primary_contact_name, primary_contact_email, created_at",
     )
     .order("created_at", { ascending: false });
 
@@ -27,7 +27,6 @@ export default async function AdminClientsPage({
     primary_contact_name: string | null;
     primary_contact_email: string | null;
     created_at?: string;
-    projects?: Array<{ status?: string | null }> | null;
   }>;
 
   const organizations = allOrganizations.filter(
@@ -91,14 +90,13 @@ export default async function AdminClientsPage({
               <th className="px-6 py-4 font-medium">Organization</th>
               <th className="px-6 py-4 font-medium">Type</th>
               <th className="px-6 py-4 font-medium">Primary contact</th>
-              <th className="px-6 py-4 font-medium">Active projects</th>
               <th className="px-6 py-4 font-medium">Created</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-penn-blue">
             {organizations.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-6 py-10 text-text-secondary">
+                <td colSpan={4} className="px-6 py-10 text-text-secondary">
                   {q
                     ? "No clients match your search."
                     : "No clients yet. Create your first client to get started."}
@@ -126,11 +124,6 @@ export default async function AdminClientsPage({
                   <div className="mt-1 text-xs">
                     {organization.primary_contact_email || "N/A"}
                   </div>
-                </td>
-                <td className="px-6 py-5 text-text-secondary">
-                  {organization.projects?.filter(
-                    (project) => project.status === "active",
-                  ).length ?? 0}
                 </td>
                 <td className="px-6 py-5 text-text-secondary">
                   {formatDateTime(organization.created_at)}

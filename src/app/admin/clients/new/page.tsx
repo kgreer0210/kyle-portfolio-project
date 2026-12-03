@@ -1,4 +1,4 @@
-import NewClientFlow from "@/components/crm/NewClientFlow";
+import CreateClientForm from "@/components/crm/CreateClientForm";
 
 export default function AdminCreateClientPage() {
   return (
@@ -11,13 +11,14 @@ export default function AdminCreateClientPage() {
           Create a client
         </h2>
         <p className="mt-3 max-w-3xl text-sm leading-7 text-text-secondary">
-          Upload the signed SOW and review the draft, or enter it by hand. The
-          client sees the summary, visible tasks, and requests. Scope notes stay
-          internal.
+          Add the client record and portal access. Project work is tracked in
+          Notion.
         </p>
       </div>
 
-      <NewClientFlow />
+      <section className="rounded-[2rem] border border-penn-blue bg-oxford-blue/80 p-6 md:p-8">
+        <CreateClientForm />
+      </section>
     </main>
   );
 }

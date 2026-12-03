@@ -94,7 +94,10 @@ export default function TicketReplyForm({
         body: formData,
       });
 
-      const payload = (await response.json()) as { error?: string };
+      const payload = (await response.json()) as {
+        error?: string;
+        attachmentError?: string;
+      };
 
       if (!response.ok) {
         throw new Error(payload.error || "Unable to send reply.");
@@ -104,6 +107,10 @@ export default function TicketReplyForm({
       setBody("");
       setInstructions("");
       router.refresh();
+      // The reply was saved; only its attachments failed.
+      if (payload.attachmentError) {
+        setError(payload.attachmentError);
+      }
     } catch (submitError) {
       setError(
         submitError instanceof Error

@@ -97,7 +97,7 @@ reviews:
         - Server-only env vars must never be read in client components
           (`"use client"`) or exposed via `NEXT_PUBLIC_*`: `SUPABASE_SERVICE_ROLE_KEY`,
           `SUPABASE_SECRET_KEY`, `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`,
-          `OPENROUTER_API_KEY`, `RETELL_API_KEY`, `DISCORD_WEBHOOK_URL`,
+          `OPENROUTER_API_KEY`, `DISCORD_WEBHOOK_URL`,
           `CRON_SECRET`, `WEBAUTHN_CHALLENGE_SECRET`, `INBOUND_REPLY_SECRET`,
           `TURNSTILE_SECRET_KEY`, `RATE_LIMIT_SECRET`.
         - Flag any `NEXT_PUBLIC_` variable whose name contains SECRET,
@@ -170,7 +170,7 @@ reviews:
         - Responses to clients must not include internal ticket notes,
           triage output, `project_sow`, or hidden tasks.
         - Webhooks and cron routes verify their secret (`RESEND_WEBHOOK_SECRET`,
-          `RETELL_API_KEY`, `CRON_SECRET`, `INBOUND_REPLY_SECRET`) with a
+          `CRON_SECRET`, `INBOUND_REPLY_SECRET`) with a
           constant-time comparison before doing work.
         - Passkey routes under `src/app/api/auth/passkey`: never log secrets,
           challenges, magic links, or full authentication assertions.

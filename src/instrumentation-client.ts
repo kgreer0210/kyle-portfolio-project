@@ -3,19 +3,24 @@
 // https://docs.sentry.io/platforms/javascript/guides/nextjs/
 
 import * as Sentry from "@sentry/nextjs";
+import { sentryPrivacyIntegration, sentryPrivacyOptions } from "@/lib/sentryScrub";
+import { SENTRY_DSN, SENTRY_TUNNEL_PATH } from "@/lib/sentryTunnel";
 
 Sentry.init({
-  dsn: "https://804ea492e710ed79b0f8f1bc6990f0e2@o4507206586597376.ingest.us.sentry.io/4511780019372032",
+  dsn: SENTRY_DSN,
+
+  // Our own tunnel: it forwards the envelope only, never the visitor's IP
+  // or headers (src/lib/sentryTunnel.ts).
+  tunnel: SENTRY_TUNNEL_PATH,
 
   // Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.
   tracesSampleRate: 1,
 
-  dataCollection: {
-    // To disable sending user data and HTTP bodies, uncomment the lines below. For more info visit:
-    // https://docs.sentry.io/platforms/javascript/guides/nextjs/configuration/options/#dataCollection
-    // userInfo: false,
-    // httpBodies: [],
-  },
+  // Default-deny in the browser too: query strings (?share=), phone
+  // numbers and share values are scrubbed from every event, span and
+  // breadcrumb (src/lib/sentryScrub.ts).
+  ...sentryPrivacyOptions,
+  integrations: [sentryPrivacyIntegration()],
 });
 
 export const onRouterTransitionStart = Sentry.captureRouterTransitionStart;

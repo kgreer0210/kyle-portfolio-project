@@ -1,5 +1,8 @@
 # Admin workspace redesign
 
+> Historical. The Projects screens described here were removed in #162
+> (ADR-0002); project work is tracked in Notion.
+
 This change reshapes the authenticated admin CRM on top of current `master`.
 It adds no migrations and changes no database schema.
 

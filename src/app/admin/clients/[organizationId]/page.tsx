@@ -4,15 +4,16 @@ import { notFound } from "next/navigation";
 import ActivityTimeline from "@/components/crm/ActivityTimeline";
 import BillingTypeForm from "@/components/crm/BillingTypeForm";
 import ClientInviteButton from "@/components/crm/ClientInviteButton";
+import ContactPhonesForm from "@/components/crm/ContactPhonesForm";
+import NotionClientLinkForm from "@/components/crm/NotionClientLinkForm";
 import OrgNoteDeleteButton from "@/components/crm/OrgNoteDeleteButton";
 import OrgNoteForm from "@/components/crm/OrgNoteForm";
-import { ProgressBar } from "@/components/crm/ProjectProgress";
 import StatusBadge from "@/components/crm/StatusBadge";
 import { activeTicketStatuses, formatDateTime } from "@/lib/crm";
 import { getOrganizationActivity } from "@/lib/crm-activity";
 import { requireAdminUser } from "@/lib/auth";
-import { computeProgress, projectStatusLabels } from "@/lib/projects";
-import type { BillingType, ProjectStatus, TicketStatus } from "@/types/crm";
+import type { BillingType, TicketStatus } from "@/types/crm";
+import { safeOperationError } from "@/lib/safeError";
 
 interface ClientDetailPageProps {
   params: Promise<{
@@ -30,12 +31,12 @@ export default async function AdminClientDetailPage({
     { data: organization },
     { data: members },
     { data: onboardingResponses },
-    { data: projects },
-    { data: projectTasks },
     { data: tickets },
     { count: openTicketCount },
     { count: totalTicketCount },
     { data: notes },
+    { data: phoneRows, error: phoneError },
+    { data: notionLink, error: notionLinkError },
     activity,
   ] = await Promise.all([
     supabase
@@ -52,15 +53,6 @@ export default async function AdminClientDetailPage({
       .select("id")
       .eq("organization_id", organizationId)
       .limit(1),
-    supabase
-      .from("projects")
-      .select("id, title, status, target_date, created_at")
-      .eq("organization_id", organizationId)
-      .order("created_at", { ascending: false }),
-    supabase
-      .from("project_tasks")
-      .select("project_id, client_visible, done_at")
-      .eq("organization_id", organizationId),
     supabase
       .from("tickets")
       .select("id, title, status, created_at")
@@ -81,12 +73,27 @@ export default async function AdminClientDetailPage({
       .select("id, body, created_at, profiles:author_id(full_name, email)")
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false }),
+    supabase
+      .from("contact_phone_numbers")
+      .select("contact_name, phone_e164, texting_enabled")
+      .eq("organization_id", organizationId)
+      .order("created_at", { ascending: true }),
+    // Admin-only (RLS): clients can never read this table.
+    supabase
+      .from("organization_notion_links")
+      .select("notion_client_url")
+      .eq("organization_id", organizationId)
+      .maybeSingle(),
     getOrganizationActivity(organizationId),
   ]);
 
   if (!organization) {
     notFound();
   }
+  // Fail loudly rather than show an empty number list or Notion link that
+  // Kyle might "fix" by saving over the real ones.
+  if (phoneError) throw safeOperationError("load client phone numbers", phoneError);
+  if (notionLinkError) throw safeOperationError("load client Notion link", notionLinkError);
 
   const organizationMembers = (members || []) as Array<{
     role: string;
@@ -108,26 +115,18 @@ export default async function AdminClientDetailPage({
     created_at: string;
     profiles?: { full_name?: string | null; email?: string | null } | null;
   }>;
+  const contactPhones = (
+    (phoneRows || []) as Array<{
+      contact_name: string;
+      phone_e164: string;
+      texting_enabled: boolean | null;
+    }>
+  ).map((row) => ({
+    contactName: row.contact_name,
+    phoneE164: row.phone_e164,
+    textingEnabled: row.texting_enabled !== false,
+  }));
   const hasArchivedOnboarding = (onboardingResponses || []).length > 0;
-  const clientProjects = (projects || []) as Array<{
-    id: string;
-    title: string;
-    status: ProjectStatus;
-    target_date: string | null;
-  }>;
-  const tasksByProject = new Map<
-    string,
-    Array<{ client_visible: boolean; done_at: string | null }>
-  >();
-  for (const task of (projectTasks || []) as Array<{
-    project_id: string;
-    client_visible: boolean;
-    done_at: string | null;
-  }>) {
-    const list = tasksByProject.get(task.project_id) ?? [];
-    list.push(task);
-    tasksByProject.set(task.project_id, list);
-  }
   const lastActivityAt = activity[0]?.occurredAt;
   const hasActiveMember = organizationMembers.some(
     (member) => member.profiles?.status === "active",
@@ -176,13 +175,10 @@ export default async function AdminClientDetailPage({
           </div>
           <div className="rounded-lg border border-penn-blue bg-rich-black/40 p-4">
             <p className="text-xs font-medium text-text-secondary">
-              Active projects
+              Portal members
             </p>
             <p className="mt-2 text-2xl font-semibold text-white">
-              {
-                clientProjects.filter((project) => project.status === "active")
-                  .length
-              }
+              {organizationMembers.length}
             </p>
             {hasArchivedOnboarding ? (
               <Link
@@ -199,55 +195,6 @@ export default async function AdminClientDetailPage({
       <WorkspaceTabs
         label="Client sections"
         sections={[
-          {
-            id: "projects",
-            label: "Projects",
-            content: (
-              <section className="admin-panel p-6">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="text-xl font-semibold text-white">Projects</h3>
-                  <Link
-                    href={`/admin/clients/${organization.id}/projects/new`}
-                    className="rounded-full border border-penn-blue px-4 py-2 text-sm font-semibold text-text-primary transition hover:border-blue-ncs"
-                  >
-                    + Add project
-                  </Link>
-                </div>
-                {clientProjects.length === 0 ? (
-                  <p className="mt-4 text-sm text-text-secondary">
-                    No projects yet. The client portal shows a welcome message
-                    until one exists.
-                  </p>
-                ) : (
-                  <div className="mt-5 space-y-3">
-                    {clientProjects.map((project) => (
-                      <Link
-                        key={project.id}
-                        href={`/admin/clients/${organization.id}/projects/${project.id}`}
-                        className="block rounded-lg border border-penn-blue bg-rich-black/40 p-4 transition hover:border-blue-ncs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="font-semibold text-white">
-                            {project.title}
-                          </p>
-                          <span className="text-xs font-medium text-text-secondary">
-                            {projectStatusLabels[project.status]}
-                          </span>
-                        </div>
-                        <div className="mt-3">
-                          <ProgressBar
-                            progress={computeProgress(
-                              tasksByProject.get(project.id) ?? [],
-                            )}
-                          />
-                        </div>
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </section>
-            ),
-          },
           {
             id: "people",
             label: "People",
@@ -432,6 +379,45 @@ export default async function AdminClientDetailPage({
                     <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-text-primary">
                       {organization.notes || "No general notes."}
                     </p>
+                  </div>
+                </div>
+                <div className="mt-4 rounded-lg border border-penn-blue bg-rich-black/40 p-4">
+                  <p className="text-xs font-medium text-text-secondary">
+                    Mobile numbers
+                  </p>
+                  <p className="mt-2 text-sm leading-6 text-text-secondary">
+                    Texts from these numbers match this client. Each number
+                    can belong to only one client. The client can see their
+                    own numbers. A newly saved number gets a welcome text
+                    from the Business number.
+                  </p>
+                  <div className="mt-4">
+                    <ContactPhonesForm
+                      organizationId={organization.id}
+                      defaultContactName={
+                        organization.primary_contact_name || undefined
+                      }
+                      initialPhones={contactPhones}
+                    />
+                  </div>
+                </div>
+                <div className="mt-4 rounded-lg border border-penn-blue bg-rich-black/40 p-4">
+                  <p className="text-xs font-medium text-text-secondary">
+                    Notion Client
+                  </p>
+                  <p className="mt-2 text-sm leading-6 text-text-secondary">
+                    Paste the link to this client&apos;s page in Notion. Each
+                    new Ticket&apos;s task in HQ Tasks links to it. Private to
+                    you — clients never see it.
+                  </p>
+                  <div className="mt-4 max-w-xl">
+                    <NotionClientLinkForm
+                      organizationId={organization.id}
+                      initialUrl={
+                        (notionLink?.notion_client_url as string | undefined) ||
+                        null
+                      }
+                    />
                   </div>
                 </div>
                 <div className="mt-4 rounded-lg border border-penn-blue bg-rich-black/40 p-4">

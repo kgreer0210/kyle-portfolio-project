@@ -11,13 +11,8 @@ export type OnboardingStatus =
   | "reopened"
   | "skipped_legacy";
 export type TicketType = "request" | "issue";
-export type TicketStatus =
-  | "new"
-  | "open"
-  | "waiting_on_client"
-  | "in_progress"
-  | "resolved"
-  | "closed";
+/** A Ticket state (GLOSSARY.md): Open, Waiting on client, or Done. */
+export type TicketStatus = "open" | "waiting_on_client" | "done";
 export type TicketPriority = "low" | "normal" | "high" | "urgent";
 export type TicketCategory =
   | "website"
@@ -27,12 +22,18 @@ export type TicketCategory =
   | "billing"
   | "other";
 export type TicketMessageVisibility = "public" | "internal";
+/**
+ * How a Ticket or a reply arrived (GLOSSARY.md, "Channel"). Portal and Email
+ * are live; Text is reserved for the Business-number work.
+ */
+export type TicketChannel = "portal" | "email" | "text" | "logged";
 export type BillingType = "trade" | "monthly_plan" | "per_project";
 
 export interface TicketSummary {
   id: string;
   organization_id: string;
   type: TicketType;
+  channel?: TicketChannel;
   status: TicketStatus;
   priority: TicketPriority;
   category: TicketCategory | null;
@@ -93,63 +94,4 @@ export interface OnboardingStepDefinition {
   title: string;
   description: string;
   fields: OnboardingStepField[];
-}
-
-// ---------------------------------------------------------------------------
-// Projects
-// ---------------------------------------------------------------------------
-
-export type ProjectStatus = "active" | "paused" | "done";
-export type ProjectRequestKind = "material" | "access" | "decision" | "info";
-export type ProjectRequestStatus = "open" | "later" | "done";
-
-export interface Project {
-  id: string;
-  organization_id: string;
-  title: string;
-  summary: string | null;
-  status: ProjectStatus;
-  start_date: string | null;
-  target_date: string | null;
-  contract_amount: number | null;
-  deposit_percent: number | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface ProjectMilestone {
-  id: string;
-  project_id: string;
-  organization_id: string;
-  title: string;
-  description: string | null;
-  position: number;
-  due_date: string | null;
-}
-
-export interface ProjectTask {
-  id: string;
-  project_id: string;
-  organization_id: string;
-  milestone_id: string | null;
-  title: string;
-  position: number;
-  client_visible: boolean;
-  done_at: string | null;
-}
-
-export interface ProjectRequest {
-  id: string;
-  project_id: string;
-  organization_id: string;
-  kind: ProjectRequestKind;
-  title: string;
-  instructions: string | null;
-  status: ProjectRequestStatus;
-  client_note: string | null;
-  due_date: string | null;
-  last_reminded_at: string | null;
-  ticket_id: string | null;
-  position: number;
-  updated_at: string;
 }

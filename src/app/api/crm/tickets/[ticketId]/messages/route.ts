@@ -3,9 +3,9 @@ import { getPrimaryOrganizationMembership } from "@/lib/auth";
 import { getApiAuthContext } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { maxTicketAttachmentsPerSubmission } from "@/lib/crm";
-import { createAdminSupabaseClient } from "@/lib/supabase";
-import { postTicketReply } from "@/lib/ticket-replies";
-import type { TicketMessageVisibility, TicketStatus } from "@/types/crm";
+import { isRowId } from "@/lib/adminRouteInput";
+import { errorSummary } from "@/lib/safeError";
+import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 
 interface RouteParams {
   params: Promise<{
@@ -24,7 +24,14 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const { ticketId } = await params;
     const formData = await request.formData();
     const body = String(formData.get("body") || "").trim();
-    const requestedVisibility = String(formData.get("visibility") || "public");
+    // Public only when the field is missing. Never guess otherwise: a blank
+    // or unknown value (a typo, "Internal", "private") would post a note as
+    // public and text or email it to the client.
+    const visibilityField = formData.get("visibility");
+    const requestedVisibility = visibilityField === null ? "public" : visibilityField;
+    if (requestedVisibility !== "public" && requestedVisibility !== "internal") {
+      return jsonError("Visibility must be public or internal.");
+    }
     const files = formData
       .getAll("attachments")
       .filter((entry): entry is File => entry instanceof File && entry.size > 0);
@@ -43,58 +50,56 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       );
     }
 
-    const adminSupabase = createAdminSupabaseClient();
-    const { data: ticket, error: ticketLookupError } = await adminSupabase
-      .from("tickets")
-      .select("id, organization_id, title, status, organizations(name)")
-      .eq("id", ticketId)
-      .maybeSingle();
-
-    if (ticketLookupError) {
-      console.error("Ticket lookup error:", ticketLookupError);
-      return jsonError("Unable to load the ticket.", 500);
-    }
-
-    if (!ticket) {
+    const isAdmin = context.profile.role === "admin";
+    // A client sees the same 404 for a Ticket that doesn't exist and for one
+    // outside their organization: the lookup is scoped to their membership.
+    const membership = isAdmin
+      ? null
+      : await getPrimaryOrganizationMembership(context.user.id, context.supabase);
+    if (!isAdmin && !membership) {
       return jsonError("Ticket not found.", 404);
     }
 
-    let visibility: TicketMessageVisibility = "public";
+    const desk = createProductionTicketDesk();
+    const ticket = isRowId(ticketId) ? await desk.getTicket(ticketId) : null;
 
-    if (context.profile.role === "admin") {
-      visibility = requestedVisibility === "internal" ? "internal" : "public";
-    } else {
-      const membership = await getPrimaryOrganizationMembership(
-        context.user.id,
-        context.supabase,
-      );
-
-      if (!membership || membership.organization_id !== ticket.organization_id) {
-        return jsonError("You do not have access to this ticket.", 403);
-      }
-
-      visibility = "public";
+    if (!ticket || (membership && membership.organization_id !== ticket.organizationId)) {
+      return jsonError("Ticket not found.", 404);
     }
 
-    await postTicketReply({
-      ticket: {
-        id: ticket.id as string,
-        organization_id: ticket.organization_id as string,
-        title: ticket.title as string,
-        status: ticket.status as TicketStatus,
-        organizationName:
-          (ticket.organizations as { name?: string | null } | null)?.name ||
-          "Unknown organization",
-      },
-      author: {
-        id: context.user.id,
-        email: context.profile.email,
-        role: context.profile.role,
-      },
+    const author = { id: context.user.id, email: context.profile.email };
+
+    const reply = {
+      ticketId: ticket.id,
+      author,
       body,
-      visibility,
+      channel: "portal" as const,
       files,
-    });
+    };
+    const result = isAdmin
+      ? await desk.recordKyleReply({
+          ...reply,
+          visibility: requestedVisibility,
+        })
+      : await desk.recordClientReply(reply);
+
+    if (result.status === "invalid_attachments") {
+      return jsonError(result.error);
+    }
+    if (result.status === "not_found") {
+      return jsonError("Ticket not found.", 404);
+    }
+    if (result.status === "posted" && result.attachmentsFailed) {
+      // The reply itself was saved and sent; only the files are missing.
+      return NextResponse.json(
+        {
+          ok: true,
+          attachmentError:
+            "Your reply was sent, but the attachments didn't upload. Please attach them again in a new reply.",
+        },
+        { status: 201 },
+      );
+    }
 
     return NextResponse.json({ ok: true }, { status: 201 });
   } catch (error) {
@@ -104,7 +109,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return authResponse;
     }
 
-    console.error("Ticket reply route error:", error);
+    console.error("Ticket reply route error:", errorSummary(error));
     return jsonError("An unexpected error occurred while saving the reply.", 500);
   }
 }

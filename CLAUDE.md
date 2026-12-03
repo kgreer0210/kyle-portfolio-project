@@ -9,8 +9,8 @@ verification expectations.
 - Keep this file short; put shared project guidance in `AGENTS.md`.
 - Preserve the visitor assistant's answer-first voice and hard scoping rules in
   `src/data/knowledge/` and `src/lib/chatKnowledge.ts`.
-- Onboarding is retired; projects replace it (see `AGENTS.md`). Never expose
-  `project_sow` rows or hidden (`client_visible = false`) tasks to clients.
+- Onboarding and the Projects feature are both retired (ADR-0002); project
+  work lives in Notion. Never expose internal notes or AI triage to clients.
 - Never expose Supabase service credentials or internal ticket-triage notes to
   browser code or client-visible responses.
 

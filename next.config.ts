@@ -33,6 +33,14 @@ const nextConfig: NextConfig = {
     // Ticket triage and the ticket assistant read ticket-triage.md the same way.
     "/api/crm/tickets": ["./src/data/knowledge/**/*.md"],
     "/api/crm/tickets/assist": ["./src/data/knowledge/**/*.md"],
+    // Text Tickets are triaged from the Twilio inbound-SMS webhook.
+    "/api/twilio/sms": ["./src/data/knowledge/**/*.md"],
+    // Logged tickets run the same triage after creation.
+    "/api/admin/tickets/logged": ["./src/data/knowledge/**/*.md"],
+    // Assigning an Unmatched text opens a Ticket and triages it.
+    "/api/admin/unmatched-texts/*/assign": ["./src/data/knowledge/**/*.md"],
+    // The daily cron resumes unfinished follow-ups, which can run triage.
+    "/api/cron/notion-sync": ["./src/data/knowledge/**/*.md"],
   },
 };
 
@@ -53,11 +61,9 @@ export default withSentryConfig(nextConfig, {
   // Upload a larger set of source maps for prettier stack traces (increases build time)
   widenClientFileUpload: true,
 
-  // Route browser requests to Sentry through a Next.js rewrite to circumvent ad-blockers.
-  // This can increase your server load as well as your hosting bill.
-  // Note: Check that the configured route will not match with your Next.js middleware, otherwise reporting of client-
-  // side errors will fail.
-  tunnelRoute: "/monitoring",
+  // No `tunnelRoute`: the SDK's tunnel forwards the visitor's IP, User-Agent,
+  // Origin and Referer to Sentry. The browser posts to our own /monitoring
+  // route instead, which forwards only the envelope (src/lib/sentryTunnel.ts).
 
   webpack: {
     // Enables automatic instrumentation of Vercel Cron Monitors. (Does not yet work with App Router route handlers.)

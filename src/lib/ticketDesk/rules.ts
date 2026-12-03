@@ -1,0 +1,207 @@
+import type { TicketChannel, TicketPriority, TicketStatus } from "@/types/crm";
+
+/** How long a client's text keeps joining their latest Ticket. */
+export const TEXT_JOIN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+
+/**
+ * The 3-day join rule: a client's text joins their latest Ticket if it
+ * changed in the last 3 days, whatever its state (a Done Ticket reopens).
+ */
+export function textJoinsTicket(
+  latest: { lastActivityAt: string } | null,
+  now: Date,
+): boolean {
+  if (!latest) return false;
+  const lastActivity = Date.parse(latest.lastActivityAt);
+  if (Number.isNaN(lastActivity)) return false;
+  return now.getTime() - lastActivity <= TEXT_JOIN_WINDOW_MS;
+}
+
+/**
+ * A client message reopens a Waiting-on-client or Done Ticket to Open.
+ * Returns the patch to apply, or null when the state stays as it is.
+ */
+export function statusAfterReply(
+  currentStatus: TicketStatus,
+): { status: "open"; doneAt: null } | null {
+  if (currentStatus === "waiting_on_client" || currentStatus === "done") {
+    return { status: "open", doneAt: null };
+  }
+  return null;
+}
+
+const TEXT_TITLE_MAX = 80;
+
+/** A Text Ticket's title: the text's first line, shortened to fit. */
+export function textTicketTitle(body: string): string {
+  const firstLine =
+    body.trim().split(/\r?\n/)[0]?.replace(/\s+/g, " ").trim() ?? "";
+  if (!firstLine) return "Text message";
+  if (firstLine.length <= TEXT_TITLE_MAX) return firstLine;
+  return `${firstLine.slice(0, TEXT_TITLE_MAX - 1).trimEnd()}…`;
+}
+
+/** Images aren't stored yet; the Ticket just notes that one arrived. */
+export function textBodyWithMedia(body: string, mediaCount: number): string {
+  const text = body.trim();
+  if (mediaCount <= 0) return text;
+  const note =
+    mediaCount === 1 ? "[image received]" : `[${mediaCount} images received]`;
+  return text ? `${text}\n\n${note}` : note;
+}
+
+// Twilio's default opt-out, opt-in and help keywords. They are never client
+// requests: STOP-style words record an opt-out, START-style words clear it,
+// and HELP-style words get a short contact reply.
+export type CarrierKeyword = "stop" | "start" | "help";
+
+const CARRIER_KEYWORDS = new Map<string, CarrierKeyword>(Object.entries({
+  stop: "stop",
+  stopall: "stop",
+  unsubscribe: "stop",
+  cancel: "stop",
+  end: "stop",
+  quit: "stop",
+  revoke: "stop",
+  optout: "stop",
+  start: "start",
+  yes: "start",
+  unstop: "start",
+  help: "help",
+  info: "help",
+} satisfies Record<string, CarrierKeyword>));
+
+/** Which carrier keyword a text is, if it is only one (STOP, START, HELP, ...). */
+export function carrierKeyword(body: string): CarrierKeyword | null {
+  return CARRIER_KEYWORDS.get(body.trim().toLowerCase()) ?? null;
+}
+
+/** Whether a text is only a carrier keyword (STOP, START, HELP, ...). */
+export function isCarrierKeyword(body: string): boolean {
+  return carrierKeyword(body) !== null;
+}
+
+/**
+ * Whether the desk may message the client about a Ticket on this Channel.
+ * A Logged ticket is silent: Kyle keeps that conversation on his personal
+ * phone, so no acknowledgement, Relay alert reply, reply delivery or Done
+ * notice ever reaches the client (GLOSSARY.md, "Logged ticket"). Every
+ * client-facing send, email or text, must check this.
+ */
+export function messagesClient(channel: TicketChannel): boolean {
+  return channel !== "logged";
+}
+
+/** A Relay reply is accepted only if it answers an alert this recent (ADR-0002). */
+export const RELAY_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Whether Kyle gets Relay alerts about a Ticket on this Channel. Logged
+ * tickets never alert: Kyle logged them himself from his personal phone.
+ */
+export function sendsRelayAlert(channel: TicketChannel): boolean {
+  return channel !== "logged";
+}
+
+/** Triage flags as shown in a new Ticket's first Relay alert. */
+export function relayTriageFlags(
+  triage: {
+    likelyOutOfScope: boolean | null;
+    appliedPriority: TicketPriority;
+    workScope: string;
+    missingInfo: string[];
+  } | null,
+): string[] {
+  if (!triage) return [];
+  const flags: string[] = [];
+  if (triage.likelyOutOfScope) flags.push("⚠ likely out of scope");
+  if (triage.appliedPriority === "urgent") flags.push("⚠ urgent");
+  if (triage.workScope === "major") flags.push("⚠ major work");
+  if (triage.missingInfo.length > 0) flags.push("⚠ missing info");
+  return flags;
+}
+
+const RELAY_EXCERPT_MAX = 300;
+
+/** A Relay alert, e.g. "[#12 Acme] can you swap the hero image?". */
+export function formatRelayAlert(
+  ticket: { number: number; organizationName: string },
+  text: string,
+  flags: string[] = [],
+): string {
+  const alert = `[#${ticket.number} ${ticket.organizationName}] ${relayExcerpt(text)}`;
+  return flags.length > 0 ? `${alert}\n${flags.join(" · ")}` : alert;
+}
+
+/** What a new Ticket's alert quotes: the title, then the description unless it repeats it. */
+export function newTicketAlertText(ticket: { title: string; description: string }): string {
+  const title = ticket.title.trim();
+  const description = ticket.description.trim();
+  if (!description || description.startsWith(title.replace(/…$/, ""))) {
+    return description || title;
+  }
+  return `${title}: ${description}`;
+}
+
+/**
+ * How Kyle's text reply is routed: plain (the Ticket in his latest alert),
+ * `#12 …` (Ticket 12), or `#new …` (split the client's latest text into a
+ * new Ticket). `body` is the reply without the prefix; it may be empty.
+ */
+export type RelayReplyRoute =
+  | { kind: "latest"; body: string }
+  | { kind: "number"; number: number; body: string }
+  | { kind: "new"; body: string };
+
+export function parseRelayReply(text: string): RelayReplyRoute {
+  const trimmed = text.trim();
+  const split = /^#new\b[\s:,-]*/i.exec(trimmed);
+  if (split) return { kind: "new", body: trimmed.slice(split[0].length).trim() };
+  const numbered = /^#(\d{1,9})\b[\s:,-]*/.exec(trimmed);
+  if (numbered) {
+    return {
+      kind: "number",
+      number: Number.parseInt(numbered[1], 10),
+      body: trimmed.slice(numbered[0].length).trim(),
+    };
+  }
+  return { kind: "latest", body: trimmed };
+}
+
+function relayExcerpt(text: string): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length <= RELAY_EXCERPT_MAX
+    ? oneLine
+    : `${oneLine.slice(0, RELAY_EXCERPT_MAX - 1).trimEnd()}…`;
+}
+
+/** An "[unknown]" Relay alert about an Unmatched text. */
+export function formatUnmatchedAlert(fromNumber: string, text: string): string {
+  return `[unknown] ${fromNumber}: ${relayExcerpt(text)}\nReply IGNORE to dismiss, or assign it in the admin.`;
+}
+
+/** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */
+export function isIgnoreReply(text: string): boolean {
+  return /^ignore[.!]?$/i.test(text.trim());
+}
+
+/**
+ * HTTP statuses after which a provider (Twilio, Notion) may still have
+ * applied the request: a request timeout, an internal error, or a gateway
+ * that gave up waiting for the server.
+ */
+const UNCERTAIN_PROVIDER_STATUSES = new Set([408, 500, 502, 504]);
+
+/**
+ * Whether a failed Twilio or Notion call may still have taken effect. Only
+ * an answer the provider sent back with a status outside
+ * `UNCERTAIN_PROVIDER_STATUSES` (a 4xx refusal, 429, 503) proves nothing was
+ * done. A timeout, a dropped connection or any error without a status is
+ * uncertain: the side effect must not be repeated.
+ */
+export function providerOutcomeUncertain(error: unknown): boolean {
+  const status =
+    error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
+  if (typeof status !== "number" || !Number.isInteger(status)) return true;
+  return UNCERTAIN_PROVIDER_STATUSES.has(status);
+}

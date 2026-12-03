@@ -5,13 +5,13 @@ import { z } from "zod";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { createAdminSupabaseClient } from "@/lib/supabase";
-import { loadProjectScope } from "@/lib/ticketProjects";
 import {
   REPLY_DRAFT_MODEL,
   REPLY_DRAFT_SYSTEM_PROMPT,
   buildReplyDraftPrompt,
   type DraftThreadMessage,
 } from "@/lib/ticketReplyDraft";
+import { errorSummary } from "@/lib/safeError";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -51,7 +51,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     adminSupabase
       .from("tickets")
       .select(
-        "id, title, description, status, out_of_scope, cost_amount, project_id, organization_id, organizations(name, primary_contact_name)",
+        "id, title, description, status, out_of_scope, cost_amount, organization_id, organizations(name, primary_contact_name)",
       )
       .eq("id", ticketId)
       .maybeSingle(),
@@ -91,10 +91,6 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     };
   });
 
-  const projectScope = ticket.project_id
-    ? await loadProjectScope(adminSupabase, ticket.project_id as string).catch(() => null)
-    : null;
-
   try {
     const result = streamText({
       model: createOpenRouter({ apiKey }).chat(REPLY_DRAFT_MODEL),
@@ -110,7 +106,6 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
           costAmount: (ticket.cost_amount as number | null) ?? null,
         },
         messages: thread,
-        projectScope,
         instructions: parsed.data.instructions || null,
       }),
       temperature: 0.4,
@@ -118,7 +113,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     return result.toTextStreamResponse();
   } catch (error) {
-    console.error("Reply draft error:", error);
+    console.error("Reply draft error:", errorSummary(error));
     return jsonError("Couldn't draft a reply right now.", 500);
   }
 }

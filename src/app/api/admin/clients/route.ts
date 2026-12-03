@@ -1,19 +1,39 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { parseJsonBody } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { normalizeEmail, pickUniqueSlug, slugify } from "@/lib/crm";
-import { inviteClientToOrganization } from "@/lib/crm-invites";
-import { sendInviteSentNotification } from "@/lib/crm-notifications";
+import {
+  checkContactPhones,
+  parseContactPhoneEntries,
+  replaceContactPhones,
+} from "@/lib/contactPhoneStore";
 import { createAdminSupabaseClient } from "@/lib/supabase";
+import { welcomeContactNumbers } from "@/lib/ticketDesk/production";
+import { errorSummary } from "@/lib/safeError";
+
+const optionalText = z.string().nullish().transform((value) => value ?? undefined);
+
+const createClientBody = z.object({
+  organizationName: optionalText,
+  primaryContactName: optionalText,
+  primaryContactEmail: optionalText,
+  websiteUrl: optionalText,
+  notes: optionalText,
+  contactPhones: z.unknown().optional(),
+});
 
 function isValidEmail(email: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 /**
- * Create a client without a project (contact details only). Projects are
- * created separately, usually from a SOW. The organization is inserted before
- * any invite goes out so a failed insert never leaves an orphan auth user.
+ * Create a client with its contact details and mobile numbers. The
+ * organization is inserted before anything else so a failed insert never
+ * leaves orphaned rows.
+ * Creating a client never sends a portal invite; that is a separate, optional
+ * admin action (`/api/admin/clients/[organizationId]/invite`).
  */
 export async function POST(request: NextRequest) {
   try {
@@ -22,16 +42,11 @@ export async function POST(request: NextRequest) {
     return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
   }
 
-  try {
-    const body = (await request.json()) as {
-      organizationName?: string;
-      primaryContactName?: string;
-      primaryContactEmail?: string;
-      websiteUrl?: string;
-      notes?: string;
-      sendInviteNow?: boolean;
-    };
+  // Malformed JSON, or anything but an object of strings, is a 400.
+  const body = await parseJsonBody(request, createClientBody);
+  if (!body) return jsonError("Send the client's details as JSON.");
 
+  try {
     const organizationName = body.organizationName?.trim() || "";
     const primaryContactName = body.primaryContactName?.trim() || "";
     const primaryContactEmail = normalizeEmail(body.primaryContactEmail || "");
@@ -51,7 +66,24 @@ export async function POST(request: NextRequest) {
       return jsonError("Organization name must include letters or numbers.");
     }
 
+    const phoneEntries = parseContactPhoneEntries(body.contactPhones);
+    if (!phoneEntries) {
+      return jsonError("Phone numbers must be a list of contact names and numbers.");
+    }
+
     const adminSupabase = createAdminSupabaseClient();
+    const phoneValidation = await checkContactPhones(adminSupabase, null, phoneEntries);
+    if (!phoneValidation.ok) {
+      return NextResponse.json(
+        {
+          error: phoneValidation.errors.join(" "),
+          errors: phoneValidation.errors,
+          fieldErrors: phoneValidation.fieldErrors,
+        },
+        { status: 400 },
+      );
+    }
+
     const { data: existingSlugs } = await adminSupabase
       .from("organizations")
       .select("slug")
@@ -76,56 +108,32 @@ export async function POST(request: NextRequest) {
       .single();
 
     if (organizationError || !organization) {
-      console.error("Organization creation error:", organizationError);
+      console.error("Organization creation error:", errorSummary(organizationError));
       return jsonError(
         organizationError?.message || "Unable to create the client organization.",
         400,
       );
     }
 
-    if (!body.sendInviteNow) {
-      return NextResponse.json(
-        { organizationId: organization.id, invited: false },
-        { status: 201 },
+    if (phoneValidation.numbers.length > 0) {
+      const saved = await replaceContactPhones(
+        adminSupabase,
+        organization.id,
+        phoneValidation.numbers,
       );
+      if (!saved.ok) {
+        // The client exists; the admin can fix the numbers on its record.
+        return NextResponse.json(
+          { organizationId: organization.id, error: `Client created. ${saved.error}` },
+          { status: 207 },
+        );
+      }
+      after(() => welcomeContactNumbers(saved.welcome));
     }
 
-    try {
-      await inviteClientToOrganization({
-        organizationId: organization.id,
-        email: primaryContactEmail,
-        fullName: primaryContactName,
-        organizationName: organization.name,
-      });
-    } catch (inviteError) {
-      console.error("CRM invite error:", inviteError);
-      return NextResponse.json(
-        {
-          organizationId: organization.id,
-          invited: false,
-          error:
-            inviteError instanceof Error
-              ? inviteError.message
-              : "Client created, but the invite could not be sent.",
-        },
-        { status: 207 },
-      );
-    }
-
-    await sendInviteSentNotification({
-      organizationName: organization.name,
-      clientEmail: primaryContactEmail,
-      clientType: "new",
-    }).catch((notificationError) => {
-      console.error("Invite notification error:", notificationError);
-    });
-
-    return NextResponse.json(
-      { organizationId: organization.id, invited: true },
-      { status: 201 },
-    );
+    return NextResponse.json({ organizationId: organization.id }, { status: 201 });
   } catch (error) {
-    console.error("Create client route error:", error);
+    console.error("Create client route error:", errorSummary(error));
     return jsonError("An unexpected error occurred while creating the client.", 500);
   }
 }

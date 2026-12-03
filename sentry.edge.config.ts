@@ -5,8 +5,9 @@
 
 import * as Sentry from "@sentry/nextjs";
 import {
-  scrubSmsConsentEvent,
-  scrubSmsConsentSpan,
+  SERVER_TRACE_PROPAGATION_TARGETS,
+  sentryPrivacyIntegration,
+  sentryPrivacyOptions,
 } from "./src/lib/sentryScrub";
 
 Sentry.init({
@@ -15,17 +16,10 @@ Sentry.init({
   // Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.
   tracesSampleRate: 1,
 
-  // /api/sms-consent carries a name, mobile number, and opt-in choice. /privacy
-  // promises that never reaches Sentry: strip it from errors and spans for
-  // that route (src/lib/sentryScrub.ts). The route runs on Node.js; this
-  // covers middleware and anything else on the edge that sees the request.
-  beforeSend: scrubSmsConsentEvent,
-  beforeSendSpan: scrubSmsConsentSpan,
-
-  dataCollection: {
-    // To disable sending user data and HTTP bodies, uncomment the lines below. For more info visit:
-    // https://docs.sentry.io/platforms/javascript/guides/nextjs/configuration/options/#dataCollection
-    // userInfo: false,
-    // httpBodies: [],
-  },
+  // Default-deny on every route, as on the server: middleware sees the
+  // request (cookies, ?share=, headers) of every page (src/lib/sentryScrub.ts).
+  ...sentryPrivacyOptions,
+  // No sentry-trace or baggage header on outgoing requests (Twilio, Notion, Resend).
+  tracePropagationTargets: SERVER_TRACE_PROPAGATION_TARGETS,
+  integrations: [sentryPrivacyIntegration()],
 });

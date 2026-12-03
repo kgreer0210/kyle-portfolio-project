@@ -2,7 +2,7 @@
 
 The production website for [KYGR Solutions](https://kygrsolutions.com). In
 addition to the public portfolio and service pages, this repository contains a
-Supabase-backed client portal, admin CRM, project onboarding, support tickets,
+Supabase-backed client portal, admin CRM, support tickets,
 passkey authentication, and AI-assisted visitor and ticket workflows.
 
 ## Stack
@@ -11,7 +11,7 @@ passkey authentication, and AI-assisted visitor and ticket workflows.
 - Tailwind CSS 4 and Motion
 - Supabase Auth and Postgres
 - Vercel AI SDK with OpenRouter
-- Resend email, Discord notifications, and Retell webhooks
+- Resend email and Discord notifications
 - Sentry monitoring
 
 The repository uses npm as its declared package manager.
@@ -49,14 +49,14 @@ are developing. Environment files are ignored by Git.
 | Area | Variables |
 | --- | --- |
 | Supabase | `NEXT_PUBLIC_SUPABASE_URL` and a supported publishable key; a service-role or secret key for server-side admin work |
-| AI | `OPENROUTER_API_KEY` (SOW extraction, ticket triage, reply and update drafts) |
+| AI | `OPENROUTER_API_KEY` (ticket triage and reply drafts) |
 | Email | `RESEND_API_KEY`, `CONTACT_EMAIL`, `NEXT_PUBLIC_SITE_URL` |
 | Notifications | `DISCORD_WEBHOOK_URL` |
-| Retell | `RETELL_API_KEY` |
-| Daily job | `CRON_SECRET` (Vercel Cron sends it as a bearer token to `/api/cron/daily`) |
 | Email replies | `RESEND_WEBHOOK_SECRET`, `INBOUND_REPLY_DOMAIN` (e.g. `reply.kygrsolutions.com`), `INBOUND_REPLY_SECRET`; all optional, and emails stay link-only until set |
+| Texting (Business number) | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_MESSAGING_SERVICE_SID`, `TWILIO_BUSINESS_NUMBER`, `KYLE_PERSONAL_PHONE`, `SMS_GATEWAY_MODE` (`disabled` by default: logs instead of sending); server-only |
 | Chat abuse protection | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_ALLOWED_HOSTNAMES`, `RATE_LIMIT_SECRET`; see [Chat abuse protection](#chat-abuse-protection) |
 | CRM access | `CRM_ADMIN_EMAILS` |
+| Notion sync | `NOTION_API_TOKEN`, `NOTION_TASKS_DATABASE_ID` (optional; sync is off until both are set), `CRON_SECRET` for the `/api/cron/notion-sync` poll |
 | Passkeys | `WEBAUTHN_RP_ID`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_ORIGIN`, `WEBAUTHN_CHALLENGE_SECRET` |
 
 For local passkey development, use `localhost` as the RP ID and
@@ -75,6 +75,10 @@ migrations with:
 supabase db push
 ```
 
+Some unapplied migrations are dated before the already-applied
+`20261202160000_sms_consents.sql`, so the next push needs
+`supabase db push --include-all` (check `supabase migration list` first).
+
 Do not edit a migration that has already been applied. Add a later migration
 for schema changes.
 
@@ -87,10 +91,13 @@ table and `sms_is_opted_out` function). Apply it **before** this form
 deploys: without it, every `/sms` submission returns an error and nothing is
 stored.
 
-Sentry is configured in `sentry.server.config.ts` and `sentry.edge.config.ts`.
-Both scrub `/api/sms-consent` and the `/sms` page (see
-`src/lib/sentryScrub.ts`) so the mobile number, name, and opt-in choice never
-reach Sentry, as `/privacy` promises. The no-JavaScript `/sms` form redirects
+Sentry is configured in `sentry.server.config.ts`, `sentry.edge.config.ts`
+and `src/instrumentation-client.ts`, all default-deny through
+`src/lib/sentryScrub.ts`: no bodies, headers, cookies, query strings or IPs
+are collected, and phone numbers and shared texts are scrubbed everywhere, so
+they never reach Sentry, as `/privacy` promises. The browser sends events
+through our own `/monitoring` route, which forwards only the envelope (no
+visitor IP or headers). The no-JavaScript `/sms` form redirects
 to a plain `/sms` with a one-time notice cookie, never a `?status=` query.
 
 ## Application areas
@@ -98,19 +105,17 @@ to a plain `/sms` with a one-time notice cookie, never a `?status=` query.
 - Public site: home, about, services, projects, and contact pages
 - Visitor assistant: streaming OpenRouter chat with Markdown knowledge in
   `src/data/knowledge/`, Supabase persistence, lead scoring, and email digests
-- Client portal: authentication, project progress, requests, support tickets, and security
+- Client portal: authentication, support tickets, and security
   settings
-- Admin CRM: clients, projects, tickets, notes, billing metadata, and
+- Admin CRM: clients, tickets, notes, billing metadata, and
   security settings
-- Integrations: contact email, Retell webhooks, Discord
-  notifications, and Sentry
+- Integrations: contact email, Discord notifications, and Sentry
 
-### Projects
+### Client work
 
-An admin creates a client and project with milestones, tasks, and a list of
-things needed from the client. Clients see progress over client-visible tasks
-and can upload files, mark items done, defer them, or ask for help from the
-portal home. Legacy onboarding answers remain readable at
+Project work is tracked in Notion, not in this app (see
+`docs/adr/0002-personal-phone-is-kyles-inbox.md`). The client portal covers
+support tickets and settings. Legacy onboarding answers remain readable at
 `/admin/clients/[organizationId]/onboarding`.
 
 ### Chat abuse protection

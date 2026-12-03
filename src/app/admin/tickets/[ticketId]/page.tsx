@@ -6,6 +6,7 @@ import StatusBadge from "@/components/crm/StatusBadge";
 import TicketMetaForm from "@/components/crm/TicketMetaForm";
 import TicketReplyForm from "@/components/crm/TicketReplyForm";
 import TicketStatusForm from "@/components/crm/TicketStatusForm";
+import { textMessageAuthorName } from "@/lib/ticket-authors";
 import { createSignedAttachmentUrls } from "@/lib/ticket-attachments";
 import {
   billingTypeLabels,
@@ -42,7 +43,7 @@ export default async function AdminTicketDetailPage({
     supabase
       .from("ticket_messages")
       .select(
-        "id, body, visibility, is_system, created_at, profiles:author_id(full_name, email)",
+        "id, body, visibility, is_system, channel, created_at, profiles:author_id(full_name, email)",
       )
       .eq("ticket_id", ticketId)
       .order("created_at", { ascending: true }),
@@ -74,12 +75,6 @@ export default async function AdminTicketDetailPage({
   if (!ticket) {
     notFound();
   }
-
-  const { data: orgProjects } = await supabase
-    .from("projects")
-    .select("id, title")
-    .eq("organization_id", ticket.organization_id)
-    .order("created_at", { ascending: false });
 
   const signedAttachments = await createSignedAttachmentUrls(
     (attachments || []) as Array<{
@@ -126,6 +121,13 @@ export default async function AdminTicketDetailPage({
               </div>
             </div>
 
+            {ticket.channel === "logged" ? (
+              <p className="mt-5 rounded-lg border border-penn-blue px-4 py-3 text-sm leading-6 text-text-secondary">
+                Logged ticket: the client never gets a message about it. Public
+                replies show in their portal history but aren&apos;t sent.
+              </p>
+            ) : null}
+
             <div className="mt-6 rounded-lg border border-penn-blue bg-rich-black/40 p-5">
               <p className="whitespace-pre-wrap text-sm leading-7 text-text-primary">
                 {ticket.description}
@@ -165,7 +167,11 @@ export default async function AdminTicketDetailPage({
                       <p className="font-semibold text-white">
                         {author?.full_name ||
                           author?.email ||
-                          (message.is_system ? "AI triage" : "Unknown author")}
+                          (message.is_system
+                            ? "AI triage"
+                            : message.channel === "text"
+                              ? textMessageAuthorName
+                              : "Unknown author")}
                       </p>
                       <p className="text-xs font-medium text-text-secondary">
                         {message.is_system ? "system" : message.visibility}
@@ -242,10 +248,6 @@ export default async function AdminTicketDetailPage({
                   currentCategory={ticket.category || null}
                   currentCost={ticket.cost_amount ?? null}
                   currentOutOfScope={Boolean(ticket.out_of_scope)}
-                  currentProjectId={ticket.project_id ?? null}
-                  projects={
-                    (orgProjects || []) as Array<{ id: string; title: string }>
-                  }
                 />
               </div>
             </details>

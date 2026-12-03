@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
+import { isRowId } from "@/lib/adminRouteInput";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 
 interface RouteParams {
@@ -20,6 +21,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
   try {
     const { organizationId } = await params;
+    if (!isRowId(organizationId)) return jsonError("Client not found.");
     const payload = (await request.json()) as { body?: string };
     const body = (payload.body || "").trim();
 

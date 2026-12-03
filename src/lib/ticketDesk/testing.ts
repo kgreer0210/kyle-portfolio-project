@@ -1,0 +1,1332 @@
+/**
+ * In-memory fakes for every ticket desk port. These are shared test fixtures:
+ * desk tests seed a starting state, fire an event, and assert on what the
+ * fakes hold afterwards (Ticket state, emails sent and to whom, texts,
+ * Notion tasks), never on which port method was called.
+ *
+ * Later tickets extend these fakes (contacts and numbers, Relay alert log,
+ * Notion links) rather than writing their own.
+ */
+import { dedupeEmails } from "@/lib/emailAddresses";
+import { SafeOperationError } from "@/lib/safeError";
+import { createTicketDesk } from "@/lib/ticketDesk/desk";
+import type {
+  AttachFilesInput,
+  Clock,
+  DeskConfig,
+  DeskEmail,
+  DeskMessage,
+  DeskTicket,
+  InboundTextClaim,
+  Mailer,
+  NewMessage,
+  NewTicket,
+  NotionTasks,
+  NotionTaskStatus,
+  RelayAlert,
+  RelayReplyClaim,
+  RelayReplyOutcome,
+  SmsGateway,
+  TicketFollowUp,
+  TicketNotionTask,
+  TicketPatch,
+  TextContact,
+  TicketStore,
+  Triage,
+  TriageAnalysis,
+  TriageRequest,
+  UnmatchedText,
+  TextKeywordConsent,
+} from "@/lib/ticketDesk/ports";
+import { statusAfterReply } from "@/lib/ticketDesk/rules";
+import type { TicketTriage } from "@/lib/ticketTriage";
+import type { BillingType } from "@/types/crm";
+
+export interface FakeOrganization {
+  id: string;
+  name: string;
+  billingType?: BillingType | null;
+  memberEmails?: string[];
+  /** Client setup's primary contact email; a client need not be invited. */
+  primaryContactEmail?: string | null;
+  /** The organization's Notion Client page ID (admin-only). */
+  notionClientPageId?: string | null;
+}
+
+export interface FakeContactPhone {
+  organizationId: string;
+  contactName: string;
+  phoneE164: string;
+  /** Client setup's texting switch for the number; on unless set false. */
+  textingEnabled?: boolean;
+}
+
+export interface InMemoryTicketStore extends TicketStore {
+  readonly organizations: Map<string, FakeOrganization>;
+  readonly contactPhones: FakeContactPhone[];
+  /** The Relay alert log: every alert texted to Kyle's phone. */
+  readonly relayAlerts: RelayAlert[];
+  /** The Relay reply log: every text from Kyle's phone and what became of it. */
+  readonly relayReplies: Array<RelayReplyClaim & Partial<RelayReplyOutcome>>;
+  /** Kyle's admin profile, the author of his Relay replies; null to remove it. */
+  adminAuthor: { id: string; email: string } | null;
+  /**
+   * Claimed inbound texts, with the Ticket and client message each was
+   * linked to, and whether it opened that Ticket (never split).
+   */
+  readonly inboundTexts: Array<
+    InboundTextClaim & { ticketId: string | null; messageId: string | null; opensTicket: boolean }
+  >;
+  /**
+   * Make the next text intake (opening a Ticket, a keyword, an Unmatched
+   * text, or a Relay reply's log row) fail after its claim is written, as
+   * an interrupted transaction would: the whole write rolls back and the
+   * call throws.
+   */
+  interruptNextIntake: boolean;
+  /**
+   * Make the next `#new` split or Unmatched assignment commit and then
+   * throw, as when the database committed but its response was lost.
+   */
+  loseNextCommitResponse: boolean;
+  /** Every text the desk authorized to a client (`outbound_client_texts`). */
+  readonly outboundTexts: Array<{
+    id: string;
+    ticketId: string;
+    organizationId: string;
+    to: string;
+    kind: "reply" | "done";
+    providerMessageId: string | null;
+    outcome: "authorized" | "sending" | "revoked" | "sent" | "not_sent";
+  }>;
+  /** Each new Ticket's follow-up (`ticket_follow_ups`), by Ticket ID. */
+  readonly followUps: Map<string, TicketFollowUp & { claimed: boolean; done: boolean }>;
+  /** Let every live follow-up claim's lease run out (a crashed request). */
+  expireFollowUpClaims(): void;
+  /** Seed a keyword row in `sms_consents`, as an earlier STOP or START would. */
+  recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
+  /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
+  readonly smsConsents: TextKeywordConsent[];
+  /** Contact numbers that got their Client setup welcome text, with when. */
+  readonly welcomeTexts: Map<string, string>;
+  readonly tickets: Map<string, DeskTicket>;
+  readonly messages: DeskMessage[];
+  readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
+  /** Each Ticket's Notion task, by Ticket ID. */
+  readonly notionTasks: Map<string, TicketNotionTask>;
+  /** Each Ticket's Notion task create claim (`ticket_notion_task_creates`), by Ticket ID. */
+  readonly notionTaskCreates: Map<string, { attemptedAt: string; taskId: string | null; uncertainAt: string | null }>;
+  /** Let every live Notion reset claim's lease run out (a crashed holder). */
+  expireNotionResetClaims(): void;
+  /** Unmatched texts (admin-only), oldest first. */
+  readonly unmatchedTexts: UnmatchedText[];
+  addOrganization(organization: FakeOrganization): FakeOrganization;
+  /** Save a contact's mobile number, as Client setup does. */
+  addContactPhone(phone: FakeContactPhone): FakeContactPhone;
+  /** Remove a saved number, as an admin's Client setup save would. */
+  removeContactPhone(phoneE164: string): void;
+  /** Seed an existing Ticket; unspecified fields get sensible defaults. */
+  seedTicket(ticket: Partial<DeskTicket> & { organizationId: string }): DeskTicket;
+  messagesFor(ticketId: string): DeskMessage[];
+}
+
+/** A follow-up send's attempt and delivery flags (`*_attempted_at`, `*_delivered_at`). */
+const followUpSendKeys = {
+  reply: ["replyAttempted", "replyDelivered"],
+  kyle_alert: ["kyleAlertAttempted", "kyleAlerted"],
+} as const;
+
+export function createInMemoryTicketStore(): InMemoryTicketStore {
+  const organizations = new Map<string, FakeOrganization>();
+  const contactPhones: FakeContactPhone[] = [];
+  const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
+  const relayAlerts: RelayAlert[] = [];
+  const relayReplies: InMemoryTicketStore["relayReplies"] = [];
+  const smsConsents: TextKeywordConsent[] = [];
+  const welcomeTexts = new Map<string, string>();
+  const tickets = new Map<string, DeskTicket>();
+  const messages: DeskMessage[] = [];
+  const attachments: InMemoryTicketStore["attachments"] = [];
+  const notionTasks = new Map<string, TicketNotionTask>();
+  const notionTaskCreates: InMemoryTicketStore["notionTaskCreates"] = new Map();
+  // Relay alerts by ID, and the ones still pending (sent or being sent, outcome unrecorded).
+  const alertsById = new Map<string, RelayAlert>();
+  const pendingAlerts = new Set<RelayAlert>();
+  let alertSeq = 0;
+  const unmatchedTexts: UnmatchedText[] = [];
+  const outboundTexts: InMemoryTicketStore["outboundTexts"] = [];
+  const followUps: InMemoryTicketStore["followUps"] = new Map();
+  let ticketSeq = 0;
+  let unmatchedSeq = 0;
+  let messageSeq = 0;
+  // Stands in for tickets.updated_at: every write to a Ticket changes it.
+  let revisionSeq = 0;
+  const nextRevision = () => `rev-${(revisionSeq += 1)}`;
+  // Stands in for gen_random_uuid() on ticket_notion_tasks.reset_pending.
+  let resetSeq = 0;
+  // Tickets whose Notion reset is claimed (reset_claimed_at within the lease).
+  const claimedResets = new Set<string>();
+  // Tickets reopened again while their reset was claimed (reset_requested_again).
+  const resetRequestedAgain = new Set<string>();
+
+  /**
+   * A Done Ticket was reopened: in the same fake transaction, mark its
+   * Notion task's reset as pending, as the reopen functions do.
+   */
+  function markNotionResetPending(ticketId: string) {
+    // Like desk_mark_notion_task_reset: a live claim keeps its token and
+    // the reset is asked for again when its holder finishes.
+    if (claimedResets.has(ticketId) && notionTasks.get(ticketId)?.resetPending) {
+      resetRequestedAgain.add(ticketId);
+      return;
+    }
+    writeTask(ticketId, { resetPending: `reset-${(resetSeq += 1)}` });
+    // A new reopen starts unclaimed (reset_claimed_at = null).
+    claimedResets.delete(ticketId);
+    resetRequestedAgain.delete(ticketId);
+  }
+
+  /**
+   * Write a Ticket's task marker like an UPDATE on ticket_notion_tasks:
+   * a change to the status or the pending reset bumps its revision.
+   */
+  function writeTask(ticketId: string, patch: Partial<Pick<TicketNotionTask, "status" | "resetPending">>) {
+    const task = notionTasks.get(ticketId);
+    if (!task) return;
+    const next = { ...task, ...patch };
+    const changed = next.status !== task.status || next.resetPending !== task.resetPending;
+    notionTasks.set(ticketId, { ...next, revision: changed ? task.revision + 1 : task.revision });
+  }
+
+  /** The client's most recently active Ticket. */
+  function latestTicketOf(organizationId: string): DeskTicket | undefined {
+    return [...tickets.values()]
+      .filter((ticket) => ticket.organizationId === organizationId)
+      .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+  }
+
+  /** The number that last texted about a Ticket (latest received; ties: recorded last). */
+  function latestTextNumber(ticketId: string): string | null {
+    let latest: (typeof inboundTexts)[number] | null = null;
+    for (const text of inboundTexts) {
+      if (text.ticketId !== ticketId) continue;
+      if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
+    }
+    return latest?.fromNumber ?? null;
+  }
+
+  /** sms_is_opted_out: the latest keyword row decides; on a tie, STOP wins. */
+  function optedOutNow(phoneE164: string): boolean {
+    let latest: TextKeywordConsent | null = null;
+    for (const row of smsConsents) {
+      if (row.phoneE164 !== phoneE164) continue;
+      if (
+        !latest ||
+        row.occurredAt > latest.occurredAt ||
+        (row.occurredAt === latest.occurredAt && !row.consent)
+      ) {
+        latest = row;
+      }
+    }
+    return latest ? !latest.consent : false;
+  }
+
+  /** A split or assignment committed: the caller loses the response. */
+  function maybeLoseResponse() {
+    if (store.loseNextCommitResponse) {
+      store.loseNextCommitResponse = false;
+      throw new Error("Response lost after commit");
+    }
+  }
+
+  function insertMessage(input: NewMessage): DeskMessage {
+    messageSeq += 1;
+    const message: DeskMessage = {
+      id: `message-${messageSeq}`,
+      ticketId: input.ticketId,
+      organizationId: input.organizationId,
+      authorId: input.authorId,
+      visibility: input.visibility,
+      channel: input.channel,
+      body: input.body,
+      isSystem: input.isSystem,
+      externalMessageId: input.externalMessageId ?? null,
+      createdAt: input.createdAt,
+    };
+    messages.push(message);
+    return message;
+  }
+
+  function patchTicket(ticketId: string, patch: TicketPatch) {
+    const ticket = tickets.get(ticketId);
+    if (!ticket) throw new Error(`No ticket ${ticketId}`);
+    tickets.set(ticketId, { ...ticket, ...patch, revision: nextRevision() });
+  }
+
+  /**
+   * Claim a MessageSid inside a fake transaction: false when it is already
+   * claimed; with `interruptNextIntake`, the claim is rolled back and the
+   * call throws, like a transaction that failed after its first insert.
+   */
+  /** Whether the number is saved to that client right now (the RPCs' re-check). */
+  function numberSavedTo(phoneE164: string, organizationId: string): boolean {
+    return contactPhones.some(
+      (entry) => entry.phoneE164 === phoneE164 && entry.organizationId === organizationId,
+    );
+  }
+
+  function claimInTransaction(claim: InboundTextClaim, opensTicket = false): boolean {
+    if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+      return false;
+    }
+    if (store.interruptNextIntake) {
+      store.interruptNextIntake = false;
+      throw new Error("Intake interrupted");
+    }
+    inboundTexts.push({ ...claim, ticketId: null, messageId: null, opensTicket });
+    return true;
+  }
+
+  /**
+   * Log a Relay reply inside a fake transaction: false when its provider
+   * message ID is already logged; with `interruptNextIntake`, nothing is
+   * written and the call throws. Returns the new log row.
+   */
+  function claimRelayInTransaction(
+    claim: RelayReplyClaim,
+    outcome: Partial<RelayReplyOutcome>,
+  ): InMemoryTicketStore["relayReplies"][number] | null {
+    if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+      return null;
+    }
+    if (store.interruptNextIntake) {
+      store.interruptNextIntake = false;
+      throw new Error("Relay reply interrupted");
+    }
+    const row = { ...claim, ...outcome };
+    relayReplies.push(row);
+    return row;
+  }
+
+  function organizationName(organizationId: string) {
+    return organizations.get(organizationId)?.name ?? "Unknown organization";
+  }
+
+  function insertTicket(input: NewTicket, overrides: Partial<DeskTicket> = {}): DeskTicket {
+    ticketSeq += 1;
+    const ticket: DeskTicket = {
+      id: `ticket-${ticketSeq}`,
+      number: ticketSeq,
+      organizationName: organizationName(input.organizationId),
+      status: "open",
+      doneAt: null,
+      lastActivityAt: input.createdAt,
+      aiTriagedAt: null,
+      ...input,
+      ...overrides,
+      revision: nextRevision(),
+    };
+    tickets.set(ticket.id, ticket);
+    return { ...ticket };
+  }
+
+  const store: InMemoryTicketStore = {
+    interruptNextIntake: false,
+    loseNextCommitResponse: false,
+    outboundTexts,
+    followUps,
+    organizations,
+    contactPhones,
+    inboundTexts,
+    relayAlerts,
+    relayReplies,
+    adminAuthor: { id: "admin-1", email: testAdminEmail },
+    smsConsents,
+    welcomeTexts,
+    tickets,
+    messages,
+    attachments,
+    notionTasks,
+    notionTaskCreates,
+    unmatchedTexts,
+
+    addOrganization(organization) {
+      organizations.set(organization.id, organization);
+      return organization;
+    },
+
+    addContactPhone(phone) {
+      contactPhones.push(phone);
+      return phone;
+    },
+
+    removeContactPhone(phoneE164) {
+      const index = contactPhones.findIndex((entry) => entry.phoneE164 === phoneE164);
+      if (index >= 0) contactPhones.splice(index, 1);
+    },
+
+    seedTicket(seed) {
+      const createdAt = seed.createdAt ?? "2026-11-01T12:00:00.000Z";
+      return insertTicket(
+        {
+          organizationId: seed.organizationId,
+          createdBy: seed.createdBy ?? null,
+          type: seed.type ?? "request",
+          channel: seed.channel ?? "portal",
+          priority: seed.priority ?? "normal",
+          category: seed.category ?? null,
+          title: seed.title ?? "Seeded ticket",
+          description: seed.description ?? "Seeded description",
+          createdAt,
+        },
+        seed,
+      );
+    },
+
+    messagesFor(ticketId) {
+      return messages.filter((message) => message.ticketId === ticketId);
+    },
+
+    async createTicket(input) {
+      return insertTicket(input);
+    },
+
+    async getTicket(ticketId) {
+      const ticket = tickets.get(ticketId);
+      return ticket ? { ...ticket } : null;
+    },
+
+    async postTicketReply({ ticketId, authorId, visibility, channel, body, externalMessageId, at, reopens }) {
+      // One transaction, like desk_post_ticket_reply: the reopen is decided
+      // from the Ticket's state now, not from an earlier read.
+      const ticket = tickets.get(ticketId);
+      if (!ticket) return null;
+      const existing = externalMessageId
+        ? messages.find((message) => message.externalMessageId === externalMessageId)
+        : undefined;
+      if (existing) {
+        return { messageId: existing.id, duplicate: true, previousStatus: ticket.status, reopened: false };
+      }
+      const message = insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId,
+        visibility,
+        channel,
+        body,
+        isSystem: false,
+        externalMessageId,
+        createdAt: at,
+      });
+      const reopen = reopens ? statusAfterReply(ticket.status) : null;
+      patchTicket(ticketId, { lastActivityAt: at, ...(reopen ?? {}) });
+      if (reopen && ticket.status === "done") markNotionResetPending(ticketId);
+      return { messageId: message.id, duplicate: false, previousStatus: ticket.status, reopened: Boolean(reopen) };
+    },
+
+    async addMessage(input: NewMessage) {
+      if (input.externalMessageId) {
+        const existing = messages.find(
+          (message) => message.externalMessageId === input.externalMessageId,
+        );
+        if (existing) {
+          return { message: { ...existing }, duplicate: true };
+        }
+      }
+      return { message: { ...insertMessage(input) }, duplicate: false };
+    },
+
+    async attachFiles({ files, ...rest }) {
+      attachments.push({ ...rest, fileNames: files.map((file) => file.name) });
+    },
+
+    async updateTicket(ticketId, patch: TicketPatch, options) {
+      const ticket = tickets.get(ticketId);
+      if (!ticket) return false;
+      if (options?.expectedStatus && ticket.status !== options.expectedStatus) {
+        return false;
+      }
+      if (options?.expectedRevision && ticket.revision !== options.expectedRevision) {
+        return false;
+      }
+      patchTicket(ticketId, patch);
+      return true;
+    },
+
+    async listClientEmails(organizationId) {
+      const organization = organizations.get(organizationId);
+      const portalMembers = dedupeEmails(organization?.memberEmails ?? []);
+      const members = new Set(portalMembers.map((email) => email.toLowerCase()));
+      const primary = organization?.primaryContactEmail?.trim();
+      return {
+        portalMembers,
+        directContacts: primary && !members.has(primary.toLowerCase()) ? [primary] : [],
+      };
+    },
+
+    async findContactByPhone(phoneE164): Promise<TextContact | null> {
+      const phone = contactPhones.find((entry) => entry.phoneE164 === phoneE164);
+      if (!phone) return null;
+      const organization = organizations.get(phone.organizationId);
+      return {
+        organizationId: phone.organizationId,
+        organizationName: organizationName(phone.organizationId),
+        billingType: organization?.billingType ?? null,
+        contactName: phone.contactName,
+        phoneE164: phone.phoneE164,
+      };
+    },
+
+    async findLatestTicket(organizationId) {
+      const latest = latestTicketOf(organizationId);
+      return latest ? { ...latest } : null;
+    },
+
+    async openTextTicket({ claim, organizationId, title, description, joinSince }) {
+      // One transaction, like desk_open_text_ticket: all or nothing.
+      if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return { status: "duplicate" as const };
+      }
+      if (!numberSavedTo(claim.fromNumber, organizationId)) return { status: "rerouted" as const };
+      // The join decision, re-made under the client's intake lock.
+      const latest = latestTicketOf(organizationId);
+      if (latest && latest.lastActivityAt >= joinSince) return { status: "join" as const, ticket: { ...latest } };
+      if (!claimInTransaction(claim, true)) return { status: "duplicate" as const };
+      const ticket = insertTicket({
+        organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title,
+        description,
+        createdAt: claim.receivedAt,
+      });
+      inboundTexts[inboundTexts.length - 1].ticketId = ticket.id;
+      return { status: "opened" as const, ticket: { ...ticket } };
+    },
+
+    async recordTextKeyword({ claim, consent }) {
+      // One transaction, like desk_record_text_keyword.
+      if (!claimInTransaction(claim)) return false;
+      if (consent) {
+        smsConsents.push({ phoneE164: claim.fromNumber, occurredAt: claim.receivedAt, ...consent });
+      }
+      return true;
+    },
+
+    async appendClientText({ claim, organizationId, ticketId, body }) {
+      // One transaction, like desk_append_client_text: all or nothing.
+      if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return { status: "duplicate" as const };
+      }
+      const ticket = tickets.get(ticketId);
+      if (!ticket) throw new Error(`No ticket ${ticketId}`);
+      // The number must still be saved to the Ticket's client (it may have
+      // been removed or moved since the desk's lookup).
+      if (ticket.organizationId !== organizationId || !numberSavedTo(claim.fromNumber, organizationId)) {
+        return { status: "rerouted" as const };
+      }
+      const message = insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId: null,
+        visibility: "public",
+        channel: "text",
+        body,
+        isSystem: false,
+        createdAt: claim.receivedAt,
+      });
+      inboundTexts.push({ ...claim, ticketId, messageId: message.id, opensTicket: false });
+      const reopens = ticket.status === "waiting_on_client" || ticket.status === "done";
+      patchTicket(ticketId, {
+        lastActivityAt: claim.receivedAt,
+        ...(reopens ? { status: "open" as const, doneAt: null } : {}),
+      });
+      if (ticket.status === "done") markNotionResetPending(ticketId);
+      return { status: "appended" as const, messageId: message.id, previousStatus: ticket.status };
+    },
+
+    async findTextNumberForTicket(ticketId) {
+      return latestTextNumber(ticketId);
+    },
+
+    async authorizeClientText({ ticketId, organizationId, kind }) {
+      // One transaction under the number's lock, like
+      // desk_authorize_client_text: nothing can change between the checks.
+      const ticket = tickets.get(ticketId);
+      if (!ticket || ticket.organizationId !== organizationId) return { status: "wrong_client" };
+      // Internal reads only (no awaits): nothing can interleave.
+      const to = latestTextNumber(ticketId);
+      if (!to) return { status: "no_number" };
+      const phone = contactPhones.find((entry) => entry.phoneE164 === to);
+      if (!phone || phone.organizationId !== organizationId) return { status: "not_client_number" };
+      if (phone.textingEnabled === false) return { status: "texting_off" };
+      if (optedOutNow(to)) return { status: "opted_out" };
+      const outboundId = `outbound-${outboundTexts.length + 1}`;
+      outboundTexts.push({
+        id: outboundId,
+        ticketId,
+        organizationId,
+        to,
+        kind,
+        providerMessageId: null,
+        outcome: "authorized",
+      });
+      return { status: "authorized", to, outboundId };
+    },
+
+    async confirmClientText({ outboundId, organizationId }) {
+      // Like desk_confirm_client_text: the same checks, under the number's
+      // lock, right before the send; the row becomes the reservation.
+      const entry = outboundTexts.find((text) => text.id === outboundId);
+      if (!entry || entry.organizationId !== organizationId || entry.outcome !== "authorized") {
+        return { status: "wrong_client" };
+      }
+      const phone = contactPhones.find((candidate) => candidate.phoneE164 === entry.to);
+      const status =
+        tickets.get(entry.ticketId)?.organizationId !== organizationId
+          ? "wrong_client"
+          : !phone || phone.organizationId !== organizationId
+            ? "not_client_number"
+            : phone.textingEnabled === false
+              ? "texting_off"
+              : optedOutNow(entry.to)
+                ? "opted_out"
+                : "confirmed";
+      entry.outcome = status === "confirmed" ? "sending" : "revoked";
+      return status === "confirmed" ? { status, to: entry.to } : { status };
+    },
+
+    async recordClientTextResult(outboundId, providerMessageId) {
+      const entry = outboundTexts.find((text) => text.id === outboundId);
+      if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
+    },
+
+    async findRelayReply(providerMessageId) {
+      const row = relayReplies.find((entry) => entry.providerMessageId === providerMessageId);
+      if (!row) return null;
+      return { outcome: row.outcome ?? "rejected", ticketId: row.ticketId ?? null };
+    },
+
+    async claimTicketFollowUp(ticketId) {
+      const entry = followUps.get(ticketId);
+      if (!entry || entry.done || entry.claimed) return null;
+      entry.claimed = true;
+      const followUp: TicketFollowUp & { claimed?: boolean; done?: boolean } = {
+        ...entry,
+        triage: entry.triage ? { ...entry.triage, flags: [...entry.triage.flags] } : null,
+      };
+      delete followUp.claimed;
+      delete followUp.done;
+      return followUp;
+    },
+
+    async saveTicketFollowUpTriage(ticketId, triage) {
+      const entry = followUps.get(ticketId);
+      if (entry) entry.triage = { ...triage, flags: [...triage.flags] };
+    },
+
+    async listUnfinishedTicketFollowUps() {
+      return [...followUps.values()].filter((entry) => !entry.done && !entry.claimed).map((entry) => entry.ticketId);
+    },
+
+    async startTicketFollowUpSend(ticketId, send) {
+      const entry = followUps.get(ticketId);
+      if (!entry) return false;
+      const [attempted, delivered] = followUpSendKeys[send];
+      if (entry[attempted] || entry[delivered]) return false;
+      entry[attempted] = true;
+      return true;
+    },
+
+    async settleTicketFollowUpSend(ticketId, send, outcome) {
+      const entry = followUps.get(ticketId);
+      const [attempted, delivered] = followUpSendKeys[send];
+      if (!entry || entry[delivered]) return;
+      if (outcome === "sent") entry[delivered] = true;
+      else entry[attempted] = false;
+    },
+
+    async markTicketFollowUpDone(ticketId) {
+      const entry = followUps.get(ticketId);
+      if (entry) entry.done = true;
+    },
+
+    async getMessage(messageId) {
+      const message = messages.find((entry) => entry.id === messageId);
+      return message ? { ...message } : null;
+    },
+
+    expireFollowUpClaims() {
+      for (const entry of followUps.values()) entry.claimed = false;
+    },
+
+    async isTextOptedOut(phoneE164) {
+      return optedOutNow(phoneE164);
+    },
+
+    async isTextingDisabled(phoneE164) {
+      return contactPhones.some(
+        (entry) => entry.phoneE164 === phoneE164 && entry.textingEnabled === false,
+      );
+    },
+
+    async recordTextKeywordConsent(event) {
+      smsConsents.push({ ...event });
+    },
+
+    async claimWelcomeText(phoneE164, at) {
+      if (welcomeTexts.has(phoneE164)) return false;
+      welcomeTexts.set(phoneE164, at);
+      return true;
+    },
+
+    async releaseWelcomeText(phoneE164) {
+      welcomeTexts.delete(phoneE164);
+    },
+
+    async getOrganizationNotionClient(organizationId) {
+      return organizations.get(organizationId)?.notionClientPageId ?? null;
+    },
+
+    async getTicketNotionTask(ticketId) {
+      const task = notionTasks.get(ticketId);
+      return task ? { ...task } : null;
+    },
+
+    async startNotionTaskCreate(ticketId, at) {
+      const claim = notionTaskCreates.get(ticketId);
+      if (!claim) {
+        notionTaskCreates.set(ticketId, { attemptedAt: at, taskId: null, uncertainAt: null });
+        return { status: "started" };
+      }
+      return {
+        status: "attempted",
+        attemptedAt: claim.attemptedAt,
+        taskId: claim.taskId,
+        uncertainNoticed: claim.uncertainAt !== null,
+      };
+    },
+
+    async releaseNotionTaskCreate(ticketId) {
+      if (notionTaskCreates.get(ticketId)?.taskId === null) notionTaskCreates.delete(ticketId);
+    },
+
+    async recordNotionTaskCreated(ticketId, taskId) {
+      const claim = notionTaskCreates.get(ticketId);
+      if (claim) claim.taskId = taskId;
+    },
+
+    async markNotionTaskCreateUncertain(ticketId, at) {
+      const claim = notionTaskCreates.get(ticketId);
+      if (!claim || claim.taskId !== null || claim.uncertainAt !== null) return false;
+      claim.uncertainAt = at;
+      return true;
+    },
+
+    async saveTicketNotionTask({ ticketId, taskId }) {
+      // Mirrors the unique Ticket key: a Ticket has at most one task.
+      if (notionTasks.has(ticketId)) throw new Error("Ticket already has a Notion task");
+      notionTasks.set(ticketId, { ticketId, taskId, status: "To do", resetPending: null, revision: 0 });
+    },
+
+    async claimNotionTaskReset(ticketId, resetPending, revision) {
+      // Like desk_claim_notion_task_reset: one atomic compare-and-swap,
+      // fenced on the task revision read and the Ticket not being Done.
+      const task = notionTasks.get(ticketId);
+      if (!task || task.revision !== revision) return null;
+      if (tickets.get(ticketId)?.status === "done") return null;
+      const matches =
+        resetPending === null
+          ? task.resetPending === null && task.status === "Done"
+          : task.resetPending === resetPending;
+      if (!matches || claimedResets.has(ticketId)) return null;
+      const token = `reset-${(resetSeq += 1)}`;
+      writeTask(ticketId, { resetPending: token });
+      claimedResets.add(ticketId);
+      resetRequestedAgain.delete(ticketId);
+      return token;
+    },
+
+    async finishNotionTaskReset(ticketId, token) {
+      const task = notionTasks.get(ticketId);
+      if (!task || task.resetPending !== token) return "stale";
+      claimedResets.delete(ticketId);
+      if (resetRequestedAgain.delete(ticketId)) {
+        writeTask(ticketId, { status: "To do", resetPending: `reset-${(resetSeq += 1)}` });
+        return "again";
+      }
+      writeTask(ticketId, { status: "To do", resetPending: null });
+      return "finished";
+    },
+
+    async releaseNotionTaskReset(ticketId, token) {
+      if (notionTasks.get(ticketId)?.resetPending === token) {
+        claimedResets.delete(ticketId);
+        resetRequestedAgain.delete(ticketId);
+      }
+    },
+
+    expireNotionResetClaims() {
+      claimedResets.clear();
+    },
+
+    async completeTicketFromNotion({ ticketId, expectedRevision, at, note }) {
+      // One transaction, like desk_complete_ticket_from_notion.
+      const ticket = tickets.get(ticketId);
+      if (!ticket || ticket.revision !== expectedRevision || ticket.status === "done") return null;
+      // A reopen whose Notion reset is still pending: the task's Done is old.
+      if (notionTasks.get(ticketId)?.resetPending) return null;
+      patchTicket(ticketId, { status: "done", doneAt: at, lastActivityAt: at });
+      insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId: null,
+        visibility: "public",
+        channel: ticket.channel,
+        body: note,
+        isSystem: true,
+        createdAt: at,
+      });
+      writeTask(ticketId, { status: "Done" });
+      return { previousStatus: ticket.status };
+    },
+
+    async listNotionTasksForUnfinishedTickets() {
+      return [...notionTasks.values()]
+        .filter((task) => tickets.get(task.ticketId)?.status !== "done")
+        .map((task) => ({ ...task, ticketRevision: tickets.get(task.ticketId)?.revision ?? "" }));
+    },
+
+    async startRelayAlert(alert) {
+      const row: RelayAlert = { ...alert, providerMessageId: null };
+      const id = `alert-${(alertSeq += 1)}`;
+      relayAlerts.push(row);
+      alertsById.set(id, row);
+      pendingAlerts.add(row);
+      return id;
+    },
+
+    async finishRelayAlert(alertId, providerMessageId) {
+      const row = alertsById.get(alertId);
+      if (!row || !pendingAlerts.has(row)) return;
+      row.providerMessageId = providerMessageId;
+      pendingAlerts.delete(row);
+    },
+
+    async discardRelayAlert(alertId) {
+      const row = alertsById.get(alertId);
+      if (!row || !pendingAlerts.has(row)) return;
+      pendingAlerts.delete(row);
+      alertsById.delete(alertId);
+      relayAlerts.splice(relayAlerts.indexOf(row), 1);
+    },
+
+    async findLatestRelayAlert({ since, ticketId }) {
+      // Latest sent wins; among equal times, the one recorded last.
+      let latest: RelayAlert | null = null;
+      for (const alert of relayAlerts) {
+        // Only alerts Twilio accepted, or still pending, can be answered.
+        if (alert.providerMessageId === null && !pendingAlerts.has(alert)) continue;
+        if (alert.sentAt < since) continue;
+        if (ticketId !== undefined && alert.ticketId !== ticketId) continue;
+        if (!latest || alert.sentAt >= latest.sentAt) latest = alert;
+      }
+      if (!latest) return null;
+      return pendingAlerts.has(latest) ? { ...latest, pending: true } : { ...latest };
+    },
+
+    async hasPendingRelayAlert({ since }) {
+      return [...pendingAlerts].some((alert) => alert.sentAt >= since);
+    },
+
+    async findTicketByNumber(number) {
+      const ticket = [...tickets.values()].find((entry) => entry.number === number);
+      return ticket ? { ...ticket } : null;
+    },
+
+    async findAdminAuthor() {
+      return this.adminAuthor ? { ...this.adminAuthor } : null;
+    },
+
+    async findLatestJoinedText(ticketId) {
+      // Through the inbound text's direct link to its message.
+      let latest: (typeof inboundTexts)[number] | null = null;
+      for (const text of inboundTexts) {
+        // A Ticket's opener (including a split-off text) is never split.
+        if (text.ticketId !== ticketId || !text.messageId || text.opensTicket) continue;
+        if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
+      }
+      const message = latest && messages.find((entry) => entry.id === latest.messageId);
+      if (!latest || !message) return null;
+      return { messageId: message.id, body: message.body, fromNumber: latest.fromNumber };
+    },
+
+    async splitText({ claim, messageId, fromTicketId, title, reply, at }) {
+      // One transaction, like desk_split_text: all or nothing.
+      const from = tickets.get(fromTicketId);
+      const inbound = inboundTexts.find(
+        (entry) => entry.messageId === messageId && entry.ticketId === fromTicketId && !entry.opensTicket,
+      );
+      const message = messages.find((entry) => entry.id === messageId && entry.ticketId === fromTicketId);
+      if (!from || !inbound || !message) return null;
+      const row = claimRelayInTransaction(claim, { outcome: "split", reason: null });
+      if (!row) return null;
+
+      const ticket = insertTicket({
+        organizationId: from.organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title,
+        description: message.body,
+        createdAt: at,
+      });
+      message.ticketId = ticket.id;
+      // It now opens the new Ticket, so no later `#new` moves it again.
+      Object.assign(inbound, { ticketId: ticket.id, opensTicket: true });
+      const note = (ticketId: string, body: string) =>
+        insertMessage({
+          ticketId,
+          organizationId: from.organizationId,
+          authorId: null,
+          visibility: "internal",
+          channel: "text",
+          body,
+          isSystem: true,
+          createdAt: at,
+        });
+      note(from.id, `Split into #${ticket.number}.`);
+      note(ticket.id, `Split from #${from.number}.`);
+      const replyMessage = reply
+        ? insertMessage({
+            ticketId: ticket.id,
+            organizationId: from.organizationId,
+            authorId: reply.authorId,
+            visibility: "public",
+            channel: "text",
+            body: reply.body,
+            isSystem: false,
+            createdAt: at,
+          })
+        : null;
+      Object.assign(row, { ticketId: ticket.id, messageId: replyMessage?.id ?? null });
+      followUps.set(ticket.id, {
+        ticketId: ticket.id,
+        kind: "split",
+        splitFromTicketId: from.id,
+        replyMessageId: replyMessage?.id ?? null,
+        welcomePhone: null,
+        claimed: false,
+        replyAttempted: false,
+        replyDelivered: false,
+        kyleAlertAttempted: false,
+        kyleAlerted: false,
+        done: false,
+        triage: null,
+      });
+      maybeLoseResponse();
+      return { ticket: { ...tickets.get(ticket.id)! }, replyMessageId: replyMessage?.id ?? null };
+    },
+
+    async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
+      // One transaction, like desk_post_relay_reply.
+      const ticket = tickets.get(ticketId);
+      if (!ticket) throw new Error(`No ticket ${ticketId}`);
+      const row = claimRelayInTransaction(claim, { outcome: "relayed", reason: null, ticketId });
+      if (!row) return null;
+      const message = insertMessage({
+        ticketId,
+        organizationId: ticket.organizationId,
+        authorId,
+        visibility: "public",
+        channel: "text",
+        body,
+        isSystem: false,
+        createdAt: at,
+      });
+      row.messageId = message.id;
+      patchTicket(ticketId, { lastActivityAt: at });
+      return message.id;
+    },
+
+    async recordRelayReply(claim, outcome) {
+      return claimRelayInTransaction(claim, outcome) !== null;
+    },
+
+    async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {
+      // One transaction, like desk_ignore_unmatched_text_by_relay: the
+      // MessageSid is checked before anything is dismissed.
+      if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return "duplicate";
+      }
+      const entry = unmatchedTexts.find((text) => text.id === unmatchedTextId);
+      const result = !entry ? "not_found" : entry.outcome === "assigned" ? "already_assigned" : "ignored";
+      const before = entry ? { ...entry } : null;
+      if (entry?.outcome === "pending") {
+        Object.assign(entry, { outcome: "ignored", resolvedAt: at });
+      }
+      try {
+        // With `interruptNextIntake`, this fails after the dismissal: the
+        // whole transaction rolls back.
+        claimRelayInTransaction(claim, {
+          outcome: result === "ignored" ? "ignored" : "rejected",
+          reason:
+            result === "not_found" ? "unmatched_text" : result === "already_assigned" ? "already_assigned" : null,
+          ticketId: null,
+          messageId: null,
+          unmatchedTextId: entry ? unmatchedTextId : null,
+        });
+      } catch (error) {
+        if (entry && before) Object.assign(entry, before);
+        throw error;
+      }
+      return result;
+    },
+
+    async recordUnmatchedText(input) {
+      // One transaction, like desk_record_unmatched_text.
+      const { providerMessageId, fromNumber, receivedAt } = input;
+      if (inboundTexts.some((entry) => entry.providerMessageId === providerMessageId)) {
+        return { status: "duplicate" };
+      }
+      // Re-checked under the per-number lock: an assignment may have saved
+      // the number since the desk looked it up.
+      if (contactPhones.some((entry) => entry.phoneE164 === fromNumber)) {
+        return { status: "matched" };
+      }
+      if (!claimInTransaction({ providerMessageId, fromNumber, receivedAt })) {
+        return { status: "duplicate" };
+      }
+      unmatchedSeq += 1;
+      const entry: UnmatchedText = {
+        id: `unmatched-${unmatchedSeq}`,
+        ...input,
+        outcome: "pending",
+        organizationId: null,
+        ticketId: null,
+        resolvedAt: null,
+      };
+      unmatchedTexts.push(entry);
+      return { status: "recorded", unmatchedText: { ...entry } };
+    },
+
+    async getUnmatchedText(id) {
+      const entry = unmatchedTexts.find((text) => text.id === id);
+      return entry ? { ...entry } : null;
+    },
+
+    async listPendingUnmatchedTexts(fromNumber) {
+      return unmatchedTexts
+        .filter((entry) => entry.fromNumber === fromNumber && entry.outcome === "pending")
+        .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
+        .map((entry) => ({ ...entry }));
+    },
+
+    async updateUnmatchedText(id, patch, { expectedOutcome }) {
+      const entry = unmatchedTexts.find((text) => text.id === id);
+      if (!entry || entry.outcome !== expectedOutcome) return false;
+      Object.assign(entry, patch);
+      return true;
+    },
+
+    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, titles, at }) {
+      // One transaction, like desk_assign_unmatched_texts: all or nothing.
+      const clicked = unmatchedTexts.find((entry) => entry.id === unmatchedTextId);
+      if (!clicked) return { status: "not_found" };
+      if (clicked.outcome !== "pending") {
+        return { status: "already_resolved", outcome: clicked.outcome };
+      }
+      const owner = contactPhones.find((entry) => entry.phoneE164 === clicked.fromNumber);
+      if (owner && owner.organizationId !== organizationId) return { status: "number_taken" };
+
+      const pending = unmatchedTexts
+        .filter((entry) => entry.fromNumber === clicked.fromNumber && entry.outcome === "pending")
+        .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
+      const first = pending[0];
+      const ticket = insertTicket({
+        organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title: titles[first.id] || "Text message",
+        description: first.body,
+        createdAt: at,
+      });
+      if (!owner) contactPhones.push({ organizationId, contactName, phoneE164: clicked.fromNumber });
+      for (const text of pending) {
+        const message =
+          text === first
+            ? null
+            : insertMessage({
+                ticketId: ticket.id,
+                organizationId,
+                authorId: null,
+                visibility: "public",
+                channel: "text",
+                body: text.body,
+                isSystem: false,
+                createdAt: text.receivedAt,
+              });
+        const inbound = inboundTexts.find((entry) => entry.providerMessageId === text.providerMessageId);
+        if (inbound) {
+          Object.assign(inbound, { ticketId: ticket.id, messageId: message?.id ?? null, opensTicket: !message });
+        }
+        Object.assign(text, { outcome: "assigned", organizationId, ticketId: ticket.id, resolvedAt: at });
+      }
+      followUps.set(ticket.id, {
+        ticketId: ticket.id,
+        kind: "assignment",
+        splitFromTicketId: null,
+        replyMessageId: null,
+        welcomePhone: owner ? null : clicked.fromNumber,
+        claimed: false,
+        replyAttempted: false,
+        replyDelivered: false,
+        kyleAlertAttempted: false,
+        kyleAlerted: false,
+        done: false,
+        triage: null,
+      });
+      maybeLoseResponse();
+      return { status: "assigned", ticket: { ...tickets.get(ticket.id)! }, savedContact: !owner };
+    },
+  };
+  return store;
+}
+
+export interface RecordingMailer extends Mailer {
+  readonly sent: DeskEmail[];
+  /** Make every send fail, as Resend erroring would. */
+  failing: boolean;
+  /** Emails of one kind. */
+  sentOf(kind: DeskEmail["kind"]): DeskEmail[];
+}
+
+export function createRecordingMailer(): RecordingMailer {
+  const sent: DeskEmail[] = [];
+  const fake: RecordingMailer = {
+    sent,
+    failing: false,
+    async send(email) {
+      // Mirrors the Resend adapter: an email with nobody to send to is dropped.
+      if (email.to.length === 0) return;
+      if (fake.failing) throw new Error("Resend is down");
+      sent.push(email);
+    },
+    sentOf(kind) {
+      return sent.filter((email) => email.kind === kind);
+    },
+  };
+  return fake;
+}
+
+export interface RecordingSmsGateway extends SmsGateway {
+  readonly sent: Array<{ to: string; body: string }>;
+  /** Make every send fail, refused by Twilio (a 503: nothing was sent). */
+  failing: boolean;
+  /**
+   * Make every send time out after Twilio took it: the text goes out, but
+   * the desk only sees a timeout (its outcome is unknown).
+   */
+  timingOut: boolean;
+  /** Act like the gateway before A2P approval: log, send nothing. */
+  disabled: boolean;
+}
+
+/** A provider's answer that proves nothing was done (Twilio or Notion said 503). */
+export function providerRefusal(operation: string) {
+  return new SafeOperationError(operation, undefined, 503);
+}
+
+/** What a fetch aborted by `AbortSignal.timeout` throws: no status, outcome unknown. */
+export function providerTimeout() {
+  const error = new Error("The operation was aborted due to timeout");
+  error.name = "TimeoutError";
+  return error;
+}
+
+export function createRecordingSmsGateway(): RecordingSmsGateway {
+  const sent: Array<{ to: string; body: string }> = [];
+  const fake: RecordingSmsGateway = {
+    sent,
+    failing: false,
+    timingOut: false,
+    disabled: false,
+    async send(message) {
+      if (fake.failing) throw providerRefusal("twilio send");
+      if (fake.disabled) return { providerMessageId: null };
+      sent.push(message);
+      if (fake.timingOut) throw providerTimeout();
+      return { providerMessageId: `SM${sent.length}` };
+    },
+  };
+  return fake;
+}
+
+export interface FakeNotionTask {
+  ticketId: string;
+  title: string;
+  /** Any Status name: the desk sets "To do" and "Done"; Kyle may pick others. */
+  status: string;
+  clientPageId: string | null;
+  triageSummary: string | null;
+}
+
+export interface FakeNotionTasks extends NotionTasks {
+  /** The HQ Tasks database, by task ID. */
+  readonly tasks: Map<string, FakeNotionTask>;
+  /** Make every call fail, refused by Notion (a 503: nothing was done). */
+  failing: boolean;
+  /**
+   * Make every create and status change time out: a create is made in
+   * Notion anyway, and a status change lands only when
+   * `deliverLateUpdates` runs (a PATCH that arrives after the desk gave up).
+   */
+  timingOut: boolean;
+  /** Apply the status changes that timed out. */
+  deliverLateUpdates(): void;
+  /** Kyle changes a task's Status in Notion. */
+  setStatusInNotion(taskId: string, status: string): void;
+  /** The task for a Ticket, if one exists. */
+  taskFor(ticketId: string): (FakeNotionTask & { taskId: string }) | null;
+}
+
+export function createFakeNotionTasks(): FakeNotionTasks {
+  const tasks: FakeNotionTasks["tasks"] = new Map();
+  let taskSeq = 0;
+  const lateUpdates: Array<[string, NotionTaskStatus]> = [];
+  const fake: FakeNotionTasks = {
+    tasks,
+    failing: false,
+    timingOut: false,
+    deliverLateUpdates() {
+      for (const [taskId, status] of lateUpdates.splice(0)) {
+        const task = tasks.get(taskId);
+        if (task) tasks.set(taskId, { ...task, status });
+      }
+    },
+    async createTask({ ticket, triageSummary, clientPageId }) {
+      if (fake.failing) throw providerRefusal("notion create");
+      taskSeq += 1;
+      const taskId = `notion-task-${taskSeq}`;
+      tasks.set(taskId, {
+        ticketId: ticket.id,
+        title: ticket.title,
+        status: "To do",
+        clientPageId,
+        triageSummary,
+      });
+      if (fake.timingOut) throw providerTimeout();
+      return { taskId };
+    },
+    async setTaskStatus(taskId, status: NotionTaskStatus) {
+      if (fake.failing) throw providerRefusal("notion update");
+      if (fake.timingOut) {
+        lateUpdates.push([taskId, status]);
+        throw providerTimeout();
+      }
+      const task = tasks.get(taskId);
+      if (task) tasks.set(taskId, { ...task, status });
+    },
+    async getTaskStatus(taskId) {
+      if (fake.failing) throw providerRefusal("notion read");
+      return tasks.get(taskId)?.status ?? null;
+    },
+    setStatusInNotion(taskId, status) {
+      const task = tasks.get(taskId);
+      if (!task) throw new Error(`No Notion task ${taskId}`);
+      tasks.set(taskId, { ...task, status });
+    },
+    taskFor(ticketId) {
+      for (const [taskId, task] of tasks) {
+        if (task.ticketId === ticketId) return { taskId, ...task };
+      }
+      return null;
+    },
+  };
+  return fake;
+}
+
+/** A complete triage result; override fields per test. */
+export function triageResult(overrides: Partial<TicketTriage> = {}): TicketTriage {
+  return {
+    summary: "Client needs the contact form fixed.",
+    suggested_priority: "high",
+    priority_reasoning: "Leads are being lost.",
+    suggested_category: "website",
+    category_confidence: "high",
+    missing_info: [],
+    clarifying_questions: [],
+    work_scope: "minor",
+    work_scope_reasoning: "Small fix.",
+    likely_out_of_scope: false,
+    scope_reasoning: "",
+    ...overrides,
+  };
+}
+
+export interface FakeTriage extends Triage {
+  /** What the next analysis returns, or an Error to throw. */
+  next: TriageAnalysis | null | Error;
+  readonly requests: TriageRequest[];
+}
+
+export function createFakeTriage(
+  next: TriageAnalysis | null | Error = { triage: triageResult(), hasScope: false },
+): FakeTriage {
+  const fake: FakeTriage = {
+    next,
+    requests: [],
+    async analyze(request) {
+      fake.requests.push(request);
+      if (fake.next instanceof Error) throw fake.next;
+      return fake.next;
+    },
+  };
+  return fake;
+}
+
+export interface FixedClock extends Clock {
+  set(iso: string): void;
+}
+
+export function fixedClock(iso = "2026-12-02T15:00:00.000Z"): FixedClock {
+  let current = new Date(iso);
+  return {
+    now: () => new Date(current),
+    set(next) {
+      current = new Date(next);
+    },
+  };
+}
+
+export const testAdminEmail = "kyle@kygrsolutions.com";
+/** Kyle's personal phone in tests: Relay alerts go here, Relay replies come from here. */
+export const testKylePhone = "+14785550199";
+
+/** A desk wired to fresh fakes, plus the fakes for seeding and assertions. */
+/** A Portal Ticket the test expects to be created; throws otherwise. */
+export function created<T extends { status: string }>(result: T): Extract<T, { status: "created" }> {
+  if (result.status !== "created") throw new Error(`expected a created Ticket, got ${result.status}`);
+  return result as Extract<T, { status: "created" }>;
+}
+
+export function createTestDesk(config: Partial<DeskConfig> = {}) {
+  const ports = {
+    store: createInMemoryTicketStore(),
+    mailer: createRecordingMailer(),
+    sms: createRecordingSmsGateway(),
+    notion: createFakeNotionTasks(),
+    triage: createFakeTriage(),
+    clock: fixedClock(),
+    config: { adminEmails: [testAdminEmail], kylePersonalPhone: testKylePhone, ...config },
+  };
+  return { ...ports, desk: createTicketDesk(ports) };
+}

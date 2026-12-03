@@ -1,5 +1,3 @@
-import type { TicketProjectScope } from "@/lib/ticketTriage";
-
 export const REPLY_DRAFT_MODEL = "anthropic/claude-sonnet-5";
 
 export interface DraftThreadMessage {
@@ -20,7 +18,6 @@ export interface ReplyDraftContext {
     costAmount: number | null;
   };
   messages: DraftThreadMessage[];
-  projectScope: TicketProjectScope | null;
   /** Optional steer from Kyle, e.g. "tell them it'll be done Friday". */
   instructions: string | null;
 }
@@ -33,7 +30,7 @@ export const REPLY_DRAFT_SYSTEM_PROMPT = [
   "- Plain text only. No markdown, no bullet symbols unless a short list genuinely helps.",
   "- Use internal notes and AI triage as private context. Never quote them, mention them, or reveal that an AI was involved.",
   "- Don't invent facts, timelines, or fixes that aren't in the thread or Kyle's instructions. If something is unknown, ask the client the one question that unblocks the work.",
-  "- Never state or estimate a price. If the ticket is flagged out of scope, say it falls outside the current project and that Kyle will send a quote.",
+  "- Never state or estimate a price. If the ticket is flagged out of scope, say it falls outside the agreed work and that Kyle will send a quote.",
   "- Never ask for passwords.",
   "- Keep it short: usually 2-5 sentences.",
 ].join("\n");
@@ -46,17 +43,6 @@ export function buildReplyDraftPrompt(context: ReplyDraftContext): string {
     `Flagged out of scope: ${context.ticket.outOfScope ? "yes" : "no"}`,
     ...(context.ticket.costAmount !== null ? ["A cost has already been set on this ticket and is visible to the client."] : []),
   ];
-
-  if (context.projectScope) {
-    lines.push(
-      "",
-      `Project: ${context.projectScope.title}`,
-      ...(context.projectScope.summary ? [`Project summary: ${context.projectScope.summary.slice(0, 1500)}`] : []),
-      ...(context.projectScope.outOfScope.length > 0
-        ? [`Out of scope per SOW: ${context.projectScope.outOfScope.slice(0, 30).join("; ")}`]
-        : []),
-    );
-  }
 
   lines.push(
     "",

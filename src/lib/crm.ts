@@ -13,6 +13,14 @@ export const ticketAttachmentBucket = "ticket-attachments";
 export const maxTicketAttachmentBytes = 10 * 1024 * 1024;
 export const maxTicketAttachmentsPerSubmission = 5;
 
+/**
+ * A new portal Ticket was saved but its files didn't upload. The route
+ * returns it as `attachmentError`; the Ticket page shows it after
+ * `?attachments=failed` (never the message itself in a URL).
+ */
+export const newTicketAttachmentsFailedMessage =
+  "Your ticket was created, but the attachments didn't upload. Please attach them again in a reply.";
+
 /** Accept only same-origin absolute paths for post-authentication redirects. */
 export function isSafeInternalPath(value: string | null | undefined): value is string {
   return Boolean(
@@ -224,12 +232,9 @@ export const onboardingSteps: OnboardingStepDefinition[] = [
 ];
 
 export const ticketStatusLabels: Record<TicketStatus, string> = {
-  new: "New",
   open: "Open",
   waiting_on_client: "Waiting on client",
-  in_progress: "In progress",
-  resolved: "Resolved",
-  closed: "Closed",
+  done: "Done",
 };
 
 export const ticketPriorities: TicketPriority[] = [
@@ -299,21 +304,8 @@ export function isTicketCategory(value: string): value is TicketCategory {
   return (ticketCategories as string[]).includes(value);
 }
 
-export const ticketStatusTransitions: Record<TicketStatus, TicketStatus[]> = {
-  new: ["open", "in_progress", "waiting_on_client", "resolved", "closed"],
-  open: ["in_progress", "waiting_on_client", "resolved", "closed"],
-  waiting_on_client: ["open", "in_progress", "resolved", "closed"],
-  in_progress: ["open", "waiting_on_client", "resolved", "closed"],
-  resolved: ["closed", "open"],
-  closed: ["open"],
-};
-
-export const activeTicketStatuses: TicketStatus[] = [
-  "new",
-  "open",
-  "waiting_on_client",
-  "in_progress",
-];
+/** Not Done yet: the portal's and admin's "open" view. */
+export const activeTicketStatuses: TicketStatus[] = ["open", "waiting_on_client"];
 
 export const onboardingStatusLabels: Record<OnboardingStatus, string> = {
   not_started: "Not started",

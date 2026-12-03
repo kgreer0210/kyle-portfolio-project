@@ -3,7 +3,8 @@
 import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { TicketStatus } from "@/types/crm";
-import { ticketStatusLabels, ticketStatusTransitions } from "@/lib/crm";
+import { ticketStatusLabels } from "@/lib/crm";
+import { ticketStatuses } from "@/lib/ticketStatus";
 
 export default function TicketStatusForm({
   ticketId,
@@ -58,13 +59,11 @@ export default function TicketStatusForm({
           onChange={(event) => setStatus(event.target.value as TicketStatus)}
           className="w-full rounded-2xl border border-penn-blue bg-rich-black px-4 py-3"
         >
-          {[currentStatus, ...ticketStatusTransitions[currentStatus]].map(
-            (value) => (
-              <option key={value} value={value}>
-                {ticketStatusLabels[value]}
-              </option>
-            ),
-          )}
+          {ticketStatuses.map((value) => (
+            <option key={value} value={value}>
+              {ticketStatusLabels[value]}
+            </option>
+          ))}
         </select>
       </div>
 
