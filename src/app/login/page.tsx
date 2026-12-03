@@ -31,9 +31,8 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
                   Your requests and support in one place.
                 </h1>
                 <p className="max-w-xl text-base leading-7 text-text-secondary">
-                  See every request you&apos;ve sent me, by text, email, or
-                  here, and follow each one until it&apos;s done, without
-                  digging through old threads.
+                  See your support ticket history and where each ticket
+                  stands, without digging through old threads.
                 </p>
               </div>
             </div>

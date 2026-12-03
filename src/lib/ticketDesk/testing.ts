@@ -26,6 +26,7 @@ import type {
   RelayReplyClaim,
   RelayReplyOutcome,
   SmsGateway,
+  TicketFollowUp,
   TicketNotionTask,
   TicketPatch,
   TextContact,
@@ -82,6 +83,33 @@ export interface InMemoryTicketStore extends TicketStore {
    * call throws.
    */
   interruptNextIntake: boolean;
+  /**
+   * Make the next `#new` split or Unmatched assignment commit and then
+   * throw, as when the database committed but its response was lost.
+   */
+  loseNextCommitResponse: boolean;
+  /** Every text the desk authorized to a client (`outbound_client_texts`). */
+  readonly outboundTexts: Array<{
+    id: string;
+    ticketId: string;
+    organizationId: string;
+    to: string;
+    kind: "reply" | "done";
+    providerMessageId: string | null;
+    outcome: "authorized" | "sent" | "not_sent";
+  }>;
+  /** Each new Ticket's follow-up (`ticket_follow_ups`), by Ticket ID. */
+  readonly followUps: Map<
+    string,
+    Omit<TicketFollowUp, "replyDelivered" | "kyleAlerted"> & {
+      claimed: boolean;
+      replyDelivered: boolean;
+      kyleAlerted: boolean;
+      done: boolean;
+    }
+  >;
+  /** Let every live follow-up claim's lease run out (a crashed request). */
+  expireFollowUpClaims(): void;
   /** Seed a keyword row in `sms_consents`, as an earlier STOP or START would. */
   recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
   /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
@@ -120,6 +148,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const attachments: InMemoryTicketStore["attachments"] = [];
   const notionTasks = new Map<string, TicketNotionTask>();
   const unmatchedTexts: UnmatchedText[] = [];
+  const outboundTexts: InMemoryTicketStore["outboundTexts"] = [];
+  const followUps: InMemoryTicketStore["followUps"] = new Map();
   let ticketSeq = 0;
   let unmatchedSeq = 0;
   let messageSeq = 0;
@@ -136,10 +166,55 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
    * Notion task's reset as pending, as the reopen functions do.
    */
   function markNotionResetPending(ticketId: string) {
-    const task = notionTasks.get(ticketId);
-    if (task) notionTasks.set(ticketId, { ...task, resetPending: `reset-${(resetSeq += 1)}` });
+    writeTask(ticketId, { resetPending: `reset-${(resetSeq += 1)}` });
     // A new reopen starts unclaimed (reset_claimed_at = null).
     claimedResets.delete(ticketId);
+  }
+
+  /**
+   * Write a Ticket's task marker like an UPDATE on ticket_notion_tasks:
+   * a change to the status or the pending reset bumps its revision.
+   */
+  function writeTask(ticketId: string, patch: Partial<Pick<TicketNotionTask, "status" | "resetPending">>) {
+    const task = notionTasks.get(ticketId);
+    if (!task) return;
+    const next = { ...task, ...patch };
+    const changed = next.status !== task.status || next.resetPending !== task.resetPending;
+    notionTasks.set(ticketId, { ...next, revision: changed ? task.revision + 1 : task.revision });
+  }
+
+  /** The number that last texted about a Ticket (latest received; ties: recorded last). */
+  function latestTextNumber(ticketId: string): string | null {
+    let latest: (typeof inboundTexts)[number] | null = null;
+    for (const text of inboundTexts) {
+      if (text.ticketId !== ticketId) continue;
+      if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
+    }
+    return latest?.fromNumber ?? null;
+  }
+
+  /** sms_is_opted_out: the latest keyword row decides; on a tie, STOP wins. */
+  function optedOutNow(phoneE164: string): boolean {
+    let latest: TextKeywordConsent | null = null;
+    for (const row of smsConsents) {
+      if (row.phoneE164 !== phoneE164) continue;
+      if (
+        !latest ||
+        row.occurredAt > latest.occurredAt ||
+        (row.occurredAt === latest.occurredAt && !row.consent)
+      ) {
+        latest = row;
+      }
+    }
+    return latest ? !latest.consent : false;
+  }
+
+  /** A split or assignment committed: the caller loses the response. */
+  function maybeLoseResponse() {
+    if (store.loseNextCommitResponse) {
+      store.loseNextCommitResponse = false;
+      throw new Error("Response lost after commit");
+    }
   }
 
   function insertMessage(input: NewMessage): DeskMessage {
@@ -235,6 +310,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
   const store: InMemoryTicketStore = {
     interruptNextIntake: false,
+    loseNextCommitResponse: false,
+    outboundTexts,
+    followUps,
     organizations,
     contactPhones,
     inboundTexts,
@@ -447,29 +525,80 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async findTextNumberForTicket(ticketId) {
-      // Latest received wins; among equal times, the one recorded last.
-      let latest: (typeof inboundTexts)[number] | null = null;
-      for (const text of inboundTexts) {
-        if (text.ticketId !== ticketId) continue;
-        if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
-      }
-      return latest?.fromNumber ?? null;
+      return latestTextNumber(ticketId);
+    },
+
+    async authorizeClientText({ ticketId, organizationId, kind }) {
+      // One transaction under the number's lock, like
+      // desk_authorize_client_text: nothing can change between the checks.
+      const ticket = tickets.get(ticketId);
+      if (!ticket || ticket.organizationId !== organizationId) return { status: "wrong_client" };
+      // Internal reads only (no awaits): nothing can interleave.
+      const to = latestTextNumber(ticketId);
+      if (!to) return { status: "no_number" };
+      const phone = contactPhones.find((entry) => entry.phoneE164 === to);
+      if (!phone || phone.organizationId !== organizationId) return { status: "not_client_number" };
+      if (phone.textingEnabled === false) return { status: "texting_off" };
+      if (optedOutNow(to)) return { status: "opted_out" };
+      const outboundId = `outbound-${outboundTexts.length + 1}`;
+      outboundTexts.push({
+        id: outboundId,
+        ticketId,
+        organizationId,
+        to,
+        kind,
+        providerMessageId: null,
+        outcome: "authorized",
+      });
+      return { status: "authorized", to, outboundId };
+    },
+
+    async recordClientTextResult(outboundId, providerMessageId) {
+      const entry = outboundTexts.find((text) => text.id === outboundId);
+      if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
+    },
+
+    async findRelayReply(providerMessageId) {
+      const row = relayReplies.find((entry) => entry.providerMessageId === providerMessageId);
+      if (!row) return null;
+      return { outcome: row.outcome ?? "rejected", ticketId: row.ticketId ?? null };
+    },
+
+    async claimTicketFollowUp(ticketId) {
+      const entry = followUps.get(ticketId);
+      if (!entry || entry.done || entry.claimed) return null;
+      entry.claimed = true;
+      return {
+        ticketId: entry.ticketId,
+        kind: entry.kind,
+        splitFromTicketId: entry.splitFromTicketId,
+        replyMessageId: entry.replyMessageId,
+        welcomePhone: entry.welcomePhone,
+        replyDelivered: entry.replyDelivered,
+        kyleAlerted: entry.kyleAlerted,
+      };
+    },
+
+    async markTicketFollowUpStep(ticketId, step) {
+      const entry = followUps.get(ticketId);
+      if (!entry) return false;
+      const key = step === "reply_delivered" ? "replyDelivered" : step === "kyle_alerted" ? "kyleAlerted" : "done";
+      if (entry[key]) return false;
+      entry[key] = true;
+      return true;
+    },
+
+    async getMessage(messageId) {
+      const message = messages.find((entry) => entry.id === messageId);
+      return message ? { ...message } : null;
+    },
+
+    expireFollowUpClaims() {
+      for (const entry of followUps.values()) entry.claimed = false;
     },
 
     async isTextOptedOut(phoneE164) {
-      // sms_is_opted_out: the latest keyword row decides; on a tie, STOP wins.
-      let latest: TextKeywordConsent | null = null;
-      for (const row of smsConsents) {
-        if (row.phoneE164 !== phoneE164) continue;
-        if (
-          !latest ||
-          row.occurredAt > latest.occurredAt ||
-          (row.occurredAt === latest.occurredAt && !row.consent)
-        ) {
-          latest = row;
-        }
-      }
-      return latest ? !latest.consent : false;
+      return optedOutNow(phoneE164);
     },
 
     async isTextingDisabled(phoneE164) {
@@ -504,20 +633,22 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async saveTicketNotionTask({ ticketId, taskId }) {
       // Mirrors the unique Ticket key: a Ticket has at most one task.
       if (notionTasks.has(ticketId)) throw new Error("Ticket already has a Notion task");
-      notionTasks.set(ticketId, { ticketId, taskId, status: "To do", resetPending: null });
+      notionTasks.set(ticketId, { ticketId, taskId, status: "To do", resetPending: null, revision: 0 });
     },
 
-    async claimNotionTaskReset(ticketId, resetPending) {
-      // Like desk_claim_notion_task_reset: one atomic compare-and-swap.
+    async claimNotionTaskReset(ticketId, resetPending, revision) {
+      // Like desk_claim_notion_task_reset: one atomic compare-and-swap,
+      // fenced on the task revision read and the Ticket not being Done.
       const task = notionTasks.get(ticketId);
-      if (!task) return null;
+      if (!task || task.revision !== revision) return null;
+      if (tickets.get(ticketId)?.status === "done") return null;
       const matches =
         resetPending === null
           ? task.resetPending === null && task.status === "Done"
           : task.resetPending === resetPending;
       if (!matches || claimedResets.has(ticketId)) return null;
       const token = `reset-${(resetSeq += 1)}`;
-      notionTasks.set(ticketId, { ...task, resetPending: token });
+      writeTask(ticketId, { resetPending: token });
       claimedResets.add(ticketId);
       return token;
     },
@@ -525,7 +656,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async finishNotionTaskReset(ticketId, token) {
       const task = notionTasks.get(ticketId);
       if (!task || task.resetPending !== token) return false;
-      notionTasks.set(ticketId, { ...task, status: "To do", resetPending: null });
+      writeTask(ticketId, { status: "To do", resetPending: null });
       claimedResets.delete(ticketId);
       return true;
     },
@@ -555,8 +686,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         isSystem: true,
         createdAt: at,
       });
-      const task = notionTasks.get(ticketId);
-      if (task) notionTasks.set(ticketId, { ...task, status: "Done" });
+      writeTask(ticketId, { status: "Done" });
       return { previousStatus: ticket.status };
     },
 
@@ -656,7 +786,19 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
           })
         : null;
       Object.assign(row, { ticketId: ticket.id, messageId: replyMessage?.id ?? null });
-      return { ticketId: ticket.id, replyMessageId: replyMessage?.id ?? null };
+      followUps.set(ticket.id, {
+        ticketId: ticket.id,
+        kind: "split",
+        splitFromTicketId: from.id,
+        replyMessageId: replyMessage?.id ?? null,
+        welcomePhone: null,
+        claimed: false,
+        replyDelivered: false,
+        kyleAlerted: false,
+        done: false,
+      });
+      maybeLoseResponse();
+      return { ticket: { ...tickets.get(ticket.id)! }, replyMessageId: replyMessage?.id ?? null };
     },
 
     async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
@@ -806,7 +948,19 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         }
         Object.assign(text, { outcome: "assigned", organizationId, ticketId: ticket.id, resolvedAt: at });
       }
-      return { status: "assigned", ticketId: ticket.id, savedContact: !owner };
+      followUps.set(ticket.id, {
+        ticketId: ticket.id,
+        kind: "assignment",
+        splitFromTicketId: null,
+        replyMessageId: null,
+        welcomePhone: owner ? null : clicked.fromNumber,
+        claimed: false,
+        replyDelivered: false,
+        kyleAlerted: false,
+        done: false,
+      });
+      maybeLoseResponse();
+      return { status: "assigned", ticket: { ...tickets.get(ticket.id)! }, savedContact: !owner };
     },
   };
   return store;

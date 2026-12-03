@@ -88,12 +88,12 @@ describe("ticket desk: an interrupted text intake leaves nothing for the replay 
 });
 
 describe("ticket desk: a failed text recipient lookup falls back to email", () => {
-  it("emails Kyle's reply and the Done notice when the number lookup throws", async () => {
+  it("emails Kyle's reply and the Done notice when the text authorization throws", async () => {
     const world = setup();
     const opened = await world.desk.receiveClientText(text("The form is broken", "SMopen"));
     if (opened.status !== "opened") throw new Error("expected a new Ticket");
     world.sms.sent.length = 0;
-    world.store.findTextNumberForTicket = async () => {
+    world.store.authorizeClientText = async () => {
       throw new Error("database went away");
     };
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -113,28 +113,6 @@ describe("ticket desk: a failed text recipient lookup falls back to email", () =
     ]);
     expect(world.mailer.sentOf("done")).toEqual([expect.objectContaining({ to: [client.email] })]);
     expect(JSON.stringify(error.mock.calls)).not.toContain(janePhone);
-  });
-
-  it("emails when the ownership lookup throws", async () => {
-    const world = setup();
-    const opened = await world.desk.receiveClientText(text("The form is broken", "SMopen"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
-    world.sms.sent.length = 0;
-    world.store.findContactByPhone = async () => {
-      throw new Error("database went away");
-    };
-    vi.spyOn(console, "error").mockImplementation(() => {});
-
-    await world.desk.recordKyleReply({
-      ticketId: opened.ticket.id,
-      author: kyle,
-      body: "On it.",
-      channel: "portal",
-      visibility: "public",
-    });
-
-    expect(world.sms.sent).toEqual([]);
-    expect(world.mailer.sentOf("reply")).toHaveLength(1);
   });
 });
 

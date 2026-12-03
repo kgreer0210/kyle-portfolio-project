@@ -4,9 +4,9 @@
 
 import * as Sentry from "@sentry/nextjs";
 import {
-  ignoreSensitiveRequestBody,
-  scrubSensitiveEvent,
-  scrubSensitiveSpan,
+  ignoreAllRequestBodies,
+  sentryPrivacyIntegration,
+  sentryPrivacyOptions,
 } from "./src/lib/sentryScrub";
 
 Sentry.init({
@@ -15,26 +15,19 @@ Sentry.init({
   // Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.
   tracesSampleRate: 1,
 
-  // /api/sms-consent and /sms carry opt-in data, /api/twilio/sms a client's
-  // number and text, and /api/share-target, the quick-add page and its
-  // /api/admin/tickets/logged posts a shared client text (also in the
-  // kygr_share_* cookies). /privacy promises none of that reaches Sentry:
-  // strip it from errors and spans (src/lib/sentryScrub.ts).
-  beforeSend: scrubSensitiveEvent,
-  beforeSendSpan: scrubSensitiveSpan,
+  // Many routes carry a client's number, texts, consent data or a shared
+  // text, which /privacy promises never reach Sentry. sentryPrivacyOptions
+  // is default-deny on every route: no bodies, headers, cookies, query
+  // strings or IPs are collected, and every error, span and breadcrumb is
+  // scrubbed (src/lib/sentryScrub.ts). It also pins the trace lifecycle.
+  ...sentryPrivacyOptions,
   integrations: [
+    sentryPrivacyIntegration(),
     // Same as the Next.js SDK's default (incoming spans come from Next.js), plus
-    // never reading the request body on those routes.
+    // never reading any request body.
     Sentry.httpIntegration({
       disableIncomingRequestSpans: true,
-      ignoreRequestBody: ignoreSensitiveRequestBody,
+      ignoreRequestBody: ignoreAllRequestBodies,
     }),
   ],
-
-  dataCollection: {
-    // To disable sending user data and HTTP bodies, uncomment the lines below. For more info visit:
-    // https://docs.sentry.io/platforms/javascript/guides/nextjs/configuration/options/#dataCollection
-    // userInfo: false,
-    // httpBodies: [],
-  },
 });

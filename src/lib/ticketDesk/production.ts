@@ -21,7 +21,10 @@ import type {
   Mailer,
   NotionTaskStatus,
   RelayAlert,
+  RelayReplyOutcome,
   TextContact,
+  TicketFollowUp,
+  TicketFollowUpStep,
   TicketNotionTask,
   TicketPatch,
   TicketStore,
@@ -325,6 +328,97 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data?.from_number as string | undefined) ?? null;
     },
 
+    async authorizeClientText({ ticketId, organizationId, kind, at }) {
+      const { data, error } = await supabase.rpc("desk_authorize_client_text", {
+        p_ticket_id: ticketId,
+        p_organization_id: organizationId,
+        p_kind: kind,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("authorize client text", error);
+      const row = (
+        (data ?? []) as Array<{ out_status: string; out_to_number: string | null; out_outbound_id: string | null }>
+      )[0];
+      switch (row?.out_status) {
+        case "authorized":
+          if (!row.out_to_number || !row.out_outbound_id) break;
+          return { status: "authorized", to: row.out_to_number, outboundId: row.out_outbound_id };
+        case "wrong_client":
+        case "no_number":
+        case "not_client_number":
+        case "texting_off":
+        case "opted_out":
+          return { status: row.out_status };
+      }
+      throw new SafeOperationError("authorize client text");
+    },
+
+    async recordClientTextResult(outboundId, providerMessageId) {
+      const { error } = await supabase
+        .from("outbound_client_texts")
+        .update({
+          outcome: providerMessageId ? "sent" : "not_sent",
+          provider_message_id: providerMessageId,
+        })
+        .eq("id", outboundId);
+      if (error) throw safeOperationError("record client text result", error);
+    },
+
+    async findRelayReply(providerMessageId) {
+      const { data, error } = await supabase
+        .from("relay_replies")
+        .select("outcome, ticket_id")
+        .eq("provider_message_id", providerMessageId)
+        .maybeSingle();
+      if (error) throw safeOperationError("findRelayReply", error);
+      if (!data) return null;
+      return {
+        outcome: data.outcome as RelayReplyOutcome["outcome"],
+        ticketId: (data.ticket_id as string | null) ?? null,
+      };
+    },
+
+    async claimTicketFollowUp(ticketId) {
+      const { data, error } = await supabase.rpc("desk_claim_ticket_follow_up", {
+        p_ticket_id: ticketId,
+      });
+      if (error) throw safeOperationError("claim ticket follow-up", error);
+      const row = data as Record<string, unknown> | null;
+      if (!row) return null;
+      return {
+        ticketId: row.ticket_id as string,
+        kind: row.kind as TicketFollowUp["kind"],
+        splitFromTicketId: (row.split_from_ticket_id as string | null) ?? null,
+        replyMessageId: (row.reply_message_id as string | null) ?? null,
+        welcomePhone: (row.welcome_phone as string | null) ?? null,
+        replyDelivered: row.reply_delivered_at != null,
+        kyleAlerted: row.kyle_alerted_at != null,
+      };
+    },
+
+    async getMessage(messageId) {
+      const { data, error } = await supabase
+        .from("ticket_messages")
+        .select(messageColumns)
+        .eq("id", messageId)
+        .maybeSingle();
+      if (error) throw safeOperationError("getMessage", error);
+      return data ? toDeskMessage(data) : null;
+    },
+
+    async markTicketFollowUpStep(ticketId, step) {
+      const column = followUpStepColumns[step];
+      const { data, error } = await supabase
+        .from("ticket_follow_ups")
+        .update({ [column]: new Date().toISOString() })
+        .eq("ticket_id", ticketId)
+        .is(column, null)
+        .select("ticket_id")
+        .maybeSingle();
+      if (error) throw safeOperationError("markTicketFollowUpStep", error);
+      return Boolean(data);
+    },
+
     async isTextingDisabled(phoneE164) {
       const { data, error } = await supabase
         .from("contact_phone_numbers")
@@ -375,7 +469,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async getTicketNotionTask(ticketId) {
       const { data, error } = await supabase
         .from("ticket_notion_tasks")
-        .select("ticket_id, notion_task_id, notion_status, reset_pending")
+        .select("ticket_id, notion_task_id, notion_status, reset_pending, task_revision")
         .eq("ticket_id", ticketId)
         .maybeSingle();
       if (error) throw safeOperationError("getTicketNotionTask", error);
@@ -486,8 +580,14 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_at: at,
       });
       if (error) throw safeOperationError("split text", error);
-      const row = ((data ?? []) as Array<{ ticket_id: string; reply_message_id: string | null }>)[0];
-      return row ? { ticketId: row.ticket_id, replyMessageId: row.reply_message_id ?? null } : null;
+      // The RPC returns the new Ticket itself: a read after the commit could
+      // fail and leave the split's follow-up for a retry to find.
+      const row = (
+        (data ?? []) as Array<{ reply_message_id: string | null; out_ticket: Record<string, unknown> | null }>
+      )[0];
+      if (!row) return null;
+      if (!row.out_ticket) throw safeOperationError("split text", null);
+      return { ticket: toDeskTicket(row.out_ticket), replyMessageId: row.reply_message_id ?? null };
     },
 
     async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
@@ -607,14 +707,16 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("assign unmatched texts", error);
       const row = ((data ?? []) as Array<{
         out_status: string;
-        out_ticket_id: string | null;
         out_saved_contact: boolean;
+        out_ticket: Record<string, unknown> | null;
       }>)[0];
       switch (row?.out_status) {
         case "assigned":
+          // The RPC returns the new Ticket itself (no read after the commit).
+          if (!row.out_ticket) throw new SafeOperationError("assign unmatched texts");
           return {
             status: "assigned",
-            ticketId: row.out_ticket_id as string,
+            ticket: toDeskTicket(row.out_ticket),
             savedContact: row.out_saved_contact,
           };
         case "assigned_already":
@@ -630,10 +732,11 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       }
     },
 
-    async claimNotionTaskReset(ticketId, resetPending) {
+    async claimNotionTaskReset(ticketId, resetPending, revision) {
       const { data, error } = await supabase.rpc("desk_claim_notion_task_reset", {
         p_ticket_id: ticketId,
         p_read_token: resetPending,
+        p_read_revision: revision,
       });
       if (error) throw safeOperationError("claimNotionTaskReset", error);
       return (data as string | null) ?? null;
@@ -676,7 +779,9 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async listNotionTasksForUnfinishedTickets() {
       const { data, error } = await supabase
         .from("ticket_notion_tasks")
-        .select("ticket_id, notion_task_id, notion_status, reset_pending, tickets!inner(status, updated_at)")
+        .select(
+          "ticket_id, notion_task_id, notion_status, reset_pending, task_revision, tickets!inner(status, updated_at)",
+        )
         .neq("tickets.status", "done");
       if (error) throw safeOperationError("list notion tasks", error);
       return (data ?? []).map((row) => ({
@@ -687,6 +792,12 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     },
   };
 }
+
+const followUpStepColumns: Record<TicketFollowUpStep, string> = {
+  reply_delivered: "reply_delivered_at",
+  kyle_alerted: "kyle_alerted_at",
+  done: "done_at",
+};
 
 const unmatchedTextColumns =
   "id, provider_message_id, from_number, body, received_at, outcome, organization_id, ticket_id, resolved_at";
@@ -720,6 +831,7 @@ function toTicketNotionTask(row: Record<string, unknown>): TicketNotionTask {
     taskId: row.notion_task_id as string,
     status: row.notion_status as NotionTaskStatus,
     resetPending: (row.reset_pending as string | null) ?? null,
+    revision: Number(row.task_revision ?? 0),
   };
 }
 

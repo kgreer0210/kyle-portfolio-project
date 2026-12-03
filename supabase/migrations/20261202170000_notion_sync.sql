@@ -54,10 +54,40 @@ create table if not exists public.ticket_notion_tasks (
   -- only the current token's holder resets, never one working from a stale
   -- read after a fresh Done.
   reset_claimed_at timestamptz,
+  -- Bumped (by bump_ticket_notion_task_revision) on every write that
+  -- changes notion_status or reset_pending: a Done, a reopen's marker, a
+  -- reset claim or a finished reset. The desk reads it with the task and a
+  -- reset claim applies only to the revision it read, so a poll that
+  -- stalled after its read can't reset a task someone else reset (and Kyle
+  -- finished again) since.
+  task_revision bigint not null default 0,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now()),
   constraint ticket_notion_tasks_notion_task_id_key unique (notion_task_id)
 );
+
+-- Keeps task_revision monotonic whatever the writer: it moves on when the
+-- marker or the pending reset changes, and nobody can set it directly.
+create or replace function public.bump_ticket_notion_task_revision()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if new.notion_status is distinct from old.notion_status
+    or new.reset_pending is distinct from old.reset_pending then
+    new.task_revision := old.task_revision + 1;
+  else
+    new.task_revision := old.task_revision;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists bump_ticket_notion_task_revision on public.ticket_notion_tasks;
+create trigger bump_ticket_notion_task_revision
+before update on public.ticket_notion_tasks
+for each row execute function public.bump_ticket_notion_task_revision();
 
 create index if not exists ticket_notion_tasks_organization_id_idx
   on public.ticket_notion_tasks (organization_id);
@@ -235,20 +265,25 @@ grant execute on function public.desk_complete_ticket_from_notion(uuid, timestam
 
 -- Claim the right to set a task back to To do in Notion, right before the
 -- remote call. p_read_token is the reset_pending value the caller read (null
--- for a task whose marker says Done with no pending reopen). The claim
--- applies only if the marker still holds that value and nobody holds a live
--- claim; it swaps in a new token, which it returns, and stamps the claim.
--- Returns null otherwise. The desk calls Notion only with a token, then
--- clears the marker where reset_pending = token (a newer reopen's marker
--- survives), or on a Notion failure clears reset_claimed_at so the next
--- sync or reopen can retry. A claim older than the lease (longer than any
--- request: the cron route's maxDuration is 300 s) belongs to a request that
--- died, and can be taken over. While any token is set,
+-- for a task whose marker says Done with no pending reopen) and
+-- p_read_revision the task_revision read with it. The claim applies only if
+-- the task is still at that revision (so the marker and the pending reset
+-- are exactly what the caller saw: nobody reset it, recorded a fresh Done
+-- or reopened it since), the marker still holds that value, the Ticket is
+-- not Done (a Ticket finished since keeps its task Done), and nobody holds a
+-- live claim. It swaps in a new token, which it returns, and stamps the
+-- claim. Returns null otherwise. The desk calls Notion only with a token,
+-- then clears the marker where reset_pending = token (a newer reopen's
+-- marker survives), or on a Notion failure clears reset_claimed_at so the
+-- next sync or reopen can retry. A claim older than the lease (longer than
+-- any request: the cron route's maxDuration is 300 s) belongs to a request
+-- that died, and can be taken over. While any token is set,
 -- desk_complete_ticket_from_notion refuses, so no fresh Done can commit
 -- between the claim and the reset.
 create or replace function public.desk_claim_notion_task_reset(
   p_ticket_id uuid,
-  p_read_token uuid
+  p_read_token uuid,
+  p_read_revision bigint
 )
 returns uuid
 language plpgsql
@@ -262,11 +297,16 @@ begin
   set reset_pending = v_token,
       reset_claimed_at = now()
   where n.ticket_id = p_ticket_id
+    and n.task_revision = p_read_revision
     and (
       (p_read_token is null and n.reset_pending is null and n.notion_status = 'Done')
       or (p_read_token is not null and n.reset_pending = p_read_token)
     )
-    and (n.reset_claimed_at is null or n.reset_claimed_at < now() - interval '10 minutes');
+    and (n.reset_claimed_at is null or n.reset_claimed_at < now() - interval '10 minutes')
+    and exists (
+      select 1 from public.tickets t
+      where t.id = n.ticket_id and t.status <> 'done'
+    );
   if not found then
     return null;
   end if;
@@ -274,6 +314,6 @@ begin
 end;
 $$;
 
-revoke execute on function public.desk_claim_notion_task_reset(uuid, uuid)
+revoke execute on function public.desk_claim_notion_task_reset(uuid, uuid, bigint)
   from public, anon, authenticated;
-grant execute on function public.desk_claim_notion_task_reset(uuid, uuid) to service_role;
+grant execute on function public.desk_claim_notion_task_reset(uuid, uuid, bigint) to service_role;

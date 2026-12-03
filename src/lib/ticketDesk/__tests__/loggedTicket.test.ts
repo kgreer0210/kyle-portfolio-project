@@ -87,6 +87,7 @@ describe("ticket desk: Logged ticket", () => {
       taskId,
       status: "To do",
       resetPending: null,
+      revision: 0,
     });
     // Kyle logged it himself: no client message and no alert to Kyle either.
     expect(world.mailer.sent).toEqual([]);

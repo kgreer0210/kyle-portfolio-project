@@ -50,6 +50,7 @@ describe("ticket desk: Notion task for a new Ticket", () => {
       taskId,
       status: "To do",
       resetPending: null,
+      revision: 0,
     });
   });
 });
@@ -564,7 +565,8 @@ describe("ticket desk: only the current reset token's holder resets Notion", () 
     notion.failing = false;
     // Another request claims the reset and dies before calling Notion.
     const pending = store.notionTasks.get(ticket.id)?.resetPending ?? null;
-    expect(await store.claimNotionTaskReset(ticket.id, pending)).not.toBeNull();
+    const revision = store.notionTasks.get(ticket.id)?.revision ?? 0;
+    expect(await store.claimNotionTaskReset(ticket.id, pending, revision)).not.toBeNull();
 
     await desk.syncNotionTasks();
     // Still held: no reset, and the Ticket isn't closed from the old Done.
@@ -577,5 +579,76 @@ describe("ticket desk: only the current reset token's holder resets Notion", () 
     expect(notion.tasks.get(taskId)?.status).toBe("To do");
     expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "To do", resetPending: null });
     expect(store.tickets.get(ticket.id)?.status).toBe("open");
+  });
+});
+
+describe("ticket desk: a Notion reset is fenced on the task revision it read", () => {
+  it("a poll that stalls after reading a Done marker never resets after another reset and a fresh Done", async () => {
+    const { desk, store, notion, ticket, taskId } = await doneTicketWithTask();
+    // Kyle reopens in the admin: the marker still says Done, so a sync resets the task.
+    await desk.setTicketState({ ticketId: ticket.id, status: "open", actorId: "admin-1" });
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "Done", resetPending: null });
+
+    // Poll A reads the task (Done marker, no pending reset), then stalls on
+    // Notion. Meanwhile poll B resets the task, Kyle finishes the work again
+    // in Notion, poll C records that Done, and Kyle reopens in the admin.
+    const getStatus = notion.getTaskStatus.bind(notion);
+    let stalled = false;
+    notion.getTaskStatus = async (id) => {
+      const status = await getStatus(id);
+      if (!stalled) {
+        stalled = true;
+        notion.getTaskStatus = getStatus;
+        await desk.syncNotionTasks();
+        expect(notion.tasks.get(taskId)?.status).toBe("To do");
+        notion.setStatusInNotion(taskId, "Done");
+        await desk.syncNotionTasks();
+        expect(store.tickets.get(ticket.id)?.status).toBe("done");
+        await desk.setTicketState({ ticketId: ticket.id, status: "open", actorId: "admin-1" });
+      }
+      return status;
+    };
+
+    const resultA = await desk.syncNotionTasks();
+
+    expect(stalled).toBe(true);
+    expect(resultA).toMatchObject({ reopened: 0, errors: 0 });
+    // Kyle's fresh Done stands in Notion; only a sync that reads the current
+    // revision may reset it for the admin reopen.
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "Done", resetPending: null });
+  });
+
+  it("sets a reopened task back to To do when it is Doing in Notion, not only when Done", async () => {
+    const { desk, store, notion, ticket, taskId } = await closedInAdminAndNotion();
+    // The reopen's own reset fails, so the marker stays pending.
+    notion.failing = true;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await desk.recordClientReply(clientReply(ticket.id));
+    notion.failing = false;
+    notion.setStatusInNotion(taskId, "Doing");
+
+    const result = await desk.syncNotionTasks();
+
+    expect(result).toMatchObject({ reopened: 1, errors: 0 });
+    expect(notion.tasks.get(taskId)?.status).toBe("To do");
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "To do", resetPending: null });
+    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+  });
+
+  it("skips the Notion call only when the task already reads exactly To do", async () => {
+    const { desk, store, notion, ticket, taskId } = await closedInAdminAndNotion();
+    notion.failing = true;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await desk.recordClientReply(clientReply(ticket.id));
+    notion.failing = false;
+    notion.setStatusInNotion(taskId, "To do");
+    const setStatus = vi.spyOn(notion, "setTaskStatus");
+
+    const result = await desk.syncNotionTasks();
+
+    expect(result).toMatchObject({ reopened: 0, errors: 0 });
+    expect(setStatus).not.toHaveBeenCalled();
+    expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "To do", resetPending: null });
   });
 });

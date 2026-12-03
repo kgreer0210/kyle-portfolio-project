@@ -108,3 +108,105 @@ describe("Supabase ticket store: appendClientText", () => {
     }
   });
 });
+
+describe("Supabase ticket store: splitText and assignUnmatchedTexts", () => {
+  it("splitText returns the new Ticket the RPC created, with no separate read", async () => {
+    const { store, rpc, from } = storeWith({
+      data: [{ ticket_id: ticketRow.id, ticket_number: 42, reply_message_id: "m-1", out_ticket: ticketRow }],
+      error: null,
+    });
+
+    const result = await store.splitText({
+      claim: { providerMessageId: "SMkyle", body: "#new", receivedAt: claim.receivedAt },
+      messageId: "m-0",
+      fromTicketId: "33333333-3333-4333-8333-333333333333",
+      title: "Synthetic title",
+      reply: null,
+      at: claim.receivedAt,
+    });
+
+    expect(result).toEqual({
+      ticket: expect.objectContaining({ id: ticketRow.id, number: 42, organizationName: "Acme" }),
+      replyMessageId: "m-1",
+    });
+    expect(rpc).toHaveBeenCalledWith("desk_split_text", expect.any(Object));
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("splitText maps no row to null", async () => {
+    const { store } = storeWith({ data: [], error: null });
+    const result = await store.splitText({
+      claim: { providerMessageId: "SMkyle", body: "#new", receivedAt: claim.receivedAt },
+      messageId: "m-0",
+      fromTicketId: "t",
+      title: "t",
+      reply: null,
+      at: claim.receivedAt,
+    });
+    expect(result).toBeNull();
+  });
+
+  it("assignUnmatchedTexts returns the assigned Ticket the RPC created, with no separate read", async () => {
+    const { store, from } = storeWith({
+      data: [{ out_status: "assigned", out_ticket_id: ticketRow.id, out_saved_contact: true, out_ticket: ticketRow }],
+      error: null,
+    });
+
+    const result = await store.assignUnmatchedTexts({
+      unmatchedTextId: "u-1",
+      organizationId: ticketRow.organization_id,
+      contactName: "Jane",
+      titles: {},
+      at: claim.receivedAt,
+    });
+
+    expect(result).toEqual({
+      status: "assigned",
+      ticket: expect.objectContaining({ id: ticketRow.id, organizationName: "Acme" }),
+      savedContact: true,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+});
+
+describe("Supabase ticket store: authorizeClientText", () => {
+  it("authorizes in one RPC with the expected client, and no table read", async () => {
+    const { store, rpc, from } = storeWith({
+      data: [{ out_status: "authorized", out_to_number: "+14785550188", out_outbound_id: "o-1" }],
+      error: null,
+    });
+
+    const result = await store.authorizeClientText({
+      ticketId: ticketRow.id,
+      organizationId: ticketRow.organization_id,
+      kind: "done",
+      at: claim.receivedAt,
+    });
+
+    expect(result).toEqual({ status: "authorized", to: "+14785550188", outboundId: "o-1" });
+    expect(rpc).toHaveBeenCalledWith("desk_authorize_client_text", {
+      p_ticket_id: ticketRow.id,
+      p_organization_id: ticketRow.organization_id,
+      p_kind: "done",
+      p_at: claim.receivedAt,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it.each(["wrong_client", "no_number", "not_client_number", "texting_off", "opted_out"] as const)(
+    "maps %s",
+    async (status) => {
+      const { store } = storeWith({
+        data: [{ out_status: status, out_to_number: null, out_outbound_id: null }],
+        error: null,
+      });
+      const result = await store.authorizeClientText({
+        ticketId: "t",
+        organizationId: "o",
+        kind: "reply",
+        at: claim.receivedAt,
+      });
+      expect(result).toEqual({ status });
+    },
+  );
+});

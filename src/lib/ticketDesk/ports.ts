@@ -236,10 +236,26 @@ export interface TicketStore {
     body: string;
   }): Promise<AppendClientTextResult>;
   /**
-   * The number that most recently texted about this Ticket. Callers must
-   * check it is still saved to the Ticket's client before texting it.
+   * The number that most recently texted about this Ticket. For reads
+   * only: a text to it must be authorized with `authorizeClientText`.
    */
   findTextNumberForTicket(ticketId: string): Promise<string | null>;
+  /**
+   * Authorize a text to a Ticket's client, in one transaction
+   * (`desk_authorize_client_text`): under the number's lock, the number
+   * that last texted about the Ticket must still be saved to
+   * `organizationId` (the Ticket's client) with texting on and not opted
+   * out, and the send is recorded. A reassignment, removal, texting-off or
+   * STOP lands wholly before or after it, never between the checks.
+   */
+  authorizeClientText(input: {
+    ticketId: string;
+    organizationId: string;
+    kind: "reply" | "done";
+    at: string;
+  }): Promise<ClientTextAuthorization>;
+  /** Record what became of an authorized text (Twilio's SID, or null: not sent). */
+  recordClientTextResult(outboundId: string, providerMessageId: string | null): Promise<void>;
 
   /**
    * Whether the number is opted out now (`sms_is_opted_out`): its latest
@@ -271,15 +287,21 @@ export interface TicketStore {
   }): Promise<void>;
   /**
    * Claim the right to reset a task in Notion, right before the remote
-   * call. Applies only if the marker still holds `resetPending` (the value
-   * read; null for a task marked Done with no pending reopen) and no one
+   * call. Applies only if the task is still at `revision` (read with it;
+   * every Done or reset write bumps it), its Ticket isn't Done, the marker
+   * still holds `resetPending` (the value read; null for a task marked
+   * Done with no pending reopen) and no one
    * else holds a live claim (a lease longer than any request). It swaps the
    * marker for a new token and returns it, so the sync and a reopen's
    * follow-up never reset from a stale read: only the current token's
    * holder calls Notion. Returns null when someone else holds it or it
    * changed (nothing to do).
    */
-  claimNotionTaskReset(ticketId: string, resetPending: string | null): Promise<string | null>;
+  claimNotionTaskReset(
+    ticketId: string,
+    resetPending: string | null,
+    revision: number,
+  ): Promise<string | null>;
   /**
    * The claimed reset is done in Notion: record To do and clear the marker,
    * only if it still holds `token` (a newer reopen's marker is left for
@@ -339,9 +361,11 @@ export interface TicketStore {
    * `#new`, in one transaction with the Relay reply's log row (its claim,
    * outcome `split`): open a Text Ticket from the joined text, move its
    * message and inbound link onto it (marking the text as that Ticket's
-   * opener), note the split on both Tickets, and post Kyle's `reply` there
-   * if he wrote one. Returns null, writing nothing, when the reply is
-   * already logged or the text is no longer a joined text on that Ticket.
+   * opener), note the split on both Tickets, post Kyle's `reply` there
+   * if he wrote one, and record the new Ticket's follow-up. Returns the new
+   * Ticket (no read after the commit), or null, writing nothing, when the
+   * reply is already logged or the text is no longer a joined text on
+   * that Ticket.
    */
   splitText(input: {
     claim: RelayReplyClaim;
@@ -350,7 +374,7 @@ export interface TicketStore {
     title: string;
     reply: { authorId: string; body: string } | null;
     at: string;
-  }): Promise<{ ticketId: string; replyMessageId: string | null } | null>;
+  }): Promise<{ ticket: DeskTicket; replyMessageId: string | null } | null>;
   /**
    * Post Kyle's Relay reply on a Ticket, in one transaction with its log
    * row (its claim, outcome `relayed`): his public message (Channel
@@ -364,6 +388,13 @@ export interface TicketStore {
     body: string;
     at: string;
   }): Promise<string | null>;
+  /**
+   * A Relay reply's log row by its provider message ID, if it was logged:
+   * a retried webhook finds it and resumes a split's follow-up.
+   */
+  findRelayReply(
+    providerMessageId: string,
+  ): Promise<{ outcome: RelayReplyOutcome["outcome"]; ticketId: string | null } | null>;
   /**
    * Log a rejected Relay reply (it posted nothing): its claim
    * and outcome in one write, never a bare claim. Returns false, writing
@@ -416,8 +447,9 @@ export interface TicketStore {
    * a contact of the client (unless already saved there), open a Text
    * Ticket from the oldest pending text from that number (`titles` gives
    * each text's Ticket title), add the rest as client messages, link their
-   * inbound texts, and mark them all assigned. Writes nothing unless it
-   * returns `assigned`.
+   * inbound texts, mark them all assigned, and record the new Ticket's
+   * follow-up. Returns the new Ticket (no read after the commit). Writes
+   * nothing unless it returns `assigned`.
    */
   assignUnmatchedTexts(input: {
     unmatchedTextId: string;
@@ -426,10 +458,47 @@ export interface TicketStore {
     titles: Record<string, string>;
     at: string;
   }): Promise<AssignUnmatchedTextsOutcome>;
+
+  // Follow-up a new Ticket owes after its transaction (`#new`, assignment).
+
+  /**
+   * Claim a Ticket's unfinished follow-up: only when nobody holds a live
+   * claim (a lease longer than any request). Returns it, or null when it is
+   * done, held by someone else, or the Ticket has none.
+   */
+  claimTicketFollowUp(ticketId: string): Promise<TicketFollowUp | null>;
+  /** A Ticket message by ID (a split's reply, to deliver on resume). */
+  getMessage(messageId: string): Promise<DeskMessage | null>;
+  /**
+   * Mark a follow-up step done, before the step sends anything, so it is
+   * never sent twice. Returns false when it was already marked.
+   */
+  markTicketFollowUpStep(ticketId: string, step: TicketFollowUpStep): Promise<boolean>;
 }
 
+export type TicketFollowUpStep = "reply_delivered" | "kyle_alerted" | "done";
+
+/** What a new Ticket still owes after the transaction that made it. */
+export interface TicketFollowUp {
+  ticketId: string;
+  kind: "split" | "assignment";
+  /** A split: the Ticket it came from, and Kyle's reply to deliver (if any). */
+  splitFromTicketId: string | null;
+  replyMessageId: string | null;
+  /** An assignment that newly saved the number: welcome it. */
+  welcomePhone: string | null;
+  replyDelivered: boolean;
+  kyleAlerted: boolean;
+}
+
+export type ClientTextAuthorization =
+  | { status: "authorized"; to: string; outboundId: string }
+  | {
+      status: "wrong_client" | "no_number" | "not_client_number" | "texting_off" | "opted_out";
+    };
+
 export type AssignUnmatchedTextsOutcome =
-  | { status: "assigned"; ticketId: string; savedContact: boolean }
+  | { status: "assigned"; ticket: DeskTicket; savedContact: boolean }
   | { status: "not_found" }
   | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> }
   | { status: "number_taken" };
@@ -477,6 +546,8 @@ export interface TicketNotionTask {
    * reopen, so clearing it never clears a newer one.
    */
   resetPending: string | null;
+  /** Bumped by every Done or reset write; a reset claim is fenced on it. */
+  revision: number;
 }
 
 /**

@@ -163,6 +163,18 @@ describe("handleInboundSms", () => {
     expect(receiveClientText).not.toHaveBeenCalled();
   });
 
+  it("runs a retried `#new`'s resumed follow-up after the response", async () => {
+    const followUp = vi.fn(async () => {});
+    const { value, runAfter } = deps();
+    value.receiveRelayReply = vi.fn(async () => ({ status: "duplicate" as const, followUp }));
+    const rawBody = form({ From: "+14785550199", Body: "#new" });
+
+    const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
+
+    expect(result).toEqual({ status: 200, outcome: "relay_duplicate" });
+    expect(runAfter).toHaveBeenCalledWith(followUp);
+  });
+
   it("answers 200 to a signed request with no sender or message ID, doing nothing", async () => {
     const { value, receiveClientText } = deps();
     const rawBody = form({ MessageSid: "" });

@@ -1,243 +1,362 @@
 /**
- * Keeps personal data on a few sensitive routes out of Sentry.
+ * The one place that keeps personal data out of Sentry, on every route.
  *
- * - `/api/sms-consent` receives a name, a mobile number, the checkbox state,
- *   and the consent version. /privacy says that data goes only to our
- *   database and Twilio. The `/sms` page gets a one-time notice cookie
- *   (src/lib/smsFormNotice.ts) and its request carries it as a header.
- * - `/api/twilio/sms` is Twilio's inbound webhook: its form body is a
- *   client's phone number and raw text.
- * - `/api/share-target` receives the text Kyle shares from Android, and the
- *   quick-add page (`/admin/tickets/new`) reads it back from the handoff
- *   cookies (`kygr_share_*`, src/lib/sharedTextHandoff.ts). The quick-add
- *   form posts that text to `/api/admin/tickets/logged` (and `/suggest`).
+ * Many routes handle data /privacy promises never reaches a third party
+ * other than Twilio: the /sms form and /api/sms-consent (name, mobile
+ * number, consent), Twilio's inbound webhook /api/twilio/sms (a client's
+ * number and raw text), the Android share target, the quick-add page and
+ * its posts (a shared client text, also in the `kygr_share_*` handoff
+ * cookies and behind `?share=`), and the admin client routes that save,
+ * replace or re-welcome mobile numbers (`/api/admin/clients`,
+ * `/api/admin/clients/[organizationId]/phones`, `.../phones/welcome`).
+ * Rather than list those routes, everything here is default-deny and
+ * applies to every event on every route:
  *
- * Layers, all wired in sentry.server.config.ts and sentry.edge.config.ts:
+ * 1. `SENTRY_DATA_COLLECTION`: the SDK never collects request or response
+ *    bodies, headers, cookies, query strings, user info (including IPs;
+ *    in the browser it also tells Sentry not to infer the IP), stack frame
+ *    variables, database query data, queue arguments, or AI/MCP content.
+ *    The server's httpIntegration is also told never to read a request body
+ *    (`ignoreAllRequestBodies`).
+ * 2. `scrubEvent` (`beforeSend`) on every error event: the request keeps
+ *    only its method and the URL without query or fragment; the user keeps
+ *    only `id`; `contexts.nextjs.request_path`/`router_path`, the transaction
+ *    name and breadcrumb URLs lose their query; then a generic pass over
+ *    every string (message, exception values, breadcrumbs, extra, contexts,
+ *    tags) redacts phone numbers (E.164 and US formats), `kygr_share_*`
+ *    values, and the query string of anything that looks like a URL or path.
+ * 3. `scrubSpan` (`beforeSendSpan`) on every span: request/response header,
+ *    cookie, body, query and client address/user attributes are dropped,
+ *    URL attributes, name and description lose their query, and the same
+ *    generic pass runs over everything else.
+ * 4. `scrubBreadcrumb` (`beforeBreadcrumb`) applies the same rules to each
+ *    breadcrumb as it is recorded.
+ * 5. `sentryPrivacyIntegration` scrubs the dynamic sampling context. Its
+ *    `transaction` is the segment span's name, frozen before
+ *    `beforeSendSpan` runs; it goes into every envelope header and into the
+ *    `baggage` header of outgoing requests (Twilio, Notion, Resend), so it
+ *    would otherwise carry `?share=` and the like.
  *
- * 1. `ignoreSensitiveRequestBody` on the server's httpIntegration, so the SDK
- *    never reads the body of a request to these routes.
- * 2. `scrubSensitiveEvent` as `beforeSend`, which removes the request body,
- *    cookies, headers, query string, and client IP from any error event for
- *    these routes, in case something else attached them.
- * 3. `scrubSensitiveSpan` as `beforeSendSpan`, which removes request body,
- *    header, cookie, query, and IP attributes from spans for these routes,
- *    and the query from their names and descriptions.
- * 4. Both hooks also blank the value of any `kygr_share_*` handoff cookie
- *    wherever it appears in an event or span on any route.
+ * Trace lifecycle: @sentry/core 11.21 defaults to `traceLifecycle: 'stream'`
+ * (the Client constructor forces it unless 'static'; the Node SDK also reads
+ * SENTRY_TRACE_LIFECYCLE). In stream mode there are no transaction events:
+ * every span, including the segment span that replaces the transaction, is
+ * passed to `beforeSendSpan` after the SDK has added the request data to it
+ * (`captureSpan` → `processSegmentSpan`), and `beforeSendTransaction` is
+ * ignored with a console warning. `sentryPrivacyOptions` pins 'stream' so an
+ * environment variable can't switch to the static lifecycle, where our
+ * `beforeSendSpan` would be ignored. `scrubTransactionEvent` covers the
+ * static lifecycle's transaction events (request metadata, contexts with the
+ * root span's data, breadcrumbs, child spans) and is tested; it is not wired
+ * because the SDK would ignore it and warn. If `SENTRY_TRACE_LIFECYCLE` is
+ * ever changed to 'static', add it as `beforeSendTransaction` and wrap
+ * `scrubSpan` with `Sentry.withStaticSpan`.
  *
- * Everything else on other routes passes through unchanged.
+ * Pure TypeScript, no Node imports and no regex lookbehind: it also runs in
+ * the browser (src/instrumentation-client.ts), including Safari.
  */
 
-export const SMS_CONSENT_PATH = "/api/sms-consent";
-export const SMS_PAGE_PATH = "/sms";
-export const TWILIO_SMS_PATH = "/api/twilio/sms";
-export const SHARE_TARGET_PATH = "/api/share-target";
-/** The quick-add page; same as `quickAddPath` in src/lib/adminManifest.ts (kept literal so the edge config stays dependency-free). */
-export const QUICK_ADD_PATH = "/admin/tickets/new";
-export const LOGGED_TICKET_PATHS = ["/api/admin/tickets/logged", "/api/admin/tickets/logged/suggest"];
-
-const SENSITIVE_PATHS = new Set([
-  SMS_CONSENT_PATH,
-  SMS_PAGE_PATH,
-  TWILIO_SMS_PATH,
-  SHARE_TARGET_PATH,
-  QUICK_ADD_PATH,
-  ...LOGGED_TICKET_PATHS,
-]);
-
-/** Name prefix of the Android share handoff cookies (SHARE_COOKIE_PREFIX). */
-const SHARE_COOKIE_PREFIX = "kygr_share_";
-const SHARE_COOKIE_PAIR = /(kygr_share_[A-Za-z0-9_]*)=[^;,\s&"']*/gi;
 const FILTERED = "[Filtered]";
 
-function normalizedPath(value: unknown): string | null {
-  if (typeof value !== "string" || value === "") return null;
-  try {
-    return new URL(value, "http://localhost").pathname.toLowerCase().replace(/\/+$/, "");
-  } catch {
-    return null;
-  }
+/** Pinned explicitly; see the module comment. */
+export const SENTRY_TRACE_LIFECYCLE = "stream" as const;
+
+/** Default-deny data collection (@sentry/core `DataCollection`). */
+export const SENTRY_DATA_COLLECTION = {
+  userInfo: false,
+  cookies: false,
+  httpHeaders: { request: false, response: false },
+  httpBodies: [] as never[],
+  urlQueryParams: false,
+  graphQL: { document: false, variables: false },
+  genAI: { inputs: false, outputs: false },
+  mcp: { inputs: false, outputs: false },
+  databaseQueryData: false,
+  queues: false,
+  stackFrameVariables: false,
+};
+
+/** For the server httpIntegration's `ignoreRequestBody`: never read any request body. */
+export function ignoreAllRequestBodies(): boolean {
+  return true;
 }
 
-/** True when a URL or path (absolute or relative, with or without a query) is /api/sms-consent. */
-export function isSmsConsentUrl(value: unknown): boolean {
-  return normalizedPath(value) === SMS_CONSENT_PATH;
-}
-
-/** True for /api/sms-consent or the /sms page (absolute or relative, any query). */
-export function isSmsFormUrl(value: unknown): boolean {
-  const path = normalizedPath(value);
-  return path === SMS_CONSENT_PATH || path === SMS_PAGE_PATH;
-}
-
-/** True for any route whose request data must never reach Sentry (see the list above). */
-export function isSensitiveUrl(value: unknown): boolean {
-  const path = normalizedPath(value);
-  return path !== null && SENSITIVE_PATHS.has(path);
-}
-
-/** For httpIntegration's `ignoreRequestBody`: never read a body sent to a sensitive route. */
-export function ignoreSensitiveRequestBody(url: string): boolean {
-  return isSensitiveUrl(url);
-}
-
-/** "POST /api/twilio/sms" or "GET /sms?x=1" style names: true when the path part is a sensitive route. */
-function nameMatches(name: unknown): boolean {
-  if (typeof name !== "string") return false;
-  const path = name.trim().split(/\s+/).pop();
-  return isSensitiveUrl(path);
-}
-
-/** Drops the query and fragment from the path part of a span name or description. */
-function stripNameQuery(name: string): string {
-  return name.replace(/[?#]\S*/g, "");
-}
-
-/** Blanks every `kygr_share_*=value` pair in a string (cookie header, URL, message). */
-function scrubShareCookieText(value: string): string {
-  if (!value.toLowerCase().includes(SHARE_COOKIE_PREFIX)) return value;
-  return value.replace(SHARE_COOKIE_PAIR, `$1=${FILTERED}`);
-}
+// ---------------------------------------------------------------------------
+// String redaction
 
 /**
- * Recursively blanks share-cookie values: `kygr_share_*` keys get "[Filtered]"
- * and strings lose the values of `kygr_share_*=` pairs. Returns the same
- * object when nothing matched, so other events stay byte-for-byte unchanged.
+ * US/NANP numbers with or without +1 and separators, e.g. (478) 555-0123,
+ * 478-555-0123, 478.555.0123, 4785550123, +1 478 555 0123, and E.164
+ * numbers of 8 to 15 digits. The leading group stands in for a lookbehind:
+ * the number must not follow a letter, digit, underscore or `+`, and must not
+ * be followed by one, so hex IDs and longer digit runs are left alone.
  */
-function scrubShareCookies<T>(value: T, depth = 0): T {
-  if (depth > 12) return value;
-  if (typeof value === "string") return scrubShareCookieText(value) as T;
-  if (Array.isArray(value)) {
-    let changed = false;
-    const next = value.map((item) => {
-      const scrubbed = scrubShareCookies(item, depth + 1);
-      if (scrubbed !== item) changed = true;
-      return scrubbed;
-    });
-    return (changed ? next : value) as T;
+const PHONE_PATTERN =
+  /(^|[^\w+])((?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\+\d{8,15})(?!\w)/g;
+
+const SHARE_COOKIE_PREFIX = "kygr_share_";
+const SHARE_COOKIE_PAIR = /(kygr_share_[A-Za-z0-9_]*)=[^;,\s&"']*/gi;
+
+/** The query and fragment of a URL or path: `/x?a=1`, `https://h/x#y`, `?share=abc`. */
+const URL_QUERY = /((?:[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*|(?:^|[\s"'(=])\/[^\s?#"'<>]*|^))[?#][^\s"'<>]*/gi;
+
+function redactPhones(value: string): string {
+  return value.replace(PHONE_PATTERN, `$1${FILTERED}`);
+}
+
+function stripQuery(value: string): string {
+  return value.replace(URL_QUERY, "$1");
+}
+
+/** Every rule that applies to a free-text string. */
+export function scrubText(value: string): string {
+  let next = value;
+  if (next.toLowerCase().includes(SHARE_COOKIE_PREFIX)) {
+    next = next.replace(SHARE_COOKIE_PAIR, `$1=${FILTERED}`);
   }
-  if (value && typeof value === "object") {
-    let changed = false;
-    const next: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      const scrubbed = key.toLowerCase().startsWith(SHARE_COOKIE_PREFIX)
-        ? FILTERED
-        : scrubShareCookies(item, depth + 1);
-      if (scrubbed !== item) changed = true;
-      next[key] = scrubbed;
-    }
-    if (!changed) return value;
-    // Mutate in place so callers holding the SDK's object see the change.
-    Object.assign(value as Record<string, unknown>, next);
+  next = stripQuery(next);
+  return redactPhones(next);
+}
+
+/** Drops the query and fragment from a URL or path (absolute or relative), keeping the rest. */
+export function stripUrlQuery(value: string): string {
+  return value.split(/[?#]/)[0];
+}
+
+// Keys whose values are identifiers, versions or SDK metadata, never user
+// data: leave them alone so trace and event IDs are never altered.
+const SKIPPED_KEYS = new Set([
+  "event_id",
+  "trace_id",
+  "span_id",
+  "parent_span_id",
+  "segment_id",
+  "sentry.segment.id",
+  "profile_id",
+  "profiler_id",
+  "replay_id",
+  "release",
+  "sentry.release",
+  "dist",
+  "sdk",
+  "debug_meta",
+  "stacktrace",
+  "timestamp",
+  "start_timestamp",
+  "end_timestamp",
+  "fingerprint",
+  "sdkProcessingMetadata",
+]);
+
+const MAX_DEPTH = 12;
+
+/** Recursively applies `scrubText` to every string, and blanks `kygr_share_*` keys. Mutates in place. */
+function scrubDeep(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return scrubText(value);
+  if (depth > MAX_DEPTH || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) value[i] = scrubDeep(value[i], depth + 1);
     return value;
   }
-  return value;
-}
-
-// Structural subsets of Sentry's ErrorEvent and span JSON, so this module
-// doesn't depend on SDK internals and is easy to test.
-type ScrubbableEvent = {
-  request?: {
-    url?: string;
-    data?: unknown;
-    cookies?: unknown;
-    headers?: unknown;
-    query_string?: unknown;
-  };
-  transaction?: string;
-  contexts?: { [key: string]: { [key: string]: unknown } | undefined };
-  user?: { ip_address?: unknown };
-};
-
-function isSensitiveEvent(event: ScrubbableEvent): boolean {
-  const nextjs = event.contexts?.nextjs;
-  return (
-    isSensitiveUrl(event.request?.url) ||
-    nameMatches(event.transaction) ||
-    isSensitiveUrl(nextjs?.request_path) ||
-    isSensitiveUrl(nextjs?.router_path)
-  );
-}
-
-/** `beforeSend`: strip request data from error events for sensitive routes, and share-cookie values from every event. */
-export function scrubSensitiveEvent<E extends ScrubbableEvent>(event: E): E {
-  scrubShareCookies(event);
-  if (!isSensitiveEvent(event)) return event;
-  if (typeof event.transaction === "string") event.transaction = stripNameQuery(event.transaction);
-
-  if (event.request) {
-    const request = { ...event.request };
-    delete request.data;
-    delete request.cookies;
-    delete request.headers;
-    delete request.query_string;
-    if (typeof request.url === "string") {
-      // Keep the path for grouping; drop any query or fragment.
-      try {
-        const url = new URL(request.url, "http://localhost");
-        request.url = /^[a-z][a-z0-9+.-]*:/i.test(request.url)
-          ? `${url.origin}${url.pathname}`
-          : url.pathname;
-      } catch {
-        delete request.url;
-      }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (SKIPPED_KEYS.has(key)) continue;
+    if (key.toLowerCase().startsWith(SHARE_COOKIE_PREFIX)) {
+      record[key] = FILTERED;
+      continue;
     }
-    event.request = request;
+    record[key] = scrubDeep(record[key], depth + 1);
   }
-
-  if (event.user && "ip_address" in event.user) {
-    const user = { ...event.user };
-    delete user.ip_address;
-    event.user = user;
-  }
-
-  return event;
+  return record;
 }
 
-type ScrubbableSpan = {
-  name?: string;
-  attributes?: Record<string, unknown>;
-  data?: Record<string, unknown>;
-  description?: string;
+// ---------------------------------------------------------------------------
+// Events
+
+type Rec = Record<string, unknown>;
+
+function isRecord(value: unknown): value is Rec {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Structural subset of Sentry's Event (errors and, in the static lifecycle, transactions). */
+export type ScrubbableEvent = {
+  message?: unknown;
+  transaction?: unknown;
+  request?: unknown;
+  user?: unknown;
+  contexts?: unknown;
+  breadcrumbs?: unknown;
+  spans?: unknown;
+  [key: string]: unknown;
 };
 
-// Attribute keys that can carry the request body, headers, cookies, query, or IP.
-const SENSITIVE_SPAN_KEY =
-  /^(http\.request\.(body|header|cookie)|url\.query|http\.query|user\.ip_address|client\.address)/;
+const REQUEST_KEPT_KEYS = new Set(["url", "method"]);
+const USER_KEPT_KEYS = new Set(["id"]);
+const URL_CONTEXT_KEYS = ["request_path", "router_path", "url", "path"];
 
-const SPAN_URL_KEYS = ["url.full", "url.path", "http.target", "http.url", "http.route", "next.route"];
-
-function spanIsSensitive(span: ScrubbableSpan, fields: Record<string, unknown>): boolean {
-  if (nameMatches(span.name) || nameMatches(span.description)) return true;
-  return SPAN_URL_KEYS.some((key) => isSensitiveUrl(fields[key]));
+function scrubRequest(request: unknown): unknown {
+  if (!isRecord(request)) return request;
+  const kept: Rec = {};
+  for (const key of Object.keys(request)) {
+    if (REQUEST_KEPT_KEYS.has(key)) kept[key] = request[key];
+  }
+  if (typeof kept.url === "string") kept.url = stripUrlQuery(kept.url);
+  return kept;
 }
 
-function stripFields(fields: Record<string, unknown>): Record<string, unknown> {
-  const kept: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(fields)) {
-    if (SENSITIVE_SPAN_KEY.test(key)) continue;
-    kept[key] = SPAN_URL_KEYS.includes(key) ? stripQuery(value) : value;
+function scrubUser(user: unknown): unknown {
+  if (!isRecord(user)) return user;
+  const kept: Rec = {};
+  for (const key of Object.keys(user)) {
+    if (USER_KEPT_KEYS.has(key)) kept[key] = user[key];
   }
   return kept;
 }
 
-function stripQuery(value: unknown): unknown {
-  if (typeof value !== "string") return value;
-  return value.split(/[?#]/)[0];
+function scrubContexts(contexts: unknown): void {
+  if (!isRecord(contexts)) return;
+  for (const context of Object.values(contexts)) {
+    if (!isRecord(context)) continue;
+    for (const key of URL_CONTEXT_KEYS) {
+      if (typeof context[key] === "string") context[key] = stripUrlQuery(context[key] as string);
+    }
+    // The trace context of a static transaction carries the root span's data.
+    if (isRecord(context.data)) context.data = scrubSpanFields(context.data);
+  }
+}
+
+const BREADCRUMB_URL_KEYS = ["url", "from", "to"];
+
+/** `beforeBreadcrumb`, and used on the breadcrumbs inside each event. */
+export function scrubBreadcrumb<B>(breadcrumb: B): B {
+  if (!isRecord(breadcrumb)) return breadcrumb;
+  const data = breadcrumb.data;
+  if (isRecord(data)) {
+    for (const key of BREADCRUMB_URL_KEYS) {
+      if (typeof data[key] === "string") data[key] = stripUrlQuery(data[key] as string);
+    }
+    (breadcrumb as Rec).data = scrubSpanFields(data);
+  }
+  scrubDeep(breadcrumb);
+  return breadcrumb;
+}
+
+function scrubEventInPlace(event: ScrubbableEvent): void {
+  if ("request" in event) event.request = scrubRequest(event.request);
+  if ("user" in event) event.user = scrubUser(event.user);
+  if (typeof event.transaction === "string") event.transaction = stripUrlQuery(event.transaction);
+  scrubContexts(event.contexts);
+  if (Array.isArray(event.breadcrumbs)) event.breadcrumbs.forEach((crumb) => scrubBreadcrumb(crumb));
+  if (Array.isArray(event.spans)) event.spans.forEach((span) => scrubSpan(span));
+  scrubDeep(event);
+}
+
+/** `beforeSend`: every error event, every route. */
+export function scrubEvent<E>(event: E): E {
+  if (isRecord(event)) scrubEventInPlace(event as ScrubbableEvent);
+  return event;
 }
 
 /**
- * `beforeSendSpan`: strip request body, header, cookie, query, and IP
- * attributes, and the query in the name and description, from spans for
- * sensitive routes; blank share-cookie values in every span.
+ * `beforeSendTransaction` for the static trace lifecycle (not wired while
+ * `SENTRY_TRACE_LIFECYCLE` is 'stream'; see the module comment): the request
+ * metadata, contexts (including the root span's data), breadcrumbs and every
+ * child span.
  */
-export function scrubSensitiveSpan<S extends ScrubbableSpan>(span: S): S {
-  scrubShareCookies(span);
-  const fields = span.attributes ?? span.data ?? {};
-  if (!spanIsSensitive(span, fields)) return span;
-  if (span.attributes) span.attributes = stripFields(span.attributes);
-  if (span.data) span.data = stripFields(span.data);
-  if (typeof span.name === "string") span.name = stripNameQuery(span.name);
-  if (typeof span.description === "string") span.description = stripNameQuery(span.description);
+export function scrubTransactionEvent<E>(event: E): E {
+  return scrubEvent(event);
+}
+
+// ---------------------------------------------------------------------------
+// Spans
+
+/** Attribute keys that can carry headers, cookies, bodies, the query, or who the user is. */
+const DROPPED_SPAN_KEY =
+  /^(http\.(request|response)\.(body|header|cookie)|http\.request\.method_original_body|http\.query|url\.query|url\.fragment|client\.address|client\.port|user\.|user_agent\.|http\.client_ip|net\.peer\.ip|net\.sock\.peer|network\.peer\.address|server\.address\.ip|enduser\.)/i;
+
+const SPAN_URL_KEYS = new Set([
+  "url.full",
+  "url.path",
+  "url",
+  "http.url",
+  "http.target",
+  "http.route",
+  "next.route",
+  "next.rsc_page_path",
+  "next.page",
+  "sentry.segment.name",
+]);
+
+/** Drops sensitive attribute keys and strips the query from URL attributes (works on raw and `{ value }` attributes). */
+function scrubSpanFields(fields: Rec): Rec {
+  for (const key of Object.keys(fields)) {
+    if (DROPPED_SPAN_KEY.test(key)) {
+      delete fields[key];
+      continue;
+    }
+    if (!SPAN_URL_KEYS.has(key)) continue;
+    const value = fields[key];
+    if (typeof value === "string") fields[key] = stripUrlQuery(value);
+    else if (isRecord(value) && typeof value.value === "string") value.value = stripUrlQuery(value.value);
+  }
+  return fields;
+}
+
+/** Structural subset of StreamedSpanJSON (`name`, `attributes`) and static SpanJSON (`description`, `data`). */
+export type ScrubbableSpan = {
+  name?: unknown;
+  description?: unknown;
+  attributes?: unknown;
+  data?: unknown;
+  [key: string]: unknown;
+};
+
+/** `beforeSendSpan`: every span (streamed or static shape), every route. */
+export function scrubSpan<S>(span: S): S {
+  if (!isRecord(span)) return span;
+  const target = span as ScrubbableSpan;
+  if (isRecord(target.attributes)) scrubSpanFields(target.attributes);
+  if (isRecord(target.data)) scrubSpanFields(target.data);
+  if (typeof target.name === "string") target.name = stripUrlQuery(target.name);
+  if (typeof target.description === "string") target.description = stripUrlQuery(target.description);
+  scrubDeep(target);
   return span;
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic sampling context
+
+type DynamicSamplingContextLike = { transaction?: string };
+
+/** Structural subset of Sentry's Client: the `createDsc` hook. */
+type ClientWithDscHook = {
+  on(hook: "createDsc", callback: (dsc: DynamicSamplingContextLike) => void): unknown;
+};
+
+/** Scrubs the DSC in place (`transaction` loses its query and any phone or share value). */
+export function scrubDynamicSamplingContext(dsc: DynamicSamplingContextLike): void {
+  if (typeof dsc.transaction === "string") dsc.transaction = scrubText(stripUrlQuery(dsc.transaction));
+}
+
+/** Add to `integrations` in every Sentry config: scrubs each DSC as the SDK creates it. */
+export function sentryPrivacyIntegration() {
+  return {
+    name: "KygrPrivacy",
+    setup(client: ClientWithDscHook) {
+      client.on("createDsc", scrubDynamicSamplingContext);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Options shared by sentry.server.config.ts, sentry.edge.config.ts and
+// src/instrumentation-client.ts.
+
+export const sentryPrivacyOptions = {
+  traceLifecycle: SENTRY_TRACE_LIFECYCLE,
+  dataCollection: SENTRY_DATA_COLLECTION,
+  beforeSend: scrubEvent,
+  beforeSendSpan: scrubSpan,
+  beforeBreadcrumb: scrubBreadcrumb,
+};

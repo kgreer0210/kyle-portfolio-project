@@ -107,7 +107,12 @@ alter table public.relay_replies
 -- 'assigned', 'not_found', 'assigned_already', 'ignored_already' or
 -- 'number_taken' (the number is saved to another client).
 -- out_saved_contact says whether the number was newly saved here, so the
--- desk knows to send the welcome text.
+-- desk knows to send the welcome text. The new Ticket's follow-up
+-- (ticket_follow_ups, kind 'assignment', with the number to welcome when
+-- it was newly saved) commits with it, and out_ticket is the new Ticket's
+-- row with organizations.name, so the desk needs no read after the commit
+-- that could fail and leave triage, the Notion task and the welcome
+-- undone. Assigning again resumes that follow-up (the desk).
 create or replace function public.desk_assign_unmatched_texts(
   p_unmatched_text_id uuid,
   p_organization_id uuid,
@@ -115,7 +120,7 @@ create or replace function public.desk_assign_unmatched_texts(
   p_titles jsonb,
   p_at timestamptz
 )
-returns table (out_status text, out_ticket_id uuid, out_saved_contact boolean)
+returns table (out_status text, out_ticket_id uuid, out_saved_contact boolean, out_ticket jsonb)
 language plpgsql
 security invoker
 set search_path = ''
@@ -136,7 +141,7 @@ begin
   from public.unmatched_texts u
   where u.id = p_unmatched_text_id;
   if not found then
-    return query select 'not_found'::text, null::uuid, false;
+    return query select 'not_found'::text, null::uuid, false, null::jsonb;
     return;
   end if;
   perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || v_from_number, 0));
@@ -146,11 +151,11 @@ begin
   where u.id = p_unmatched_text_id
   for update;
   if not found then
-    return query select 'not_found'::text, null::uuid, false;
+    return query select 'not_found'::text, null::uuid, false, null::jsonb;
     return;
   end if;
   if v_text.outcome <> 'pending' then
-    return query select (v_text.outcome || '_already')::text, null::uuid, false;
+    return query select (v_text.outcome || '_already')::text, null::uuid, false, null::jsonb;
     return;
   end if;
 
@@ -163,7 +168,7 @@ begin
   from public.contact_phone_numbers c
   where c.phone_e164 = v_text.from_number;
   if found and v_owner <> p_organization_id then
-    return query select 'number_taken'::text, null::uuid, false;
+    return query select 'number_taken'::text, null::uuid, false, null::jsonb;
     return;
   end if;
   if not found then
@@ -172,7 +177,7 @@ begin
     on conflict (phone_e164) do nothing;
     if not found then
       -- Another client saved it a moment ago.
-      return query select 'number_taken'::text, null::uuid, false;
+      return query select 'number_taken'::text, null::uuid, false, null::jsonb;
       return;
     end if;
     v_saved := true;
@@ -220,7 +225,15 @@ begin
     where u.id = v_pending.id;
   end loop;
 
-  return query select 'assigned'::text, v_ticket_id, v_saved;
+  insert into public.ticket_follow_ups (ticket_id, kind, welcome_phone)
+  values (v_ticket_id, 'assignment', case when v_saved then v_text.from_number end);
+
+  return query
+  select 'assigned'::text, v_ticket_id, v_saved,
+    to_jsonb(t) || jsonb_build_object('organizations', jsonb_build_object('name', o.name))
+  from public.tickets t
+  join public.organizations o on o.id = t.organization_id
+  where t.id = v_ticket_id;
 end;
 $$;
 

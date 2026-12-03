@@ -70,6 +70,8 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       case "not_found":
         return jsonError("That text no longer exists.", 404);
       case "already_resolved":
+        // Assigned by an earlier attempt whose follow-up didn't finish: resume it.
+        if (result.followUp) after(result.followUp);
         return jsonError(`That text was already ${result.outcome}.`, 409);
       case "number_taken":
         return jsonError("That number is already saved to another client.", 409);

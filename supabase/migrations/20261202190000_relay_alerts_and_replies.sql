@@ -20,8 +20,21 @@
 --    split it caused, so a retried webhook never posts or splits twice and
 --    an interrupted one leaves nothing behind. A rejected or ignored reply
 --    is a single insert of its row with that outcome.
+-- 5. ticket_follow_ups records the work a new Ticket still owes after the
+--    transaction that made it: a `#new` split (deliver Kyle's reply to the
+--    client, triage, Kyle's confirming alert, the Notion task) or an
+--    Unmatched-text assignment (triage, the Notion task, the welcome
+--    text). The row commits with the Ticket. The request that made it
+--    claims it right after the commit (claimed_at, a 10-minute lease); a
+--    retry of the same request (a Twilio retry of `#new`, Kyle assigning
+--    again) claims it when nobody holds a live claim and resumes whatever
+--    is not done. Each step that sends something is marked before it is
+--    sent (reply_delivered_at, kyle_alerted_at), so nothing is sent twice;
+--    triage (tickets.ai_triaged_at), the Notion task (ticket_notion_tasks)
+--    and the welcome text (contact_phone_welcome_texts) have their own
+--    once-only records. done_at closes it.
 --
--- Both are admin-only data (notes/decisions 4): admins may read them; only
+-- relay_alerts and relay_replies are admin-only data (notes/decisions 4): admins may read them; only
 -- the service role (the ticket desk) writes. Clients never see either.
 
 create table if not exists public.relay_alerts (
@@ -87,6 +100,55 @@ create policy "Admins can read relay replies"
   to authenticated
   using (public.is_admin());
 
+create table if not exists public.ticket_follow_ups (
+  ticket_id uuid primary key references public.tickets (id) on delete cascade,
+  kind text not null check (kind in ('split', 'assignment')),
+  -- A split: the Ticket it came from (for Kyle's confirming alert) and
+  -- Kyle's reply to deliver to the client, if he wrote one.
+  split_from_ticket_id uuid references public.tickets (id) on delete set null,
+  reply_message_id uuid references public.ticket_messages (id) on delete set null,
+  -- An assignment that newly saved the number: welcome it.
+  welcome_phone text check (welcome_phone is null or welcome_phone ~ '^\+[1-9][0-9]{7,14}$'),
+  claimed_at timestamptz,
+  reply_delivered_at timestamptz,
+  kyle_alerted_at timestamptz,
+  done_at timestamptz,
+  created_at timestamptz not null default timezone('utc', now())
+);
+
+alter table public.ticket_follow_ups enable row level security;
+-- No policies: only the service role (the desk) reads or writes.
+revoke all on table public.ticket_follow_ups from anon, authenticated;
+grant select, insert, update on table public.ticket_follow_ups to service_role;
+
+-- Claim a Ticket's unfinished follow-up: applies when nobody holds a live
+-- claim (none yet, or one older than the 10-minute lease: its request
+-- died). Returns the row, or null when it is done or someone else holds it.
+create or replace function public.desk_claim_ticket_follow_up(p_ticket_id uuid)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_row public.ticket_follow_ups%rowtype;
+begin
+  update public.ticket_follow_ups f
+  set claimed_at = now()
+  where f.ticket_id = p_ticket_id
+    and f.done_at is null
+    and (f.claimed_at is null or f.claimed_at < now() - interval '10 minutes')
+  returning * into v_row;
+  if not found then
+    return null;
+  end if;
+  return to_jsonb(v_row);
+end;
+$$;
+
+revoke execute on function public.desk_claim_ticket_follow_up(uuid) from public, anon, authenticated;
+grant execute on function public.desk_claim_ticket_follow_up(uuid) to service_role;
+
 -- Kyle's Relay reply, posted on a Ticket, in one transaction: its
 -- relay_replies row (the claim, outcome 'relayed'), his public message, the
 -- row's message_id, and the Ticket's last activity. Returns null, writing
@@ -151,10 +213,13 @@ $$;
 -- when Kyle wrote text after `#new` (p_reply_body), his public message on
 -- the new Ticket. The text's message and its inbound link move, and the
 -- link is marked as the new Ticket's opener (opens_ticket); both Tickets
--- get an internal note. Returns no row, writing nothing, when the Relay
--- reply is already recorded, the text is no longer on that Ticket, or it
--- opened that Ticket, so a retry or another `#new` (on either Ticket)
--- can't split it again.
+-- get an internal note. The new Ticket's follow-up (ticket_follow_ups,
+-- kind 'split') commits with it, and out_ticket is the new Ticket's row
+-- with organizations.name, so the desk needs no read after the commit that
+-- could fail and leave the follow-up undone. Returns no row, writing
+-- nothing, when the Relay reply is already recorded, the text is no longer
+-- on that Ticket, or it opened that Ticket, so a retry or another `#new`
+-- (on either Ticket) can't split it again.
 create or replace function public.desk_split_text(
   p_relay_provider_message_id text,
   p_reply_text text,
@@ -166,7 +231,7 @@ create or replace function public.desk_split_text(
   p_reply_body text,
   p_at timestamptz
 )
-returns table (ticket_id uuid, ticket_number bigint, reply_message_id uuid)
+returns table (ticket_id uuid, ticket_number bigint, reply_message_id uuid, out_ticket jsonb)
 language plpgsql
 security invoker
 set search_path = ''
@@ -177,6 +242,7 @@ declare
   v_organization_id uuid;
   v_body text;
   v_claim_id uuid;
+  v_ticket public.tickets%rowtype;
   v_ticket_id uuid;
   v_ticket_number bigint;
   v_reply_message_id uuid;
@@ -225,7 +291,9 @@ begin
     (organization_id, created_by, type, channel, status, priority, category, title, description, last_activity_at)
   values
     (v_organization_id, null, 'request', 'text', 'open', 'normal', null, p_title, v_body, p_at)
-  returning id, number into v_ticket_id, v_ticket_number;
+  returning * into v_ticket;
+  v_ticket_id := v_ticket.id;
+  v_ticket_number := v_ticket.number;
 
   update public.ticket_messages m
   set ticket_id = v_ticket_id
@@ -258,7 +326,14 @@ begin
       message_id = v_reply_message_id
   where r.id = v_claim_id;
 
-  return query select v_ticket_id, v_ticket_number, v_reply_message_id;
+  insert into public.ticket_follow_ups (ticket_id, kind, split_from_ticket_id, reply_message_id)
+  values (v_ticket_id, 'split', p_from_ticket_id, v_reply_message_id);
+
+  return query
+  select v_ticket_id, v_ticket_number, v_reply_message_id,
+    to_jsonb(v_ticket) || jsonb_build_object('organizations', jsonb_build_object('name', o.name))
+  from public.organizations o
+  where o.id = v_organization_id;
 end;
 $$;
 

@@ -147,6 +147,20 @@ begin
     '00000000-0000-0000-0000-0000000000a1', 'got it', '2026-12-02 10:10Z');
   assert r.ticket_id is not null, 'split: expected a new Ticket';
   assert r.reply_message_id is not null, 'split: Kyle''s reply posted';
+  -- The new Ticket's row comes back with the split: no read after the commit.
+  assert (r.out_ticket ->> 'id')::uuid = r.ticket_id, 'split: returns the new Ticket row';
+  assert (r.out_ticket ->> 'number')::bigint = r.ticket_number, 'split: row has its number';
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Acme', 'split: row has the client name';
+  assert (r.out_ticket ->> 'updated_at') is not null, 'split: row has its revision';
+  -- Its follow-up commits with it, unclaimed, with the reply to deliver.
+  assert (select kind from public.ticket_follow_ups where ticket_id = r.ticket_id) = 'split',
+    'split: follow-up recorded';
+  assert (select reply_message_id from public.ticket_follow_ups where ticket_id = r.ticket_id) = r.reply_message_id,
+    'split: follow-up has the reply';
+  assert (select split_from_ticket_id from public.ticket_follow_ups where ticket_id = r.ticket_id)
+    = '00000000-0000-0000-0000-0000000000f1'::uuid, 'split: follow-up has the original Ticket';
+  assert (select claimed_at from public.ticket_follow_ups where ticket_id = r.ticket_id) is null,
+    'split: follow-up starts unclaimed';
   assert (select ticket_id from public.ticket_messages where id = r.reply_message_id) = r.ticket_id,
     'split: the reply is on the new Ticket';
   assert (select ticket_id from public.ticket_messages where id = v_message) = r.ticket_id,
@@ -163,6 +177,17 @@ begin
     where ticket_id = '00000000-0000-0000-0000-0000000000f1'::uuid
       and visibility = 'internal' and body = format('Split into #%s.', r.ticket_number)
   ), 'split: note on the original Ticket';
+
+  -- The follow-up is claimed once; a second claim while it is live gets
+  -- nothing; an expired claim is taken over; a done one never is.
+  assert (public.desk_claim_ticket_follow_up(r.ticket_id) ->> 'kind') = 'split', 'follow-up: claimed';
+  assert public.desk_claim_ticket_follow_up(r.ticket_id) is null, 'follow-up: live claim held';
+  update public.ticket_follow_ups set claimed_at = now() - interval '11 minutes' where ticket_id = r.ticket_id;
+  assert public.desk_claim_ticket_follow_up(r.ticket_id) is not null, 'follow-up: expired claim taken over';
+  update public.ticket_follow_ups set done_at = now(), claimed_at = now() - interval '11 minutes'
+  where ticket_id = r.ticket_id;
+  assert public.desk_claim_ticket_follow_up(r.ticket_id) is null, 'follow-up: done is never claimed';
+  assert public.desk_claim_ticket_follow_up(gen_random_uuid()) is null, 'follow-up: none for an unknown Ticket';
 
   -- The same reply again, or a second #new for the same text, splits nothing.
   select count(*) into v_count from public.desk_split_text(
@@ -210,6 +235,12 @@ begin
     '2026-12-02 09:00Z');
   assert r.out_status = 'assigned', 'assign: assigned';
   assert r.out_saved_contact, 'assign: number newly saved';
+  assert (r.out_ticket ->> 'id')::uuid = r.out_ticket_id, 'assign: returns the new Ticket row';
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Globex', 'assign: row has the client name';
+  assert (select kind from public.ticket_follow_ups where ticket_id = r.out_ticket_id) = 'assignment',
+    'assign: follow-up recorded';
+  assert (select welcome_phone from public.ticket_follow_ups where ticket_id = r.out_ticket_id) = '+14785550999',
+    'assign: follow-up welcomes the newly saved number';
   assert (select organization_id from public.contact_phone_numbers where phone_e164 = '+14785550999')
     = '00000000-0000-0000-0000-00000000c002', 'assign: number saved to Globex';
   assert (select title from public.tickets where id = r.out_ticket_id) = 'hi this is Bob',
@@ -226,6 +257,9 @@ begin
     '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-00000000c002', 'Bob',
     '{}'::jsonb, '2026-12-02 09:01Z');
   assert r.out_status = 'assigned_already', 'assign retry: already assigned';
+  assert r.out_ticket is null, 'assign retry: no row';
+  assert (select count(*) from public.ticket_follow_ups f join public.tickets t on t.id = f.ticket_id
+    where t.organization_id = '00000000-0000-0000-0000-00000000c002') = 1, 'assign retry: one follow-up';
   assert (select count(*) from public.tickets where organization_id = '00000000-0000-0000-0000-00000000c002') = 1,
     'assign retry: one Ticket';
 end $$;
@@ -676,6 +710,11 @@ end $$;
 
 -- 12b. Claiming a Notion reset: only for the marker value read, once while
 --      a claim is live, and only the claim's token clears the marker.
+--      (pg_temp.task_rev reads the current revision: these checks are about
+--      the token; 12c covers a stale revision.)
+create function pg_temp.task_rev(p_ticket uuid) returns bigint language sql stable as $$
+  select task_revision from public.ticket_notion_tasks where ticket_id = p_ticket
+$$;
 insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
 values ('00000000-0000-0000-0000-0000000000f2'::uuid, '00000000-0000-0000-0000-00000000c001', null,
   'portal', 'open', 'Claim test', 'claim');
@@ -690,20 +729,20 @@ declare
   v_count int;
 begin
   -- A stale read claims nothing.
-  assert public.desk_claim_notion_task_reset(v_ticket, gen_random_uuid()) is null,
+  assert public.desk_claim_notion_task_reset(v_ticket, gen_random_uuid(), pg_temp.task_rev(v_ticket)) is null,
     'claim with a stale token: nothing';
-  assert public.desk_claim_notion_task_reset(v_ticket, null) is null,
+  assert public.desk_claim_notion_task_reset(v_ticket, null, pg_temp.task_rev(v_ticket)) is null,
     'claim with a null read while a reset is pending: nothing';
 
-  v_token := public.desk_claim_notion_task_reset(v_ticket, '00000000-0000-0000-0000-00000000aaa1');
+  v_token := public.desk_claim_notion_task_reset(v_ticket, '00000000-0000-0000-0000-00000000aaa1', pg_temp.task_rev(v_ticket));
   assert v_token is not null and v_token <> '00000000-0000-0000-0000-00000000aaa1',
     'claim: swaps in a new token';
   assert (select reset_pending from public.ticket_notion_tasks where ticket_id = v_ticket) = v_token,
     'claim: marker holds the token';
   -- Someone who read the old value, or the new one, can't claim while it's live.
-  assert public.desk_claim_notion_task_reset(v_ticket, '00000000-0000-0000-0000-00000000aaa1') is null,
+  assert public.desk_claim_notion_task_reset(v_ticket, '00000000-0000-0000-0000-00000000aaa1', pg_temp.task_rev(v_ticket)) is null,
     'second claim with the old read: nothing';
-  assert public.desk_claim_notion_task_reset(v_ticket, v_token) is null,
+  assert public.desk_claim_notion_task_reset(v_ticket, v_token, pg_temp.task_rev(v_ticket)) is null,
     'second claim while live: nothing';
   -- The sync's Done still can't commit while the token is set.
   select count(*) into v_count from public.desk_complete_ticket_from_notion(
@@ -713,7 +752,7 @@ begin
   -- A claim older than the lease (its request died) can be taken over.
   update public.ticket_notion_tasks set reset_claimed_at = now() - interval '11 minutes'
   where ticket_id = v_ticket;
-  v_other := public.desk_claim_notion_task_reset(v_ticket, v_token);
+  v_other := public.desk_claim_notion_task_reset(v_ticket, v_token, pg_temp.task_rev(v_ticket));
   assert v_other is not null and v_other <> v_token, 'expired claim: taken over';
 
   -- The dead holder's token no longer clears the marker; the new one does.
@@ -728,13 +767,68 @@ begin
 
   -- A marker that says Done with no reopen is claimed from a null read.
   update public.ticket_notion_tasks set notion_status = 'Done' where ticket_id = v_ticket;
-  v_token := public.desk_claim_notion_task_reset(v_ticket, null);
+  v_token := public.desk_claim_notion_task_reset(v_ticket, null, pg_temp.task_rev(v_ticket));
   assert v_token is not null, 'claim of a Done marker from a null read';
   -- A new reopen replaces the token and starts unclaimed.
   update public.ticket_notion_tasks set reset_pending = gen_random_uuid(), reset_claimed_at = null
   where ticket_id = v_ticket;
-  assert public.desk_claim_notion_task_reset(v_ticket, v_token) is null,
+  assert public.desk_claim_notion_task_reset(v_ticket, v_token, pg_temp.task_rev(v_ticket)) is null,
     'claim with a token a newer reopen replaced: nothing';
+end $$;
+
+-- 12c. A poll that stalls after reading a Done marker can't reset the task
+--      once someone else has reset it and Kyle's fresh Done was recorded:
+--      the claim is fenced on the task revision it read (bumped by every
+--      Done or reset write) and on the Ticket not being Done.
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+values ('00000000-0000-0000-0000-0000000000f3'::uuid, '00000000-0000-0000-0000-00000000c001', null,
+  'portal', 'open', 'Stale poll', 'stale');
+insert into public.ticket_notion_tasks (ticket_id, organization_id, notion_task_id, notion_status)
+values ('00000000-0000-0000-0000-0000000000f3'::uuid, '00000000-0000-0000-0000-00000000c001',
+  'notion-task-stale', 'To do');
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f3'::uuid;
+  v_poll_rev bigint;
+  v_rev bigint;
+  v_token uuid;
+  v_count int;
+begin
+  -- The marker says Done on an unfinished Ticket (Kyle reopened it in the admin).
+  update public.ticket_notion_tasks set notion_status = 'Done' where ticket_id = v_ticket;
+  v_poll_rev := pg_temp.task_rev(v_ticket);
+  assert v_poll_rev = 1, 'revision: a Done write bumps it';
+  -- (The paused poll read the marker and revision here.)
+
+  -- Another worker resets the task.
+  v_token := public.desk_claim_notion_task_reset(v_ticket, null, v_poll_rev);
+  assert v_token is not null, 'stale poll: the other worker claims';
+  update public.ticket_notion_tasks set notion_status = 'To do', reset_pending = null, reset_claimed_at = null
+  where ticket_id = v_ticket and reset_pending = v_token;
+  v_rev := pg_temp.task_rev(v_ticket);
+  assert v_rev > v_poll_rev, 'revision: claim and finish bump it';
+
+  -- A later poll records Kyle's fresh Done.
+  select count(*) into v_count from public.desk_complete_ticket_from_notion(
+    v_ticket, (select updated_at from public.tickets where id = v_ticket), '2026-12-02 13:30Z', 'Done');
+  assert v_count = 1, 'stale poll: fresh Done recorded';
+  assert pg_temp.task_rev(v_ticket) > v_rev, 'revision: the fresh Done bumps it';
+
+  -- The paused poll resumes with its old read: nothing.
+  assert public.desk_claim_notion_task_reset(v_ticket, null, v_poll_rev) is null,
+    'stale poll: old revision claims nothing';
+  -- Even with the current revision, a Done Ticket's task is never reset.
+  assert public.desk_claim_notion_task_reset(v_ticket, null, pg_temp.task_rev(v_ticket)) is null,
+    'stale poll: a Done Ticket is never reset';
+  -- Reopened in the admin (no reopen marker): the old read still claims nothing.
+  update public.tickets set status = 'open', done_at = null where id = v_ticket;
+  assert public.desk_claim_notion_task_reset(v_ticket, null, v_poll_rev) is null,
+    'stale poll: old revision claims nothing after an admin reopen';
+  assert (select notion_status from public.ticket_notion_tasks where ticket_id = v_ticket) = 'Done',
+    'stale poll: the fresh Done marker stands';
+  -- A direct write can't move the revision.
+  update public.ticket_notion_tasks set task_revision = 0 where ticket_id = v_ticket;
+  assert pg_temp.task_rev(v_ticket) > v_rev, 'revision: not settable';
 end $$;
 
 reset role;
@@ -794,11 +888,27 @@ begin
     'execute'),
     'service_role can post desk replies';
   assert not has_function_privilege('authenticated',
-    'public.desk_claim_notion_task_reset(uuid, uuid)', 'execute'),
+    'public.desk_claim_notion_task_reset(uuid, uuid, bigint)', 'execute'),
     'authenticated cannot claim Notion resets';
   assert has_function_privilege('service_role',
-    'public.desk_claim_notion_task_reset(uuid, uuid)', 'execute'),
+    'public.desk_claim_notion_task_reset(uuid, uuid, bigint)', 'execute'),
     'service_role can claim Notion resets';
+  assert not has_function_privilege('authenticated',
+    'public.desk_authorize_client_text(uuid, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot authorize client texts';
+  assert has_function_privilege('service_role',
+    'public.desk_authorize_client_text(uuid, uuid, text, timestamptz)', 'execute'),
+    'service_role can authorize client texts';
+  assert not has_function_privilege('authenticated', 'public.desk_claim_ticket_follow_up(uuid)', 'execute'),
+    'authenticated cannot claim follow-ups';
+  assert has_function_privilege('service_role', 'public.desk_claim_ticket_follow_up(uuid)', 'execute'),
+    'service_role can claim follow-ups';
+  assert not has_table_privilege('authenticated', 'public.ticket_follow_ups', 'select'),
+    'authenticated cannot read follow-ups';
+  assert not has_table_privilege('authenticated', 'public.outbound_client_texts', 'select'),
+    'authenticated cannot read outbound texts';
+  assert not has_table_privilege('anon', 'public.outbound_client_texts', 'select'),
+    'anon cannot read outbound texts';
   assert not has_function_privilege('authenticated',
     'public.desk_ignore_unmatched_text_by_relay(text, text, timestamptz, uuid, timestamptz)', 'execute'),
     'authenticated cannot ignore unmatched texts by relay';
@@ -1095,6 +1205,125 @@ begin
     'move race: nothing written to the old client''s Ticket';
 end $$;
 select dblink_disconnect('racer2') \g /dev/null
+
+-- 16. Authorizing a text to a Ticket's client: one call checks the Ticket's
+--     client, the number that last texted about it, its owner, its texting
+--     switch and STOP, and records the send.
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c001', 'Auth', '+14785550161');
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+values ('00000000-0000-0000-0000-0000000000f4'::uuid, '00000000-0000-0000-0000-00000000c001', null,
+  'text', 'open', 'Authorize me', 'auth');
+insert into public.inbound_texts (provider_message_id, from_number, received_at, ticket_id, opens_ticket)
+values ('SMauth1', '+14785550161', '2026-12-02 15:00Z', '00000000-0000-0000-0000-0000000000f4', true);
+set role service_role;
+do $$
+declare
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000f4'::uuid;
+  v_acme uuid := '00000000-0000-0000-0000-00000000c001'::uuid;
+  r record;
+begin
+  select * into r from public.desk_authorize_client_text(v_ticket, v_acme, 'reply', '2026-12-02 15:01Z');
+  assert r.out_status = 'authorized', 'authorize: authorized';
+  assert r.out_to_number = '+14785550161', 'authorize: the number that texted';
+  assert (select to_number from public.outbound_client_texts where id = r.out_outbound_id) = '+14785550161',
+    'authorize: the send is recorded';
+  assert (select outcome from public.outbound_client_texts where id = r.out_outbound_id) = 'authorized',
+    'authorize: recorded as authorized';
+
+  select * into r from public.desk_authorize_client_text(
+    v_ticket, '00000000-0000-0000-0000-00000000c002'::uuid, 'reply', '2026-12-02 15:01Z');
+  assert r.out_status = 'wrong_client', 'authorize: another client''s Ticket';
+  select * into r from public.desk_authorize_client_text(gen_random_uuid(), v_acme, 'reply', '2026-12-02 15:01Z');
+  assert r.out_status = 'wrong_client', 'authorize: unknown Ticket';
+  select * into r from public.desk_authorize_client_text(
+    '00000000-0000-0000-0000-0000000000f3'::uuid, v_acme, 'reply', '2026-12-02 15:01Z');
+  assert r.out_status = 'no_number', 'authorize: nobody texted about it';
+
+  update public.contact_phone_numbers set texting_enabled = false where phone_e164 = '+14785550161';
+  select * into r from public.desk_authorize_client_text(v_ticket, v_acme, 'done', '2026-12-02 15:02Z');
+  assert r.out_status = 'texting_off', 'authorize: texting off';
+  update public.contact_phone_numbers set texting_enabled = true where phone_e164 = '+14785550161';
+
+  perform public.desk_record_text_keyword('SMauthstop', '+14785550161', '2026-12-02 15:03Z', 'STOP', false);
+  select * into r from public.desk_authorize_client_text(v_ticket, v_acme, 'done', '2026-12-02 15:04Z');
+  assert r.out_status = 'opted_out', 'authorize: opted out';
+  perform public.desk_record_text_keyword('SMauthstart', '+14785550161', '2026-12-02 15:05Z', 'START', true);
+
+  delete from public.contact_phone_numbers where phone_e164 = '+14785550161';
+  select * into r from public.desk_authorize_client_text(v_ticket, v_acme, 'done', '2026-12-02 15:06Z');
+  assert r.out_status = 'not_client_number', 'authorize: number removed';
+  assert (select count(*) from public.outbound_client_texts where ticket_id = v_ticket) = 1,
+    'authorize: only the authorized send is recorded';
+end $$;
+reset role;
+
+-- 17. Authorization racing an admin's save that moves the number to
+--     another client. The save (replace_contact_phones) holds the number's
+--     lock; the authorization waits for it, then sees the number gone from
+--     Acme: 'not_client_number', with nothing recorded, so the desk emails.
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c001', 'Auth', '+14785550161');
+begin;
+set local role service_role;
+select * from public.replace_contact_phones('00000000-0000-0000-0000-00000000c001'::uuid,
+  (select coalesce(jsonb_agg(jsonb_build_object('contact_name', contact_name, 'phone_e164', phone_e164)), '[]'::jsonb)
+   from public.contact_phone_numbers
+   where organization_id = '00000000-0000-0000-0000-00000000c001' and phone_e164 <> '+14785550161')) \g /dev/null
+select dblink_connect('racer3', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer3', $q$
+  select out_status from public.desk_authorize_client_text(
+    '00000000-0000-0000-0000-0000000000f4'::uuid, '00000000-0000-0000-0000-00000000c001'::uuid,
+    'reply', '2026-12-02 15:10Z')
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer3') = 1, 'send race: the authorization waits for the save''s number lock';
+end $$;
+-- The same save (one transaction) gives the number to Globex.
+select * from public.replace_contact_phones('00000000-0000-0000-0000-00000000c002'::uuid,
+  jsonb_build_array(jsonb_build_object('contact_name', 'Moved', 'phone_e164', '+14785550161'))) \g /dev/null
+commit;
+do $$
+declare
+  v_status text;
+begin
+  select out_status into v_status from dblink_get_result('racer3') as t(out_status text);
+  assert v_status = 'not_client_number', 'send race: not authorized after the move';
+  assert (select count(*) from public.outbound_client_texts
+    where ticket_id = '00000000-0000-0000-0000-0000000000f4' and authorized_at = '2026-12-02 15:10Z') = 0,
+    'send race: nothing recorded for the old client';
+end $$;
+select dblink_disconnect('racer3') \g /dev/null
+
+-- 17b. The other order: the authorization holds the number's lock (its
+--      transaction still open), and the admin's save waits for it.
+update public.contact_phone_numbers set organization_id = '00000000-0000-0000-0000-00000000c001'
+where phone_e164 = '+14785550161';
+begin;
+set local role service_role;
+select * from public.desk_authorize_client_text('00000000-0000-0000-0000-0000000000f4'::uuid,
+  '00000000-0000-0000-0000-00000000c001'::uuid, 'reply', '2026-12-02 15:20Z') \g /dev/null
+select dblink_connect('racer4', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer4', $q$
+  select count(*) from public.replace_contact_phones('00000000-0000-0000-0000-00000000c001'::uuid, '[]'::jsonb)
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer4') = 1, 'send race: the save waits for the authorization';
+end $$;
+commit;
+do $$
+declare
+  v_count bigint;
+begin
+  select n into v_count from dblink_get_result('racer4') as t(n bigint);
+  assert not exists (select 1 from public.contact_phone_numbers where phone_e164 = '+14785550161'),
+    'send race: the save applies after the authorization';
+end $$;
+select dblink_disconnect('racer4') \g /dev/null
 
 \o
 select 'ticket_desk database tests passed';

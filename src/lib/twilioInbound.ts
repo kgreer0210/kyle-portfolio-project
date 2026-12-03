@@ -62,7 +62,10 @@ export async function handleInboundSms(
       body: params.get("Body") ?? "",
       providerMessageId,
     });
+    // A split's follow-up, or a retried `#new` resuming one an earlier
+    // attempt didn't finish.
     if (reply.status === "split") deps.runAfter(reply.followUp);
+    if (reply.status === "duplicate" && reply.followUp) deps.runAfter(reply.followUp);
     return { status: 200, outcome: `relay_${reply.status}` };
   }
 

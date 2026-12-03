@@ -11,6 +11,7 @@ import {
   SMS_BUSINESS_NUMBER,
 } from "@/data/contact";
 import type {
+  ClientTextAuthorization,
   DeskEmail,
   DeskPorts,
   DeskTicket,
@@ -18,6 +19,7 @@ import type {
   RelayReplyRejection,
   SmsGateway,
   TextContact,
+  TicketFollowUp,
   TicketStore,
   TriageEmailSummary,
   UnmatchedText,
@@ -247,7 +249,11 @@ export type RelayReplyResult =
   | { status: "rejected"; reason: RelayReplyRejection }
   /** STOP, START or HELP from Kyle's phone: handled as a keyword, never relayed. */
   | { status: "carrier_keyword"; keyword: CarrierKeyword }
-  | { status: "duplicate" };
+  /**
+   * Already logged (a retried webhook). `followUp` resumes a split's
+   * unfinished follow-up; run it after the response.
+   */
+  | { status: "duplicate"; followUp?: () => Promise<void> };
 
 /** Texted to Kyle when his reply is not delivered. Never logged as an alert. */
 export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
@@ -276,7 +282,12 @@ export type AssignUnmatchedTextResult =
       followUp: () => Promise<void>;
     }
   | { status: "not_found" }
-  | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> }
+  | {
+      status: "already_resolved";
+      outcome: Exclude<UnmatchedTextOutcome, "pending">;
+      /** Resumes an earlier assignment's unfinished follow-up; run it after the response. */
+      followUp?: () => Promise<void>;
+    }
   /** The number is saved to another client already. */
   | { status: "number_taken" };
 
@@ -478,39 +489,51 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * Kyle's reply (or the Done notice) on a Text Ticket goes to the client as
-   * a text from the Business number, to whoever last texted about it, but
-   * only while that number is still saved to the Ticket's client: a former
-   * contact, or a number now saved to another client, gets nothing. Texting
-   * off and opt-outs are checked by `sendText`. Returns false when it
-   * wasn't sent, so the caller can email instead; a failed lookup counts
-   * as not sent, never as a reason to skip the email.
+   * a text from the Business number, to whoever last texted about it. The
+   * send is authorized in one database call (`authorizeClientText`): under
+   * the number's lock, the number must still be saved to the Ticket's
+   * client with texting on and not opted out, and the send is recorded. A
+   * reassignment, removal, texting-off or STOP can't slip in between
+   * separate checks. Anything else (a former contact, a number now saved
+   * to another client, a failed lookup or send) returns false, so the
+   * caller emails instead, never skips.
    */
-  async function textReplyToClient(ticket: DeskTicket, body: string): Promise<boolean> {
-    let to: string | null;
-    let contact: TextContact | null = null;
+  async function textReplyToClient(
+    ticket: DeskTicket,
+    body: string,
+    kind: "reply" | "done",
+  ): Promise<boolean> {
+    let authorization: ClientTextAuthorization;
     try {
-      to = await store.findTextNumberForTicket(ticket.id);
-      if (to) contact = await store.findContactByPhone(to);
+      authorization = await store.authorizeClientText({
+        ticketId: ticket.id,
+        organizationId: ticket.organizationId,
+        kind,
+        at: nowIso(),
+      });
     } catch (error) {
-      logFailure(`text recipient lookup failed for ticket #${ticket.number}; emailing`)(error);
+      logFailure(`text authorization failed for ticket #${ticket.number}; emailing`)(error);
       return false;
     }
-    if (!to) {
-      console.warn(`[ticket-desk] no number to text for ticket #${ticket.number}; emailing`);
-      return false;
-    }
-    if (contact?.organizationId !== ticket.organizationId) {
+    if (authorization.status !== "authorized") {
       console.info(
-        `[ticket-desk] last texting number is no longer saved to ticket #${ticket.number}'s client; emailing`,
+        `[ticket-desk] text on ticket #${ticket.number} not authorized (${authorization.status}); emailing`,
       );
       return false;
     }
-    const sent = await sendText({ to, body });
-    if (sent.status === "opted_out") {
-      console.info(`[ticket-desk] client opted out of texts on ticket #${ticket.number}; emailing`);
-      return false;
+    let providerMessageId: string | null = null;
+    try {
+      // The raw gateway: the authorization above checked the opt-out and
+      // texting switch under the number's lock, and re-reading them here,
+      // outside it, is the race it closes.
+      ({ providerMessageId } = await ports.sms.send({ to: authorization.to, body }));
+    } catch (error) {
+      logFailure(`text failed on ticket #${ticket.number}; emailing`)(error);
     }
-    if (sent.status !== "sent") {
+    await store
+      .recordClientTextResult(authorization.outboundId, providerMessageId)
+      .catch(logFailure("client text result record failed"));
+    if (!providerMessageId) {
       console.warn(`[ticket-desk] text not sent on ticket #${ticket.number}; emailing`);
       return false;
     }
@@ -542,16 +565,18 @@ export function createTicketDesk(ports: DeskPorts) {
    * the claim's holder: the claim re-checks the marker right before the
    * remote call and swaps in a token of its own, so a stale read (the
    * sync's, or a reopen's whose reset someone else already did) never
-   * PATCHes Notion after a fresh Done. `alreadyToDo` skips the remote call
-   * when the sync just read To do. Returns whether this call reset it.
+   * PATCHes Notion after a fresh Done. The claim is fenced on the task
+   * revision read with the task (every Done or reset write bumps it) and
+   * on the Ticket not being Done. `alreadyToDo` skips the remote call only
+   * when the sync just read exactly To do. Returns whether this call reset it.
    * Throws on store errors; a Notion failure releases the claim (the
    * marker stays for the next sync or reopen) and rethrows.
    */
   async function resetNotionTask(
-    task: { ticketId: string; taskId: string; resetPending: string | null },
+    task: { ticketId: string; taskId: string; resetPending: string | null; revision: number },
     alreadyToDo = false,
   ): Promise<boolean> {
-    const token = await store.claimNotionTaskReset(task.ticketId, task.resetPending);
+    const token = await store.claimNotionTaskReset(task.ticketId, task.resetPending, task.revision);
     if (!token) return false;
     if (!alreadyToDo) {
       try {
@@ -635,7 +660,7 @@ export function createTicketDesk(ports: DeskPorts) {
   async function deliverKyleReply(ticket: DeskTicket, author: DeskAuthor, body: string) {
     // A Logged ticket is silent: no reply text or email reaches the client.
     if (!messagesClient(ticket.channel)) return;
-    if (ticket.channel === "text" && (await textReplyToClient(ticket, body))) return;
+    if (ticket.channel === "text" && (await textReplyToClient(ticket, body, "reply"))) return;
     await emailClientContacts(ticket, author, body);
   }
 
@@ -664,6 +689,114 @@ export function createTicketDesk(ports: DeskPorts) {
       relayToKyle(ticket, alertText, null, relayTriageFlags(summary)),
       startNotionTask(triaged, summary?.summary ?? null),
     ]);
+  }
+
+  /**
+   * The billing type to triage a Text Ticket with: its client's, found
+   * through the number that last texted about it while that number is
+   * still saved to the Ticket's client. Null on any doubt or failure.
+   */
+  async function textTicketBillingType(ticket: DeskTicket): Promise<BillingType | null> {
+    try {
+      const number = await store.findTextNumberForTicket(ticket.id);
+      const contact = number ? await store.findContactByPhone(number) : null;
+      return contact?.organizationId === ticket.organizationId ? contact.billingType : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A split's reply to the client, once: the step is marked before the
+   * send, so a resumed follow-up never sends it again. Without `reply`
+   * (a resume), Kyle's message is read back. Never throws.
+   */
+  async function deliverFollowUpReply(
+    ticket: DeskTicket,
+    followUp: TicketFollowUp,
+    reply?: { author: DeskAuthor; body: string },
+  ) {
+    try {
+      if (!followUp.replyMessageId || followUp.replyDelivered) return;
+      if (!(await store.markTicketFollowUpStep(ticket.id, "reply_delivered"))) return;
+      let delivery = reply;
+      if (!delivery) {
+        const [message, author] = await Promise.all([
+          store.getMessage(followUp.replyMessageId),
+          store.findAdminAuthor(),
+        ]);
+        if (!message || !author) return;
+        delivery = { author, body: message.body };
+      }
+      await deliverKyleReply(ticket, delivery.author, delivery.body);
+    } catch (error) {
+      logFailure("Relay reply delivery failed")(error);
+    }
+  }
+
+  /**
+   * The rest of a new Ticket's follow-up (`#new` split or assignment), as
+   * the holder of its claim: triage (unless already triaged), Kyle's
+   * confirming alert for a split (marked before it is sent), the Notion
+   * task (at most one per Ticket), the welcome text for an assignment that
+   * saved the number (once per number), then the follow-up is done. Each
+   * step skips what an earlier, interrupted run finished. Never throws: a
+   * failure leaves it undone, for a retry once the claim's lease runs out.
+   */
+  async function finishFollowUp(
+    ticket: DeskTicket,
+    followUp: TicketFollowUp,
+    billingType?: BillingType | null,
+  ) {
+    try {
+      const summary = ticket.aiTriagedAt
+        ? null
+        : await runTriage(
+            ticket,
+            billingType === undefined ? await textTicketBillingType(ticket) : billingType,
+            [],
+          );
+      const triaged = summary
+        ? { ...ticket, priority: summary.appliedPriority, category: summary.appliedCategory }
+        : ticket;
+      const alertKyle = async () => {
+        if (followUp.kind !== "split" || followUp.kyleAlerted) return;
+        const from = followUp.splitFromTicketId
+          ? await store.getTicket(followUp.splitFromTicketId)
+          : null;
+        if (!(await store.markTicketFollowUpStep(ticket.id, "kyle_alerted"))) return;
+        // Confirms the new number to Kyle; plain replies now reach the new Ticket.
+        await relayToKyle(
+          ticket,
+          `Split from #${from?.number ?? "?"}: ${ticket.description}`,
+          null,
+          relayTriageFlags(summary),
+        );
+      };
+      await Promise.all([alertKyle(), startNotionTask(triaged, summary?.summary ?? null)]);
+      if (followUp.welcomePhone) {
+        await desk.welcomeContactNumber(followUp.welcomePhone).catch(logFailure("welcome text failed"));
+      }
+      await store.markTicketFollowUpStep(ticket.id, "done");
+    } catch (error) {
+      logFailure("ticket follow-up failed")(error);
+    }
+  }
+
+  /**
+   * A retry of the request that made a Ticket (`#new`, an assignment)
+   * found it already committed: claim its follow-up if it is unfinished and
+   * nobody holds it, deliver a split's reply if that is still owed, and
+   * return the rest to run after the response. Null when there is nothing
+   * to resume (done, held, or no follow-up).
+   */
+  async function resumeFollowUp(ticketId: string): Promise<(() => Promise<void>) | null> {
+    const followUp = await store.claimTicketFollowUp(ticketId);
+    if (!followUp) return null;
+    const ticket = await store.getTicket(ticketId);
+    if (!ticket) return null;
+    await deliverFollowUpReply(ticket, followUp);
+    return () => finishFollowUp(ticket, followUp);
   }
 
   async function postReply(
@@ -906,25 +1039,19 @@ export function createTicketDesk(ports: DeskPorts) {
       at: nowIso(),
     });
     if (!split) return { status: "rejected", reason: "nothing_to_split", ticketId: from.id };
-    const ticket = await store.getTicket(split.ticketId);
-    if (!ticket) throw new Error("Split Ticket not found after commit.");
-
-    if (split.replyMessageId) {
-      await deliverKyleReply(ticket, author, body).catch(logFailure("Relay reply delivery failed"));
-    }
+    // The split returns its new Ticket: no read after the commit. Its
+    // follow-up is claimed here; if this request dies before finishing it, a
+    // retry of this `#new` resumes it (receiveRelayReply).
+    const { ticket } = split;
+    const followUp = await store.claimTicketFollowUp(ticket.id);
+    if (followUp) await deliverFollowUpReply(ticket, followUp, { author, body });
 
     return {
       status: "split",
       ticket,
       from,
       messageId: split.replyMessageId,
-      followUp: async () => {
-        const contact = await store.findContactByPhone(latest.fromNumber).catch(() => null);
-        const billingType =
-          contact?.organizationId === ticket.organizationId ? contact.billingType : null;
-        // Confirms the new number to Kyle; plain replies now reach the new Ticket.
-        await announceNewTicket(ticket, billingType, [], `Split from #${from.number}: ${latest.body}`);
-      },
+      followUp: followUp ? () => finishFollowUp(ticket, followUp) : async () => {},
     };
   }
 
@@ -1061,9 +1188,23 @@ export function createTicketDesk(ports: DeskPorts) {
   async function notifyClientDone(ticket: DeskTicket) {
     if (!messagesClient(ticket.channel)) return;
     const texted =
-      ticket.channel === "text" && (await textReplyToClient(ticket, doneText(ticket.number)));
+      ticket.channel === "text" && (await textReplyToClient(ticket, doneText(ticket.number), "done"));
     if (texted) return;
     await emailClients({ ...ticket, status: "done" }, { kind: "done" });
+  }
+
+  /**
+   * An Unmatched text that is no longer pending. If it was assigned and
+   * that assignment's follow-up is unfinished (its request died after the
+   * commit), the result carries a follow-up that resumes it.
+   */
+  async function resolvedAlready(
+    unmatched: UnmatchedText,
+  ): Promise<Extract<AssignUnmatchedTextResult, { status: "already_resolved" }>> {
+    const outcome = unmatched.outcome as Exclude<UnmatchedTextOutcome, "pending">;
+    const followUp =
+      outcome === "assigned" && unmatched.ticketId ? await resumeFollowUp(unmatched.ticketId) : null;
+    return followUp ? { status: "already_resolved", outcome, followUp } : { status: "already_resolved", outcome };
   }
 
   async function resolvedOutcome(id: string): Promise<Exclude<UnmatchedTextOutcome, "pending">> {
@@ -1165,6 +1306,16 @@ export function createTicketDesk(ports: DeskPorts) {
           keyword,
         );
         return handled.status === "carrier_keyword" ? handled : { status: "duplicate" };
+      }
+
+      // Already logged: a retried webhook. If it was a `#new` whose
+      // follow-up an earlier attempt didn't finish (it died after the
+      // commit), resume what is left, sending nothing twice.
+      const logged = await store.findRelayReply(input.providerMessageId);
+      if (logged) {
+        const followUp =
+          logged.outcome === "split" && logged.ticketId ? await resumeFollowUp(logged.ticketId) : null;
+        return followUp ? { status: "duplicate", followUp } : { status: "duplicate" };
       }
 
       // Routing only reads, except IGNORE, whose dismissal and log row are
@@ -1277,9 +1428,7 @@ export function createTicketDesk(ports: DeskPorts) {
     async assignUnmatchedText(input: AssignUnmatchedTextInput): Promise<AssignUnmatchedTextResult> {
       const unmatched = await store.getUnmatchedText(input.unmatchedTextId);
       if (!unmatched) return { status: "not_found" };
-      if (unmatched.outcome !== "pending") {
-        return { status: "already_resolved", outcome: unmatched.outcome };
-      }
+      if (unmatched.outcome !== "pending") return resolvedAlready(unmatched);
 
       // Every pending text from the number joins; the oldest opens the Ticket.
       const pending = await store.listPendingUnmatchedTexts(unmatched.fromNumber);
@@ -1294,25 +1443,27 @@ export function createTicketDesk(ports: DeskPorts) {
         titles,
         at: nowIso(),
       });
+      if (assigned.status === "already_resolved") {
+        // Assigned by someone else a moment ago: resume its follow-up if owed.
+        const current = await store.getUnmatchedText(unmatched.id);
+        return current && current.outcome !== "pending"
+          ? resolvedAlready(current)
+          : assigned;
+      }
       if (assigned.status !== "assigned") return assigned;
 
-      const ticket = await store.getTicket(assigned.ticketId);
-      if (!ticket) throw new Error("Assigned Ticket not found after commit.");
-      const phoneE164 = unmatched.fromNumber;
-
+      // The assignment returns its new Ticket: no read after the commit. Its
+      // follow-up (triage, the Notion task, the welcome text if the number
+      // was newly saved) is claimed here; if this request dies before
+      // finishing it, assigning again resumes it.
+      const { ticket } = assigned;
+      const followUp = await store.claimTicketFollowUp(ticket.id);
       return {
         status: "assigned",
         ticket,
-        // After the commit: nothing here can leave a partial assignment.
-        followUp: async () => {
-          const summary = await runTriage(ticket, input.organization.billingType, []);
-          await startNotionTask(ticket, summary?.summary ?? null);
-          if (assigned.savedContact) {
-            await desk
-              .welcomeContactNumber(phoneE164)
-              .catch(logFailure("welcome text failed"));
-          }
-        },
+        followUp: followUp
+          ? () => finishFollowUp(ticket, followUp, input.organization.billingType)
+          : async () => {},
       };
     },
 
@@ -1405,11 +1556,13 @@ export function createTicketDesk(ports: DeskPorts) {
       for (const task of tasks) {
         result.checked += 1;
         try {
-          const notionDone = (await notion.getTaskStatus(task.taskId)) === "Done";
+          const remoteStatus = await notion.getTaskStatus(task.taskId);
+          const notionDone = remoteStatus === "Done";
 
           if (task.resetPending !== null || task.status === "Done") {
-            // Only as the current token's holder (see resetNotionTask).
-            if (await resetNotionTask(task, !notionDone)) result.reopened += 1;
+            // Only as the holder of the revision read (see resetNotionTask).
+            // Any status but exactly To do (Done, Doing, ...) is set back.
+            if (await resetNotionTask(task, remoteStatus === "To do")) result.reopened += 1;
             continue;
           }
 

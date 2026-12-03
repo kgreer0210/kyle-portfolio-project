@@ -28,6 +28,8 @@ revoke all on table public.contact_phone_welcome_texts from anon, authenticated;
 -- and records only the claim. Returns false when the MessageSid was already
 -- claimed (a retried webhook), so a keyword is recorded once, and an
 -- interrupted request leaves nothing behind for the retry to trip over.
+-- It takes the number's lock (the one desk_authorize_client_text takes), so
+-- a STOP lands wholly before or after an outbound text's authorization.
 create or replace function public.desk_record_text_keyword(
   p_provider_message_id text,
   p_from_number text,
@@ -41,6 +43,8 @@ security invoker
 set search_path = ''
 as $$
 begin
+  perform pg_advisory_xact_lock(hashtextextended('unmatched_texts:' || p_from_number, 0));
+
   insert into public.inbound_texts (provider_message_id, from_number, received_at)
   values (p_provider_message_id, p_from_number, p_received_at)
   on conflict (provider_message_id) do nothing;

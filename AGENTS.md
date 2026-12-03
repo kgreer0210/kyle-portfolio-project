@@ -178,18 +178,24 @@ use it for texting.
   to the target database **before** deploying the `/sms` form. Without the
   table every `/sms` submission returns the generic error and stores
   nothing. Kyle applies it; agents never apply migrations to production.
-- Sentry must never see `/sms` form data, a client's texts or numbers, or a
-  shared text. `src/lib/sentryScrub.ts` is wired in `sentry.server.config.ts`
-  (httpIntegration `ignoreRequestBody`, `beforeSend`, `beforeSendSpan`) and
-  `sentry.edge.config.ts` (`beforeSend`, `beforeSendSpan`). For the
-  sensitive routes (`/api/sms-consent`, the `/sms` page, `/api/twilio/sms`,
-  `/api/share-target`, the quick-add page `/admin/tickets/new`, and
-  `/api/admin/tickets/logged` with `/suggest`) the request body is never
-  read, and error events and spans lose the body, cookies, headers, query
-  (also in span names and descriptions), and client IP. On every route the
-  value of any `kygr_share_*` handoff cookie is blanked wherever it appears.
-  Add a route to `SENSITIVE_PATHS` when it receives a client's text, number
-  or consent data. Keep those hooks if you change the Sentry configs. The
+- Sentry must never see a phone number, a cookie, a shared text, a request
+  body, a query string, a header or an IP, in any event type on any route.
+  One central scrubber, `src/lib/sentryScrub.ts`, is spread into
+  `sentry.server.config.ts`, `sentry.edge.config.ts` and
+  `src/instrumentation-client.ts` (`sentryPrivacyOptions` plus
+  `sentryPrivacyIntegration()`); never patch a single route instead. It is
+  default-deny: `dataCollection` turns off all request, user and query
+  collection (the browser also sends `infer_ip: never`), the server's
+  httpIntegration never reads a request body (`ignoreAllRequestBodies`),
+  and `beforeSend`, `beforeSendSpan`, `beforeBreadcrumb` and a dynamic
+  sampling context hook drop request data, user data and query strings
+  (including `contexts.nextjs.request_path`), and redact E.164/US phone
+  numbers and `kygr_share_*` values anywhere else in the event.
+  `traceLifecycle` is pinned to `stream` (SDK 11.21's default): every span,
+  the transaction's root included, goes through `beforeSendSpan`, and
+  `beforeSendTransaction` is ignored, so don't rely on it. Keep these
+  options if you change the Sentry configs; `src/lib/__tests__/sentryScrub.test.ts`
+  runs SDK-shaped error, transaction and span events through them. The
   `/api/sms-consent` route
   catches everything it throws and logs only the error name, so nothing
   reaches `onRequestError` with submitted data in its message.
@@ -392,8 +398,18 @@ Kyle's text back to the Business number is a Relay reply:
   moves it again; only texts that join afterwards can be split. Both
   Tickets get an internal note, and it replies there if text follows. The
   split, Kyle's reply on the new Ticket and the reply's log row commit
-  together (`desk_split_text`), so it happens once. The new Ticket is triaged after the response, then Kyle's
-  alert with its number and triage flags goes out, then its Notion task.
+  together (`desk_split_text`), so it happens once. The function returns
+  the new Ticket row (never read it back after the commit) and records a
+  `ticket_follow_ups` row. The new Ticket is triaged after the response,
+  then Kyle's alert with its number and triage flags goes out, then its
+  Notion task.
+- Follow-ups (`ticket_follow_ups`, kind `split` or `assignment`): the steps
+  after a `#new` or an Unmatched assignment commits (delivering Kyle's
+  reply, triage, the split alert, the Notion task, the welcome text) are
+  claimed with `desk_claim_ticket_follow_up` (a 10-minute lease) and each
+  step is marked before it runs, so nothing is ever sent twice. A retry
+  that finds the committed `#new` or assignment resumes the unfinished
+  steps instead of doing nothing.
 - It is accepted only if it answers an alert from the last 7 days (for `#12`,
   an alert about Ticket 12). This guards against caller-ID spoofing. Never
   log or treat any other text as an alert.
@@ -478,6 +494,17 @@ Email replies and the admin Ticket page remain as backup reply paths.
   replies, Done notices, the welcome text, and any future text. Every desk
   text goes through `sendText` (or the guarded gateway inside
   `createTicketDesk`); never call the raw SMS gateway from new desk code.
+  The one exception is a text to a Ticket's client (Kyle's reply, the Done
+  notice), sent by `textReplyToClient`: it is authorized first by
+  `desk_authorize_client_text`, which under the per-number advisory lock
+  and the number's row lock checks the number is still that client's,
+  texting is on and it isn't opted out, and records the send in
+  `outbound_client_texts`; the result is recorded after. Anything but
+  `authorized` (or an error) emails the client instead.
+  `replace_contact_phones` takes the per-number lock for every number it
+  saves or removes (sorted, before the per-client lock), and
+  `desk_record_text_keyword` takes it too, so a move, removal, texting-off
+  or STOP lands wholly before or after an authorization.
 - Client setup: saving a new contact number with texting on, or turning
   texting on for a saved one (client creation or the client record), sends
   `WELCOME_TEXT` after the response, once per number
@@ -581,14 +608,18 @@ finishes the Ticket (Kyle may have closed it in the admin with the task
 already Done in Notion): it sets the task back to To do instead. The
 reopen's follow-up does the same reset. Both must claim it right before
 calling Notion (`desk_claim_notion_task_reset`): the claim applies only if
-the marker still holds the value they read and no live claim exists, swaps
+the marker still holds the value they read, the task's `task_revision`
+(bumped by a trigger on every change to its status or marker) is still the
+one they read, the Ticket isn't Done, and no live claim exists, swaps
 in a token of its own and stamps `reset_claimed_at`. Only the token's
 holder calls Notion, then clears the marker only if it still holds that
 token (a newer reopen's marker survives). So a stale read, the poll's or
 the follow-up's, never sets a task back to To do after a fresh Done. If
 Notion fails, the holder releases the claim and the marker stays for the
 next sync or reopen; a claim older than 10 minutes (longer than any
-request) belongs to a request that died and can be taken over. The schedule is
+request) belongs to a request that died and can be taken over. The sync
+skips the reset's Notion update only when the task's status is exactly
+"To do". The schedule is
 daily because Vercel Hobby only allows daily crons; on Pro, change it to e.g.
 `*/15 * * * *`. A portal, email or admin reply is one transaction
 (`desk_post_ticket_reply`: the message, last activity, and the reopen
@@ -639,7 +670,8 @@ grants on every project.
 `supabase/tests/run-ticket-desk-tests.sh` (Docker; `sg docker -c '...'` if
 needed) applies every migration in order to a throwaway Supabase Postgres
 and runs `sms_consents.test.sql` and `ticket_desk.test.sql` (the desk's
-transactional functions and grants). Run it after changing a migration.
+transactional functions and grants, plus two-connection races through
+`dblink`, such as a number moved while a client text is authorized). Run it after changing a migration.
 Never point it at a real project.
 
 `retell_calls` is deliberately retained (#163): the Retell voice agent is
