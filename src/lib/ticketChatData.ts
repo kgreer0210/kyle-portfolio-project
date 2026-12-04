@@ -82,7 +82,7 @@ export async function loadTicketChat(
       ? supabase
           .from("text_conversation_messages")
           .select(
-            "id, ticket_message_id, direction, body, created_at, delivery_status, delivery_error_code, retry_of_id",
+            "id, ticket_message_id, direction, body, created_at, delivery_status, delivery_error_code, send_finished_at, retry_of_id",
           )
           .eq("ticket_id", ticket.id)
           .order("created_at", { ascending: true })
@@ -152,6 +152,7 @@ export async function loadTicketChat(
     created_at: string;
     delivery_status: ConversationDeliveryStatus | null;
     delivery_error_code: string | null;
+    send_finished_at: string | null;
     retry_of_id: string | null;
   }>;
   const retried = new Set(textRows.flatMap((row) => (row.retry_of_id ? [row.retry_of_id] : [])));
@@ -163,6 +164,7 @@ export async function loadTicketChat(
     createdAt: row.created_at,
     deliveryStatus: row.delivery_status,
     deliveryErrorCode: row.delivery_error_code,
+    sendFinishedAt: row.send_finished_at ?? null,
     retried: retried.has(row.id),
   }));
 

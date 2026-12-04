@@ -93,6 +93,7 @@ function source(overrides: Partial<TicketChatSource> = {}): TicketChatSource {
         createdAt: "2026-12-04T15:01:00.000Z",
         deliveryStatus: "undelivered",
         deliveryErrorCode: "30003",
+        sendFinishedAt: "2026-12-04T15:05:01.000Z",
         retried: true,
       },
       {
@@ -104,6 +105,7 @@ function source(overrides: Partial<TicketChatSource> = {}): TicketChatSource {
         createdAt: "2026-12-04T15:05:00.000Z",
         deliveryStatus: "sent",
         deliveryErrorCode: null,
+        sendFinishedAt: "2026-12-04T15:05:01.000Z",
         retried: false,
       },
     ],
@@ -191,6 +193,25 @@ describe("ticketChatTimeline for the admin", () => {
       { audience: "admin", now },
     ).find((item) => item.id === "msg-reply");
     expect(emailed).toMatchObject({ channel: "email", delivery: { state: "email_fallback" } });
+  });
+
+  it("shows a texted reply still going out (no status, claimed seconds ago) as Sending", () => {
+    const sending = ticketChatTimeline(
+      source({
+        texts: [
+          {
+            ...source().texts![0],
+            createdAt: "2026-12-04T19:59:40.000Z",
+            deliveryStatus: null,
+            deliveryErrorCode: null,
+            sendFinishedAt: null,
+            retried: false,
+          },
+        ],
+      }),
+      { audience: "admin", now },
+    ).find((item) => item.id === "msg-reply");
+    expect(sending).toMatchObject({ channel: "text", delivery: { state: "sending" } });
   });
 
   it("labels an old text reply with no record as a Text with no status", () => {

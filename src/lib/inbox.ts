@@ -39,6 +39,8 @@ export interface InboxText {
   deliveryStatus: ConversationDeliveryStatus | null;
   /** Twilio's error code on a failed or undelivered text. */
   deliveryErrorCode: string | null;
+  /** Outbound: when its send's outcome was recorded; null while it is going out (or its request died). */
+  sendFinishedAt: string | null;
   /** Outbound: Try again was already used on it. */
   retried: boolean;
 }
@@ -273,7 +275,7 @@ export async function loadInboxConversation(
     supabase
       .from("text_conversation_messages")
       .select(
-        "id, direction, body, from_number, created_at, pending_state, pending_group_id, ticket_id, tickets(number), delivery_status, delivery_error_code, retry_of_id",
+        "id, direction, body, from_number, created_at, pending_state, pending_group_id, ticket_id, tickets(number), delivery_status, delivery_error_code, send_finished_at, retry_of_id",
       )
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false })
@@ -335,6 +337,7 @@ export async function loadInboxConversation(
     tickets: { number: number } | Array<{ number: number }> | null;
     delivery_status: ConversationDeliveryStatus | null;
     delivery_error_code: string | null;
+    send_finished_at: string | null;
     retry_of_id: string | null;
   }>;
   // Texts already retried. A retry is always newer than its text, so it is
@@ -355,6 +358,7 @@ export async function loadInboxConversation(
         ticket: row.ticket_id && ticket ? { id: row.ticket_id, number: ticket.number } : null,
         deliveryStatus: row.delivery_status,
         deliveryErrorCode: row.delivery_error_code,
+        sendFinishedAt: row.send_finished_at ?? null,
         retried: retried.has(row.id),
       };
     })

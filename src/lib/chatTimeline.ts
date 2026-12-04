@@ -74,16 +74,22 @@ const deliveryErrorLabels: Record<string, string> = {
   "30008": "Unknown carrier error",
 };
 
+/** How long an unfinished claim reads as Sending (`desk_claim_send_state`'s in-flight window). */
+const SEND_IN_FLIGHT_MS = 60_000;
+
 /**
  * An outbound conversation text's delivery state for its bubble (admin
  * only; never put it in a client-mode timeline). Twilio's queued, accepted
  * and sending read as Sending; failed and undelivered as Not delivered,
  * with Try again until it has been retried. An outbound text with no
- * status (its send timed out, or its request died before recording what
- * happened) reads Status unknown, never as a plain sent bubble.
+ * status reads Sending while its send is under way (not finished, claimed
+ * under 60 seconds ago, as the desk counts a claim in flight), and Status
+ * unknown after (its send timed out, or its request died before recording
+ * what happened), never as a plain sent bubble.
  */
 export function textChatDelivery(
-  text: Pick<InboxText, "deliveryStatus" | "deliveryErrorCode" | "retried">,
+  text: Pick<InboxText, "deliveryStatus" | "deliveryErrorCode" | "retried" | "createdAt" | "sendFinishedAt">,
+  now: Date,
 ): ChatDelivery | null {
   switch (text.deliveryStatus) {
     case "queued":
@@ -106,7 +112,9 @@ export function textChatDelivery(
     case "email_fallback":
       return { state: "email_fallback" };
     case null:
-      return { state: "unknown" };
+      return text.sendFinishedAt === null && now.getTime() - Date.parse(text.createdAt) < SEND_IN_FLIGHT_MS
+        ? { state: "sending" }
+        : { state: "unknown" };
   }
 }
 
@@ -135,6 +143,6 @@ export function inboxChatTimeline(conversation: InboxConversation, now: Date): C
         }
       : null,
     pending: text.pendingState === "pending",
-    delivery: text.direction === "out" ? textChatDelivery(text) : null,
+    delivery: text.direction === "out" ? textChatDelivery(text, now) : null,
   }));
 }

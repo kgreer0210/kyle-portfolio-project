@@ -49,6 +49,8 @@ export interface TicketChatTextRow {
   createdAt: string;
   deliveryStatus: ConversationDeliveryStatus | null;
   deliveryErrorCode: string | null;
+  /** When its send's outcome was recorded; null while it is going out (or its request died). */
+  sendFinishedAt: string | null;
   /** Try again was already used on it. */
   retried: boolean;
 }
@@ -166,7 +168,7 @@ export function ticketChatTimeline(
     }
 
     const text = textByMessage.get(message.id);
-    const delivery = text ? textChatDelivery(text) : null;
+    const delivery = text ? textChatDelivery(text, options.now) : null;
     let channel: ChatChannel;
     if (text) channel = text.deliveryStatus === "email_fallback" ? "email" : "text";
     else channel = message.channel === "portal" ? ticket.channel : message.channel;
@@ -190,7 +192,7 @@ export function ticketChatTimeline(
       channel: text.deliveryStatus === "email_fallback" ? "email" : "text",
       body: text.body,
       attachments: [],
-      delivery: textChatDelivery(text),
+      delivery: textChatDelivery(text, options.now),
     });
   }
 

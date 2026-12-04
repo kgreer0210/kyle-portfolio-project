@@ -77,6 +77,7 @@ const source: TicketChatSource = {
       createdAt: "2026-12-04T15:01:00.000Z",
       deliveryStatus: "undelivered",
       deliveryErrorCode: "30003",
+      sendFinishedAt: "2026-12-04T15:01:01.000Z",
       retried: false,
     },
     {
@@ -87,6 +88,7 @@ const source: TicketChatSource = {
       createdAt: "2026-12-04T15:05:00.000Z",
       deliveryStatus: "sent",
       deliveryErrorCode: null,
+      sendFinishedAt: "2026-12-04T15:05:01.000Z",
       retried: false,
     },
   ],

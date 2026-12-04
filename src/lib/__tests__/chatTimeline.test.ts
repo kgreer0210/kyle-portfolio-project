@@ -54,6 +54,7 @@ describe("inboxChatTimeline", () => {
         ticket: { id: "ticket-12", number: 12 },
         deliveryStatus: null,
         deliveryErrorCode: null,
+        sendFinishedAt: null,
         retried: false,
       },
       {
@@ -68,6 +69,7 @@ describe("inboxChatTimeline", () => {
         ticket: null,
         deliveryStatus: "delivered",
         deliveryErrorCode: null,
+        sendFinishedAt: null,
         retried: false,
       },
       {
@@ -82,6 +84,7 @@ describe("inboxChatTimeline", () => {
         ticket: null,
         deliveryStatus: null,
         deliveryErrorCode: null,
+        sendFinishedAt: null,
         retried: false,
       },
     ],
@@ -124,41 +127,59 @@ describe("textChatDelivery", () => {
     deliveryStatus,
     deliveryErrorCode: null,
     retried: false,
+    // Claimed and finished well before `now`.
+    createdAt: "2026-12-04T10:00:00.000Z",
+    sendFinishedAt: "2026-12-04T10:00:01.000Z",
     ...extra,
   });
 
   it("shows Twilio's progress as Sending, Sent and Delivered", () => {
     for (const status of ["queued", "accepted", "sending"] as const) {
-      expect(textChatDelivery(text(status))).toEqual({ state: "sending" });
+      expect(textChatDelivery(text(status), now)).toEqual({ state: "sending" });
     }
-    expect(textChatDelivery(text("sent"))).toEqual({ state: "sent" });
-    expect(textChatDelivery(text("delivered"))).toEqual({ state: "delivered" });
+    expect(textChatDelivery(text("sent"), now)).toEqual({ state: "sent" });
+    expect(textChatDelivery(text("delivered"), now)).toEqual({ state: "delivered" });
   });
 
   it("shows a failed or undelivered text as Not delivered, with why and Try again", () => {
-    expect(textChatDelivery(text("undelivered", { deliveryErrorCode: "30003" }))).toEqual({
+    expect(textChatDelivery(text("undelivered", { deliveryErrorCode: "30003" }), now)).toEqual({
       state: "not_delivered",
       detail: "Unreachable phone",
       retryable: true,
     });
-    expect(textChatDelivery(text("failed", { deliveryErrorCode: "12345" }))).toEqual({
+    expect(textChatDelivery(text("failed", { deliveryErrorCode: "12345" }), now)).toEqual({
       state: "not_delivered",
       detail: "Twilio error 12345",
       retryable: true,
     });
-    expect(textChatDelivery(text("failed"))).toEqual({ state: "not_delivered", detail: null, retryable: true });
+    expect(textChatDelivery(text("failed"), now)).toEqual({ state: "not_delivered", detail: null, retryable: true });
   });
 
   it("says Status unknown for a text with no status (its outcome was lost), never a plain bubble", () => {
-    expect(textChatDelivery(text(null))).toEqual({ state: "unknown" });
+    expect(textChatDelivery(text(null), now)).toEqual({ state: "unknown" });
+  });
+
+  it("says Sending for a text with no status whose send is still under way (claimed under 60 seconds ago)", () => {
+    const at = (secondsAgo: number) => new Date(now.getTime() - secondsAgo * 1000).toISOString();
+    expect(textChatDelivery(text(null, { createdAt: at(30), sendFinishedAt: null }), now)).toEqual({
+      state: "sending",
+    });
+    // Its request died: still unfinished a minute on.
+    expect(textChatDelivery(text(null, { createdAt: at(90), sendFinishedAt: null }), now)).toEqual({
+      state: "unknown",
+    });
+    // Finished with no status: the send timed out.
+    expect(textChatDelivery(text(null, { createdAt: at(30), sendFinishedAt: at(5) }), now)).toEqual({
+      state: "unknown",
+    });
   });
 
   it("offers Try again once: not on a text already retried", () => {
-    expect(textChatDelivery(text("failed", { retried: true }))).toMatchObject({ retryable: false });
+    expect(textChatDelivery(text("failed", { retried: true }), now)).toMatchObject({ retryable: false });
   });
 
   it("shows a Ticket reply emailed instead", () => {
-    expect(textChatDelivery(text("email_fallback"))).toEqual({ state: "email_fallback" });
+    expect(textChatDelivery(text("email_fallback"), now)).toEqual({ state: "email_fallback" });
   });
 });
 
@@ -185,6 +206,7 @@ describe("inboxChatTimeline: a Ticket reply sent by email instead", () => {
             ticket: { id: "ticket-12", number: 12 },
             deliveryStatus: "email_fallback",
             deliveryErrorCode: null,
+            sendFinishedAt: "2026-12-04T15:00:01.000Z",
             retried: false,
           },
         ],
