@@ -11,6 +11,7 @@ vi.mock("next/navigation", () => ({
   notFound: () => {
     throw new Error("NEXT_NOT_FOUND");
   },
+  useRouter: () => ({ refresh: () => {} }),
 }));
 
 /** A Supabase read: every filter returns itself; awaiting it answers the table's rows. */
@@ -88,65 +89,73 @@ describe("/admin/inbox/[organizationId]", () => {
     await expect(ConversationPage({ params })).rejects.toThrow("NEXT_REDIRECT");
   });
 
-  it("shows the client's texts oldest first, marking pending ones and linking joined ones to their Ticket", async () => {
+  const texts = [
+    {
+      id: "cm-2",
+      direction: "in",
+      body: "got it, thanks",
+      from_number: "+14785550101",
+      created_at: "2026-12-04T11:00:00Z",
+      pending_state: "pending",
+      pending_group_id: "group-1",
+      ticket_id: null,
+      tickets: null,
+    },
+    {
+      id: "cm-1",
+      direction: "in",
+      body: "the footer link is wrong",
+      from_number: "+14785550101",
+      created_at: "2026-12-04T10:00:00Z",
+      pending_state: null,
+      pending_group_id: null,
+      ticket_id: "ticket-12",
+      tickets: { number: 12 },
+    },
+  ];
+
+  it("shows the client's texts as a chat, oldest first, marking pending ones and linking joined ones to their Ticket", async () => {
     tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
-    tables.rows.text_conversation_messages = [
-      {
-        id: "cm-2",
-        direction: "in",
-        body: "got it, thanks",
-        from_number: "+14785550101",
-        created_at: "2026-12-04T11:00:00Z",
-        pending_state: "pending",
-        ticket_id: null,
-        tickets: null,
-      },
-      {
-        id: "cm-1",
-        direction: "in",
-        body: "the footer link is wrong",
-        from_number: "+14785550101",
-        created_at: "2026-12-04T10:00:00Z",
-        pending_state: null,
-        ticket_id: "ticket-12",
-        tickets: { number: 12 },
-      },
-    ];
+    tables.rows.text_conversation_messages = texts;
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
 
     const page = html(await ConversationPage({ params }));
 
     expect(page.querySelector("h2")?.textContent).toContain("Acme");
-    const texts = [...page.querySelectorAll("li")];
-    expect(texts.map((text) => text.querySelector("p[data-part='text-body']")?.textContent)).toEqual([
+    const bubbles = [...page.querySelectorAll("[data-chat-item]")];
+    expect(bubbles.map((bubble) => bubble.querySelector(".chat-bubble-body")?.textContent)).toEqual([
       "the footer link is wrong",
       "got it, thanks",
     ]);
-    expect(texts[0].querySelector("a")?.getAttribute("href")).toBe("/admin/tickets/ticket-12");
-    expect(texts[0].querySelector("a")?.textContent).toBe("#12");
-    expect(texts[1].textContent).toContain("Pending");
-    expect(texts[0].textContent).not.toContain("Pending");
-    expect(texts[0].textContent).toContain("+14785550101");
+    expect(bubbles.map((bubble) => bubble.getAttribute("data-side"))).toEqual(["start", "start"]);
+    expect(bubbles[0].querySelector("a")?.getAttribute("href")).toBe("/admin/tickets/ticket-12");
+    expect(bubbles[0].querySelector("a")?.textContent).toBe("#12");
+    expect(bubbles[1].getAttribute("data-pending")).toBe("true");
+    expect(bubbles[0].getAttribute("data-pending")).toBeNull();
+    expect(bubbles[0].textContent).toContain("Jane Doe");
+    expect(page.textContent).toContain("1 pending text");
+    expect(page.textContent).toContain("No reply needed");
   });
 
-  it("wraps long words inside a text, so nothing scrolls sideways on a phone", async () => {
+  it("names the number a reply goes to: the one that last texted", async () => {
     tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
-    tables.rows.text_conversation_messages = [
-      {
-        id: "cm-1",
-        direction: "in",
-        body: "x".repeat(300),
-        from_number: "+14785550101",
-        created_at: "2026-12-04T10:00:00Z",
-        pending_state: "pending",
-        ticket_id: null,
-        tickets: null,
-      },
-    ];
+    tables.rows.text_conversation_messages = texts;
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
 
     const page = html(await ConversationPage({ params }));
 
-    expect(page.querySelector("p[data-part='text-body']")?.className).toContain("[overflow-wrap:anywhere]");
-    expect(page.querySelector("li")?.className).toContain("min-w-0");
+    expect(page.querySelector("button[type='submit']")?.textContent).toBe("Text (478) …-0101");
+  });
+
+  it("says there's nobody to text when that number is no longer saved to the client", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = texts;
+    tables.rows.contact_phone_numbers = [];
+
+    const page = html(await ConversationPage({ params }));
+
+    expect(page.textContent).toContain("Nobody to text");
+    expect(page.querySelector("textarea")?.hasAttribute("disabled")).toBe(true);
   });
 
   it("is not found for an unknown client", async () => {

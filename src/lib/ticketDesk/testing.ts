@@ -171,6 +171,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const conversationMessages: ConversationMessage[] = [];
   let conversationSeq = 0;
   let pendingGroupSeq = 0;
+  // Quick replies by request ID (text_conversation_messages.request_id).
+  const replyRequests = new Map<string, string>();
   let ticketSeq = 0;
   let unmatchedSeq = 0;
   let messageSeq = 0;
@@ -698,6 +700,73 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async saveTicketFollowUpTriage(ticketId, triage) {
       const entry = followUps.get(ticketId);
       if (entry) entry.triage = { ...triage, flags: [...triage.flags] };
+    },
+
+    async startConversationReply({ organizationId, requestId, body, authorId, at }) {
+      // One transaction, like desk_start_conversation_reply.
+      const claimedId = replyRequests.get(requestId);
+      const claimed = conversationMessages.find((entry) => entry.id === claimedId);
+      if (claimed) {
+        return {
+          status: "duplicate" as const,
+          conversationMessageId: claimed.id,
+          to: claimed.toNumber,
+          providerMessageId: claimed.providerMessageId,
+        };
+      }
+      const latest = conversationMessages
+        .filter((entry) => entry.organizationId === organizationId && entry.direction === "in")
+        .at(-1);
+      const to = latest?.fromNumber;
+      if (!latest || !to || !numberSavedTo(to, organizationId)) return { status: "no_number" as const };
+      if (optedOutNow(to)) return { status: "opted_out" as const, to };
+      if (contactPhones.some((entry) => entry.phoneE164 === to && entry.textingEnabled === false)) {
+        return { status: "texting_off" as const, to };
+      }
+      const saved = insertConversationMessage({
+        organizationId,
+        direction: "out",
+        body,
+        fromNumber: latest.toNumber,
+        toNumber: to,
+        authorId,
+        createdAt: at,
+      });
+      replyRequests.set(requestId, saved.id);
+      return { status: "claimed" as const, conversationMessageId: saved.id, to };
+    },
+
+    async finishConversationReply({ conversationMessageId, outcome, providerMessageId, at }) {
+      const index = conversationMessages.findIndex((entry) => entry.id === conversationMessageId);
+      if (index < 0) return;
+      const reply = conversationMessages[index];
+      if (outcome === "not_sent") {
+        conversationMessages.splice(index, 1);
+        for (const [requestId, id] of replyRequests) if (id === reply.id) replyRequests.delete(requestId);
+        return;
+      }
+      if (providerMessageId) {
+        Object.assign(reply, { providerMessageId, deliveryStatus: "queued", deliveryStatusAt: at });
+      }
+      for (const entry of conversationMessages) {
+        if (
+          entry.organizationId === reply.organizationId &&
+          entry.pendingState === "pending" &&
+          entry.createdAt <= reply.createdAt
+        ) {
+          entry.pendingState = "answered";
+        }
+      }
+    },
+
+    async archivePendingGroup({ organizationId, pendingGroupId }) {
+      const group = conversationMessages.filter(
+        (entry) => entry.organizationId === organizationId && entry.pendingGroupId === pendingGroupId,
+      );
+      if (group.length === 0) return "not_found" as const;
+      const pending = group.filter((entry) => entry.pendingState === "pending");
+      for (const entry of pending) entry.pendingState = "archived";
+      return pending.length > 0 ? ("archived" as const) : ("already_handled" as const);
     },
 
     async listUnfinishedTicketFollowUps() {

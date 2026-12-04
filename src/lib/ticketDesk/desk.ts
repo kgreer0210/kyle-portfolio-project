@@ -314,6 +314,45 @@ export interface NotionSyncResult {
   errors: number;
 }
 
+export interface ConversationReplyInput {
+  organizationId: string;
+  author: DeskAuthor;
+  body: string;
+  /** Made once per draft by the reply box, so a double-submit sends once. */
+  requestId: string;
+}
+
+/** Why a quick reply wasn't sent. There is no email fallback. */
+export type ConversationReplyNotSentReason =
+  | "no_number"
+  | "opted_out"
+  | "texting_off"
+  | "gateway_off"
+  | "failed";
+
+export type ConversationReplyResult =
+  /** `uncertain`: the gateway timed out, so it may have gone out; it is kept as sent. */
+  | { status: "sent"; conversationMessageId: string; to: string; uncertain?: true }
+  /** The same request again (a double-submit): nothing new was sent. */
+  | { status: "duplicate"; conversationMessageId: string }
+  | { status: "not_sent"; reason: ConversationReplyNotSentReason };
+
+/** What Kyle reads when a quick reply couldn't go out (first person: Kyle). */
+export const conversationReplyNotSentReasons: Record<ConversationReplyNotSentReason, string> = {
+  no_number:
+    "Not sent: the number that last texted me isn't saved to this client anymore.",
+  opted_out: "Not sent: this number texted STOP. I can text it again only after they text START.",
+  texting_off: "Not sent: texting is turned off for this number in Client setup.",
+  gateway_off: "Not sent: texting isn't switched on for the site yet, so nothing went out.",
+  failed: "Not sent: Twilio refused the text. Try again in a moment, or reach them another way.",
+};
+
+export type DismissPendingTextsResult =
+  | { status: "archived" }
+  /** Nothing left pending in the group: already archived, answered or converted. */
+  | { status: "already_handled" }
+  | { status: "not_found" };
+
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
 /**
@@ -1454,6 +1493,77 @@ export function createTicketDesk(ports: DeskPorts) {
         return { status: "already_resolved", outcome: await resolvedOutcome(unmatchedTextId) };
       }
       return { status: "ignored" };
+    },
+
+    /**
+     * Kyle's quick reply in a client's text conversation (the Inbox): an SMS
+     * from the Business number to the number that last texted, with no
+     * Ticket. It must still be saved to the client with texting on and not
+     * opted out; there is no email fallback, so anything else is `not_sent`
+     * with its reason. A sent reply is saved with its MessageSid and marks
+     * the client's Pending texts answered. A repeated `requestId` (a
+     * double-submit) sends nothing new.
+     */
+    async replyInConversation(input: ConversationReplyInput): Promise<ConversationReplyResult> {
+      const at = nowIso();
+      const claim = await store.startConversationReply({
+        organizationId: input.organizationId,
+        requestId: input.requestId,
+        body: input.body,
+        authorId: input.author.id,
+        at,
+      });
+      switch (claim.status) {
+        case "duplicate":
+          return { status: "duplicate", conversationMessageId: claim.conversationMessageId };
+        case "no_number":
+        case "opted_out":
+        case "texting_off":
+          return { status: "not_sent", reason: claim.status };
+        case "claimed":
+          break;
+      }
+
+      const finish = (outcome: "sent" | "uncertain" | "not_sent", providerMessageId: string | null) =>
+        store.finishConversationReply({
+          conversationMessageId: claim.conversationMessageId,
+          outcome,
+          providerMessageId,
+          at: nowIso(),
+        });
+
+      let sent: Awaited<ReturnType<typeof sms.send>>;
+      try {
+        sent = await sms.send({ to: claim.to, body: input.body });
+      } catch (error) {
+        logFailure("quick reply text failed")(error);
+        if (providerOutcomeUncertain(error)) {
+          await finish("uncertain", null);
+          return {
+            status: "sent",
+            conversationMessageId: claim.conversationMessageId,
+            to: claim.to,
+            uncertain: true,
+          };
+        }
+        await finish("not_sent", null);
+        return { status: "not_sent", reason: "failed" };
+      }
+      if (!sent.providerMessageId) {
+        await finish("not_sent", null);
+        const reason = sent.optedOut ? "opted_out" : sent.textingOff ? "texting_off" : "gateway_off";
+        return { status: "not_sent", reason };
+      }
+      await finish("sent", sent.providerMessageId);
+      return { status: "sent", conversationMessageId: claim.conversationMessageId, to: claim.to };
+    },
+
+    /** No reply needed: archive a client's pending group silently. Safe to repeat. */
+    async dismissPendingTexts(input: {
+      organizationId: string;
+      pendingGroupId: string;
+    }): Promise<DismissPendingTextsResult> {
+      return { status: await store.archivePendingGroup(input) };
     },
 
     /** Kyle replied (admin screen or email), publicly or as an internal note. */

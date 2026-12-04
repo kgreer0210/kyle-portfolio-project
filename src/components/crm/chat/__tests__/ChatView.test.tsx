@@ -1,0 +1,271 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import ChatView from "../ChatView";
+import ChatComposer from "../ChatComposer";
+import type { ChatTimelineItem } from "../types";
+
+const day1 = { dayKey: "2026-12-03", dayLabel: "Yesterday" };
+const day2 = { dayKey: "2026-12-04", dayLabel: "Today" };
+
+const timeline: ChatTimelineItem[] = [
+  {
+    id: "m1",
+    kind: "client_message",
+    channel: "text",
+    body: "is the site down?",
+    at: "2026-12-03T15:00:00.000Z",
+    timeLabel: "10:00 AM",
+    ...day1,
+    authorLabel: "Jane Doe",
+    attachments: [],
+    ticket: { id: "t-12", number: 12, href: "/admin/tickets/t-12" },
+  },
+  {
+    id: "m2",
+    kind: "kyle_message",
+    channel: "text",
+    body: "Looking now",
+    at: "2026-12-03T15:05:00.000Z",
+    timeLabel: "10:05 AM",
+    ...day1,
+    attachments: [],
+  },
+  {
+    id: "m3",
+    kind: "client_message",
+    channel: "portal",
+    body: "Here's the logo",
+    at: "2026-12-04T14:00:00.000Z",
+    timeLabel: "9:00 AM",
+    ...day2,
+    attachments: [{ id: "a1", fileName: "logo.png", sizeLabel: "12 KB", href: "https://files.test/logo.png" }],
+  },
+  {
+    id: "m4",
+    kind: "client_message",
+    channel: "text",
+    body: "thanks!",
+    at: "2026-12-04T15:00:00.000Z",
+    timeLabel: "10:00 AM",
+    ...day2,
+    attachments: [],
+    pending: true,
+  },
+];
+
+afterEach(() => {
+  cleanup();
+});
+
+function bubble(text: string) {
+  return screen.getByText(text).closest("[data-chat-item]") as HTMLElement;
+}
+
+describe("ChatView in admin mode", () => {
+  it("puts client messages on the left and mine on the right, each with its time", () => {
+    render(<ChatView mode="admin" items={timeline} />);
+
+    expect(bubble("is the site down?")).toHaveAttribute("data-side", "start");
+    expect(bubble("Looking now")).toHaveAttribute("data-side", "end");
+    expect(within(bubble("is the site down?")).getByText("10:00 AM")).toBeInTheDocument();
+    expect(within(bubble("Looking now")).getByText("10:05 AM")).toBeInTheDocument();
+  });
+
+  it("separates days, oldest first, newest at the bottom", () => {
+    render(<ChatView mode="admin" items={timeline} />);
+
+    const log = screen.getByRole("log");
+    const order = Array.from(log.querySelectorAll("[data-chat-day], [data-chat-item]")).map(
+      (node) => node.getAttribute("data-chat-day") ?? node.getAttribute("data-chat-item"),
+    );
+    expect(order).toEqual(["Yesterday", "m1", "m2", "Today", "m3", "m4"]);
+  });
+
+  it("labels each message's channel", () => {
+    render(<ChatView mode="admin" items={timeline} />);
+
+    expect(within(bubble("is the site down?")).getByText("Text")).toBeInTheDocument();
+    expect(within(bubble("Here's the logo")).getByText("Portal")).toBeInTheDocument();
+  });
+
+  it("links a text that belongs to a Ticket with a #12 chip", () => {
+    render(<ChatView mode="admin" items={timeline} />);
+
+    const chip = within(bubble("is the site down?")).getByRole("link", { name: "#12" });
+    expect(chip).toHaveAttribute("href", "/admin/tickets/t-12");
+  });
+
+  it("still shows attachments", () => {
+    render(<ChatView mode="admin" items={timeline} />);
+
+    expect(within(bubble("Here's the logo")).getByRole("link", { name: /logo\.png/ })).toHaveAttribute(
+      "href",
+      "https://files.test/logo.png",
+    );
+  });
+
+  it("highlights pending texts", () => {
+    render(<ChatView mode="admin" items={timeline} />);
+
+    expect(bubble("thanks!")).toHaveAttribute("data-pending", "true");
+    expect(within(bubble("thanks!")).getByText("Pending")).toBeInTheDocument();
+    expect(bubble("Looking now")).not.toHaveAttribute("data-pending");
+  });
+
+  it("shows the action bar above the reply box", () => {
+    render(
+      <ChatView
+        mode="admin"
+        items={timeline}
+        actionBar={<button type="button">No reply needed</button>}
+        composer={<textarea aria-label="Reply" />}
+      />,
+    );
+
+    const action = screen.getByRole("button", { name: "No reply needed" });
+    const reply = screen.getByLabelText("Reply");
+    expect(action.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("scrolls the log to the newest message on open, in JS", () => {
+    const scrollHeight = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight");
+    Object.defineProperty(Element.prototype, "scrollHeight", { configurable: true, get: () => 900 });
+    try {
+      render(<ChatView mode="admin" items={timeline} />);
+      expect(screen.getByRole("log").scrollTop).toBe(900);
+    } finally {
+      if (scrollHeight) Object.defineProperty(Element.prototype, "scrollHeight", scrollHeight);
+    }
+  });
+
+  it("sizes itself to the viewport below where it starts", () => {
+    render(<ChatView mode="admin" items={timeline} bottomGap="1.5rem" />);
+
+    const section = screen.getByRole("log").closest("section")!;
+    expect(section).toHaveClass("chat-view-height");
+    expect(section.style.getPropertyValue("--chat-top")).toBe("calc(0px + 1.5rem)");
+  });
+});
+
+describe("ChatView in client mode", () => {
+  it("puts the client's messages on the right and mine on the left", () => {
+    render(<ChatView mode="client" items={timeline} />);
+
+    expect(bubble("is the site down?")).toHaveAttribute("data-side", "end");
+    expect(bubble("Looking now")).toHaveAttribute("data-side", "start");
+  });
+
+  it("never renders internal items, Ticket chips, pending state or delivery status", () => {
+    const leaky: ChatTimelineItem[] = [
+      ...timeline,
+      {
+        id: "n1",
+        kind: "internal_note",
+        body: "secret note",
+        attachments: [],
+        at: "2026-12-04T16:00:00.000Z",
+        timeLabel: "11:00 AM",
+        ...day2,
+      },
+      {
+        id: "tr1",
+        kind: "triage_summary",
+        summary: "secret triage",
+        flags: ["urgent"],
+        at: "2026-12-04T16:01:00.000Z",
+        timeLabel: "11:01 AM",
+        ...day2,
+      },
+      {
+        id: "m5",
+        kind: "kyle_message",
+        channel: "text",
+        body: "sent one",
+        attachments: [],
+        delivery: { state: "delivered" },
+        at: "2026-12-04T16:02:00.000Z",
+        timeLabel: "11:02 AM",
+        ...day2,
+      },
+    ];
+    render(<ChatView mode="client" items={leaky} />);
+
+    expect(screen.queryByText("secret note")).not.toBeInTheDocument();
+    expect(screen.queryByText("secret triage")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "#12" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Pending")).not.toBeInTheDocument();
+    expect(screen.queryByText("Delivered")).not.toBeInTheDocument();
+  });
+});
+
+describe("ChatComposer", () => {
+  const modes = [
+    { key: "text", label: "Text client", sendLabel: "Text (478) …-1234" },
+    { key: "note", label: "Internal note", sendLabel: "Save note", tone: "note" as const },
+  ];
+
+  it("names the destination on the send button", () => {
+    render(<ChatComposer modes={modes.slice(0, 1)} onSend={async () => ({ ok: true })} />);
+
+    expect(screen.getByRole("button", { name: "Text (478) …-1234" })).toBeInTheDocument();
+  });
+
+  it("sends the draft with one request ID per draft, clears it, and resets to the first mode", async () => {
+    const onSend = vi.fn(async () => ({ ok: true as const }));
+    render(<ChatComposer modes={modes} onSend={onSend} />);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Internal note" }));
+    expect(screen.getByRole("button", { name: "Save note" })).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "remember the logo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue(""));
+    expect(onSend).toHaveBeenCalledWith({
+      mode: "note",
+      body: "remember the logo",
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+    expect(screen.getByRole("radio", { name: "Text client" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Text (478) …-1234" })).toBeInTheDocument();
+  });
+
+  it("keeps the draft and shows why when it can't send, retrying with the same request ID", async () => {
+    const onSend = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: "Not sent: this number texted STOP." })
+      .mockResolvedValueOnce({ ok: true });
+    render(<ChatComposer modes={modes.slice(0, 1)} onSend={onSend} />);
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: "Text (478) …-1234" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not sent: this number texted STOP.");
+    expect(screen.getByRole("textbox")).toHaveValue("hello");
+
+    fireEvent.click(screen.getByRole("button", { name: "Text (478) …-1234" }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
+    expect(onSend.mock.calls[1][0].requestId).toBe(onSend.mock.calls[0][0].requestId);
+  });
+
+  it("ignores a second click while sending", async () => {
+    let finish: (value: { ok: true }) => void = () => {};
+    const onSend = vi.fn(() => new Promise<{ ok: true }>((resolve) => (finish = resolve)));
+    render(<ChatComposer modes={modes.slice(0, 1)} onSend={onSend} />);
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "hello" } });
+    const send = screen.getByRole("button", { name: "Text (478) …-1234" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    finish({ ok: true });
+
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue(""));
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses a 16px or larger text box so iOS Safari doesn't zoom", () => {
+    render(<ChatComposer modes={modes} onSend={async () => ({ ok: true })} />);
+
+    expect(screen.getByRole("textbox")).toHaveClass("text-base");
+  });
+});

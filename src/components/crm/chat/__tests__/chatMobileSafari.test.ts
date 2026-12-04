@@ -1,0 +1,62 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+
+// iOS Safari: `vh` is the tallest viewport (toolbars hidden), so a
+// full-height chat sized in vh runs under the address bar and hides the
+// reply box. The chat's height is a plain CSS fallback chain (vh, then svh,
+// then dvh: each later line wins where the unit is supported), the reply
+// box clears the home indicator, bubbles wrap any long word or URL, the
+// text box is 16px or larger (no zoom on focus), and nothing depends on
+// `:has()`.
+const css = readFileSync(join(__dirname, "../../../../app/globals.css"), "utf8");
+const source = (file: string) => readFileSync(join(__dirname, "..", file), "utf8");
+
+function rule(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = css.match(new RegExp(`(^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+  expect(match, `globals.css has no ${selector} rule`).not.toBeNull();
+  return match![2];
+}
+
+describe("chat view on mobile Safari", () => {
+  it("fills the viewport with dvh, falling back to svh and then vh", () => {
+    const heights = [...rule(".chat-view-height").matchAll(/height:\s*([^;]+);/g)].map((m) => m[1].trim());
+    expect(heights).toEqual([
+      "calc(100vh - var(--chat-top, 0px))",
+      "calc(100svh - var(--chat-top, 0px))",
+      "calc(100dvh - var(--chat-top, 0px))",
+    ]);
+    expect(source("ChatView.tsx")).toContain("chat-view-height");
+  });
+
+  it("pads the reply box above the home indicator", () => {
+    const paddings = [...rule(".chat-safe-bottom").matchAll(/padding-bottom:\s*([^;]+);/g)].map((m) => m[1].trim());
+    expect(paddings[0]).toBe("0.75rem");
+    expect(paddings[1]).toBe("max(0.75rem, env(safe-area-inset-bottom))");
+    expect(source("ChatView.tsx")).toMatch(/className="chat-safe-bottom /);
+  });
+
+  it("wraps long words, URLs and emoji inside bubbles, even inside the admin workspace", () => {
+    // `.admin-workspace p` sets break-word; this rule must out-rank it.
+    const bubble = rule(".chat-view .chat-bubble-body");
+    expect(bubble).toMatch(/word-break:\s*break-word;[\s\S]*overflow-wrap:\s*anywhere;/);
+    expect(bubble).toMatch(/min-width:\s*0;/);
+    expect(source("ChatView.tsx")).toMatch(/className=\{`chat-view /);
+    expect(source("ChatView.tsx").match(/chat-bubble-body/g)!.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("uses a 16px or larger text box", () => {
+    const textarea = source("ChatComposer.tsx").match(/<textarea[\s\S]*?className=\{`([^`]*)`/);
+    expect(textarea).not.toBeNull();
+    expect(textarea![1].split(/\s+/)).toContain("text-base");
+    expect(textarea![1]).not.toMatch(/\btext-(xs|sm)\b/);
+  });
+
+  it("depends on no :has() selector", () => {
+    const chatRules = css.slice(css.indexOf("/* Chat view"));
+    expect(chatRules).not.toContain(":has(");
+    expect(source("ChatView.tsx")).not.toContain("has-[");
+    expect(source("ChatComposer.tsx")).not.toContain("has-[");
+  });
+});

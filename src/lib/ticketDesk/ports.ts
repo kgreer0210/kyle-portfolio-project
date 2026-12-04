@@ -485,7 +485,63 @@ export interface TicketStore {
    * daily sweep). Rows of the retired `split` kind are never listed.
    */
   listUnfinishedTicketFollowUps(withinDays: number): Promise<string[]>;
+
+  // Inbox quick replies and pending actions (#187). Admin-only data.
+
+  /**
+   * Claim Kyle's quick reply in a client's conversation, in one
+   * transaction (`desk_start_conversation_reply`) under the client's intake
+   * lock: a `requestId` already claimed is a double-submit (`duplicate`,
+   * nothing new written). Otherwise the reply goes to the number that last
+   * texted in the conversation; it must still be saved to the client with
+   * texting on and not be opted out. A `claimed` reply is saved as an
+   * outbound conversation text with no MessageSid yet.
+   */
+  startConversationReply(input: {
+    organizationId: string;
+    requestId: string;
+    body: string;
+    authorId: string;
+    at: string;
+  }): Promise<ConversationReplyClaim>;
+  /**
+   * Record what became of a claimed reply (`desk_finish_conversation_reply`):
+   * `sent` saves Twilio's MessageSid with status `queued`; `sent` and
+   * `uncertain` (it may have gone out) mark the client's Pending texts
+   * received up to the reply as answered, together; `not_sent` removes the
+   * claim, so the same request can try again.
+   */
+  finishConversationReply(input: {
+    conversationMessageId: string;
+    outcome: "sent" | "uncertain" | "not_sent";
+    providerMessageId: string | null;
+    at: string;
+  }): Promise<void>;
+  /**
+   * No reply needed: archive a pending group's texts still `pending`, as a
+   * conditional update. `already_handled` when none were left pending (a
+   * double-submit, or a reply or convert got there first).
+   */
+  archivePendingGroup(input: {
+    organizationId: string;
+    pendingGroupId: string;
+  }): Promise<"archived" | "already_handled" | "not_found">;
 }
+
+/** `TicketStore.startConversationReply`'s outcome. */
+export type ConversationReplyClaim =
+  | { status: "claimed"; conversationMessageId: string; to: string }
+  /** The same request was claimed before (a double-submit). */
+  | {
+      status: "duplicate";
+      conversationMessageId: string;
+      to: string | null;
+      providerMessageId: string | null;
+    }
+  /** No client text yet, or the number that last texted isn't saved to the client now. */
+  | { status: "no_number" }
+  | { status: "opted_out"; to: string }
+  | { status: "texting_off"; to: string };
 
 /** Triage's output a follow-up still needs: the Notion summary and the alert flags. */
 export interface FollowUpTriage {

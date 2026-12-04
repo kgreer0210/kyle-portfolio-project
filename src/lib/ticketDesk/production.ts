@@ -287,6 +287,69 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("receive client text", null);
     },
 
+    async startConversationReply({ organizationId, requestId, body, authorId, at }) {
+      const { data, error } = await supabase.rpc("desk_start_conversation_reply", {
+        p_organization_id: organizationId,
+        p_request_id: requestId,
+        p_body: body,
+        p_author_id: authorId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("start conversation reply", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_conversation_message_id?: string | null;
+          out_to_number?: string | null;
+          out_provider_message_id?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "claimed":
+          if (row.out_conversation_message_id && row.out_to_number) {
+            return { status: "claimed", conversationMessageId: row.out_conversation_message_id, to: row.out_to_number };
+          }
+          break;
+        case "duplicate":
+          if (row.out_conversation_message_id) {
+            return {
+              status: "duplicate",
+              conversationMessageId: row.out_conversation_message_id,
+              to: row.out_to_number ?? null,
+              providerMessageId: row.out_provider_message_id ?? null,
+            };
+          }
+          break;
+        case "no_number":
+          return { status: "no_number" };
+        case "opted_out":
+        case "texting_off":
+          if (row.out_to_number) return { status: row.out_status, to: row.out_to_number };
+          break;
+      }
+      throw safeOperationError("start conversation reply", null);
+    },
+
+    async finishConversationReply({ conversationMessageId, outcome, providerMessageId, at }) {
+      const { error } = await supabase.rpc("desk_finish_conversation_reply", {
+        p_conversation_message_id: conversationMessageId,
+        p_outcome: outcome,
+        p_provider_message_id: providerMessageId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("finish conversation reply", error);
+    },
+
+    async archivePendingGroup({ organizationId, pendingGroupId }) {
+      const { data, error } = await supabase.rpc("desk_archive_pending_group", {
+        p_organization_id: organizationId,
+        p_pending_group_id: pendingGroupId,
+      });
+      if (error) throw safeOperationError("archive pending group", error);
+      if (data === "archived" || data === "already_handled" || data === "not_found") return data;
+      throw safeOperationError("archive pending group", null);
+    },
+
     async recordTextKeyword({ claim, consent }) {
       // Append-only: a later START or STOP is a new row, never an update.
       const { data, error } = await supabase.rpc("desk_record_text_keyword", {

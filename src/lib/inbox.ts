@@ -25,8 +25,11 @@ export interface InboxText {
   direction: "in" | "out";
   body: string;
   fromNumber: string | null;
+  /** The saved contact's name for `fromNumber`, when it is still saved to this client. */
+  contactName: string | null;
   createdAt: string;
   pendingState: PendingTextState | null;
+  pendingGroupId: string | null;
   /** The Ticket it belongs to, if any. */
   ticket: { id: string; number: number } | null;
 }
@@ -35,6 +38,14 @@ export interface InboxConversation {
   organizationId: string;
   organizationName: string;
   texts: InboxText[];
+  /**
+   * Where a quick reply goes: the number that last texted, if it is still
+   * saved to this client. The desk checks again (and opt-out, texting-off)
+   * when it sends.
+   */
+  replyNumber: string | null;
+  /** The client's current pending group (No reply needed archives it), if any. */
+  pendingGroupId: string | null;
 }
 
 /** The most texts a conversation page shows (the latest ones). */
@@ -84,18 +95,32 @@ export async function loadInboxConversation(
   supabase: AdminReader,
   organizationId: string,
 ): Promise<InboxConversation | null> {
-  const [organization, texts] = await Promise.all([
+  const [organization, texts, phones] = await Promise.all([
     supabase.from("organizations").select("id, name").eq("id", organizationId).maybeSingle(),
     supabase
       .from("text_conversation_messages")
-      .select("id, direction, body, from_number, created_at, pending_state, ticket_id, tickets(number)")
+      .select(
+        "id, direction, body, from_number, created_at, pending_state, pending_group_id, ticket_id, tickets(number)",
+      )
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false })
       .limit(CONVERSATION_TEXT_LIMIT),
+    supabase
+      .from("contact_phone_numbers")
+      .select("phone_e164, contact_name")
+      .eq("organization_id", organizationId),
   ]);
   if (organization.error) throw organization.error;
   if (texts.error) throw texts.error;
+  if (phones.error) throw phones.error;
   if (!organization.data) return null;
+
+  const contacts = new Map(
+    ((phones.data ?? []) as Array<{ phone_e164: string; contact_name: string }>).map((row) => [
+      row.phone_e164,
+      row.contact_name,
+    ]),
+  );
 
   const rows = (texts.data ?? []) as Array<{
     id: string;
@@ -104,26 +129,35 @@ export async function loadInboxConversation(
     from_number: string | null;
     created_at: string;
     pending_state: PendingTextState | null;
+    pending_group_id: string | null;
     ticket_id: string | null;
     tickets: { number: number } | Array<{ number: number }> | null;
   }>;
+  const oldestFirst: InboxText[] = rows
+    .map((row) => {
+      const ticket = one(row.tickets);
+      return {
+        id: row.id,
+        direction: row.direction,
+        body: row.body,
+        fromNumber: row.from_number,
+        contactName: row.from_number ? (contacts.get(row.from_number) ?? null) : null,
+        createdAt: row.created_at,
+        pendingState: row.pending_state,
+        pendingGroupId: row.pending_group_id,
+        ticket: row.ticket_id && ticket ? { id: row.ticket_id, number: ticket.number } : null,
+      };
+    })
+    .reverse();
+  const lastFromClient = oldestFirst.findLast((text) => text.direction === "in" && text.fromNumber);
+  const replyNumber =
+    lastFromClient?.fromNumber && contacts.has(lastFromClient.fromNumber) ? lastFromClient.fromNumber : null;
   return {
     organizationId,
     organizationName: (organization.data as { name: string }).name,
-    texts: rows
-      .map((row) => {
-        const ticket = one(row.tickets);
-        return {
-          id: row.id,
-          direction: row.direction,
-          body: row.body,
-          fromNumber: row.from_number,
-          createdAt: row.created_at,
-          pendingState: row.pending_state,
-          ticket: row.ticket_id && ticket ? { id: row.ticket_id, number: ticket.number } : null,
-        };
-      })
-      .reverse(),
+    texts: oldestFirst,
+    replyNumber,
+    pendingGroupId: oldestFirst.findLast((text) => text.pendingState === "pending")?.pendingGroupId ?? null,
   };
 }
 

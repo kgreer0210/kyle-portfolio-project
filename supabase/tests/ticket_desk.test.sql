@@ -1878,7 +1878,124 @@ end $$;
 select dblink_disconnect('racer6') \g /dev/null
 
 
--- 27. Unmatched assignment to the Inbox
+-- 27. Inbox quick replies (#187): Kyle's reply goes to the number that last
+--     texted, is claimed once per request ID, and when sent marks the
+--     client's Pending texts up to it answered. Not-sent claims are removed.
+--     No reply needed archives a pending group once.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c006'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_request uuid := '00000000-0000-0000-0000-0000000001a1'::uuid;
+  r record;
+  v_reply uuid;
+  v_group uuid;
+begin
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-04 11:05Z');
+  assert r.out_status = 'claimed', 'reply: claimed, got ' || coalesce(r.out_status, 'null');
+  assert r.out_to_number = '+14785550602', 'reply: to the number that last texted';
+  v_reply := r.out_conversation_message_id;
+  assert (select direction from public.text_conversation_messages where id = v_reply) = 'out',
+    'reply: an outbound conversation text';
+  assert (select author_id from public.text_conversation_messages where id = v_reply) = v_kyle,
+    'reply: Kyle is the author';
+
+  -- A double-submit claims nothing new.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-04 11:05:01Z');
+  assert r.out_status = 'duplicate' and r.out_conversation_message_id = v_reply, 'reply retry: duplicate';
+  assert (select count(*) from public.text_conversation_messages
+          where organization_id = v_org and direction = 'out') = 1, 'reply retry: one outbound text';
+
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMreply1', '2026-12-04 11:05:02Z');
+  assert (select provider_message_id from public.text_conversation_messages where id = v_reply) = 'SMreply1',
+    'reply: MessageSid saved';
+  assert (select delivery_status from public.text_conversation_messages where id = v_reply) = 'queued',
+    'reply: queued';
+  assert not exists (select 1 from public.text_conversation_messages
+                     where organization_id = v_org and pending_state = 'pending'), 'reply: pending answered';
+  assert (select count(*) from public.text_conversation_messages
+          where organization_id = v_org and pending_state = 'answered') = 2, 'reply: the group is answered';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-04 11:05Z', 'reply: conversation last message time';
+
+  -- A reply that wasn't sent is removed; the request can try again.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001a2'::uuid, 'again', v_kyle, '2026-12-04 11:06Z');
+  assert r.out_status = 'claimed', 'reply 2: claimed';
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'not_sent', null, '2026-12-04 11:06Z');
+  assert not exists (select 1 from public.text_conversation_messages where id = r.out_conversation_message_id),
+    'reply not sent: claim removed';
+
+  -- A client with no texts has nobody to reply to.
+  select * into r from public.desk_start_conversation_reply(
+    '00000000-0000-0000-0000-00000000c002'::uuid, '00000000-0000-0000-0000-0000000001a3'::uuid,
+    'hi', v_kyle, '2026-12-04 11:07Z');
+  assert r.out_status = 'no_number', 'reply: no number';
+
+  -- No reply needed.
+  select * into r from public.desk_receive_client_text(
+    'SMinboxdismiss1', '+14785550601', null, '2026-12-04 11:10Z', v_org, 'thanks!');
+  v_group := r.out_pending_group_id;
+  assert public.desk_archive_pending_group(v_org, v_group) = 'archived', 'dismiss: archived';
+  assert public.desk_archive_pending_group(v_org, v_group) = 'already_handled', 'dismiss again: already handled';
+  assert public.desk_archive_pending_group('00000000-0000-0000-0000-00000000c005'::uuid, v_group) = 'not_found',
+    'dismiss: another client''s group is not found';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMinboxdismiss1')
+    = 'archived', 'dismiss: archived state';
+end $$;
+reset role;
+
+-- 27b. Opted-out and texting-off numbers get no reply.
+update public.contact_phone_numbers set texting_enabled = false where phone_e164 = '+14785550601';
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c006'::uuid;
+  r record;
+begin
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001a4'::uuid, 'hi', '00000000-0000-0000-0000-0000000000a1'::uuid,
+    '2026-12-04 11:11Z');
+  assert r.out_status = 'texting_off', 'reply: texting off, got ' || coalesce(r.out_status, 'null');
+  perform public.desk_record_text_keyword('SMstopreply', '+14785550601', '2026-12-04 11:12Z', 'STOP', false);
+end $$;
+reset role;
+update public.contact_phone_numbers set texting_enabled = true where phone_e164 = '+14785550601';
+set role service_role;
+do $$
+declare
+  r record;
+begin
+  select * into r from public.desk_start_conversation_reply(
+    '00000000-0000-0000-0000-00000000c006'::uuid, '00000000-0000-0000-0000-0000000001a5'::uuid, 'hi',
+    '00000000-0000-0000-0000-0000000000a1'::uuid, '2026-12-04 11:13Z');
+  assert r.out_status = 'opted_out', 'reply: opted out, got ' || coalesce(r.out_status, 'null');
+  assert not exists (select 1 from public.text_conversation_messages
+                     where body = 'hi' and organization_id = '00000000-0000-0000-0000-00000000c006'),
+    'reply refused: nothing saved';
+end $$;
+reset role;
+
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_start_conversation_reply(uuid, uuid, text, uuid, timestamptz)', 'execute'),
+    'authenticated cannot start replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_finish_conversation_reply(uuid, text, text, timestamptz)', 'execute'),
+    'authenticated cannot finish replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_archive_pending_group(uuid, uuid)', 'execute'),
+    'authenticated cannot archive pending texts';
+  assert has_function_privilege('service_role',
+    'public.desk_archive_pending_group(uuid, uuid)', 'execute'),
+    'service_role can archive pending texts';
+end $$;
+
+-- 28. Unmatched assignment to the Inbox
 --     (desk_assign_unmatched_texts_to_conversation): the number is saved
 --     and every held text from it becomes a Pending text in the client's
 --     conversation, in the client's current pending group. No Ticket and no
@@ -1988,7 +2105,7 @@ begin
     'anon cannot assign to the inbox';
 end $$;
 
--- 27b. The race: the assignment's transaction is still open (it holds the
+-- 28b. The race: the assignment's transaction is still open (it holds the
 --      number's lock). A text from that number arriving now waits for it,
 --      then sees the saved number ('matched') instead of becoming Unmatched.
 begin;
