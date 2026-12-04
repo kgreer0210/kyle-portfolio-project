@@ -3,8 +3,15 @@
 import { useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { ChatComposerMode } from "./types";
 
-/** `notice`: sent, but something to say (e.g. its attachments failed). */
-export type ChatSendResult = { ok: true; notice?: string | null } | { ok: false; error: string };
+/**
+ * `notice`: sent, but something to say (e.g. its attachments failed).
+ * `newRequest`: the server won't act on this `requestId` again (it was
+ * used for another text, or its first send's outcome is unknown), so the
+ * next send gets a new one.
+ */
+export type ChatSendResult =
+  | { ok: true; notice?: string | null }
+  | { ok: false; error: string; newRequest?: boolean };
 
 /** What a tool above the box (e.g. Draft with AI) may do with the draft. */
 export interface ChatComposerToolsApi {
@@ -19,9 +26,12 @@ export interface ChatComposerProps {
   /** The first mode is the default, and the box returns to it after every send. */
   modes: ChatComposerMode[];
   /**
-   * Send the draft. `requestId` stays the same for one draft (retries
-   * included), so the server can drop a double-submit; a new one starts
-   * after a successful send. Refresh the page from here once it's sent.
+   * Send the draft. `requestId` stays the same while the draft does
+   * (retries included), so the server can drop a double-submit; a new one
+   * starts after a successful send, when the draft or mode changes after a
+   * failed attempt, and after a failure marked `newRequest`. A thrown error
+   * (no answer from the server) keeps it, so an unchanged resend can't go
+   * out twice. Refresh the page from here once it's sent.
    */
   onSend: (input: { mode: string; body: string; requestId: string; files?: File[] }) => Promise<ChatSendResult>;
   maxLength?: number;
@@ -60,7 +70,9 @@ export default function ChatComposer({
 }: ChatComposerProps) {
   const [modeKey, setModeKey] = useState(modes[0]?.key ?? "");
   const [body, setBody] = useState("");
-  const [requestId, setRequestId] = useState(newRequestId);
+  // The request ID and what was last sent with it (null: not tried yet).
+  const request = useRef<{ id: string; tried: { mode: string; body: string } | null } | null>(null);
+  request.current ??= { id: newRequestId(), tried: null };
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -83,12 +95,18 @@ export default function ChatComposer({
     setSending(true);
     setError(null);
     setNotice(null);
+    const current = request.current!;
+    // An edited draft (or another mode) is a new text: a new request.
+    if (current.tried && (current.tried.body !== text || current.tried.mode !== mode.key)) {
+      current.id = newRequestId();
+    }
+    current.tried = { mode: mode.key, body: text };
     try {
-      const input = { mode: mode.key, body: text, requestId };
+      const input = { mode: mode.key, body: text, requestId: current.id };
       const result = await onSend(attachments ? { ...input, files } : input);
+      if (result.ok || result.newRequest) request.current = { id: newRequestId(), tried: null };
       if (result.ok) {
         setBody("");
-        setRequestId(newRequestId());
         setModeKey(modes[0].key);
         setFiles([]);
         if (fileInput.current) fileInput.current.value = "";
@@ -97,7 +115,11 @@ export default function ChatComposer({
         setError(result.error);
       }
     } catch {
-      setError("Not sent: I couldn't reach the server. Check the connection and try again.");
+      // The request may have reached the server: its outcome is unknown.
+      // The ID is kept, so sending the same text again can't send it twice.
+      setError(
+        "I couldn't reach the server, so I can't tell whether this went out. Check the connection and send it again: the same text won't send it twice.",
+      );
     } finally {
       inFlight.current = false;
       setSending(false);

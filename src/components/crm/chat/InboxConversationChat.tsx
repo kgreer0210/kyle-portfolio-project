@@ -198,7 +198,9 @@ export default function InboxConversationChat({
     }
     // Another number texted: refresh so the button names it; the draft stays.
     if (result.reason === "number_changed") router.refresh();
-    return { ok: false, error: result.error } as const;
+    // The server won't act on this request ID again: a resend needs a new one.
+    const newRequest = result.reason === "conflict" || result.reason === "unknown";
+    return { ok: false, error: result.error, newRequest } as const;
   }
 
   const errorLine = actionError ? (

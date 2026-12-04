@@ -156,6 +156,77 @@ describe("InboxConversationChat", () => {
     expect(router.refresh).toHaveBeenCalled();
   });
 
+  describe("a reply's request ID", () => {
+    const sentIds = () => fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).requestId as string);
+
+    async function sendDraft(value: string) {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Text (478) …-0101" }));
+      // The box is read-only while the send is out.
+      await waitFor(() => expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly"));
+    }
+
+    it("says a lost connection's outcome is unknown, and an unchanged resend reuses the ID so it can't go out twice", async () => {
+      fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      renderChat();
+
+      await sendDraft("You're welcome");
+      const alert = screen.getByRole("alert");
+      expect(alert).toHaveTextContent(/can't tell whether/i);
+      expect(alert).toHaveTextContent(/won't send it twice/i);
+      expect(alert).not.toHaveTextContent(/^Not sent/);
+
+      await sendDraft("You're welcome");
+      const [first, second] = sentIds();
+      expect(second).toBe(first);
+    });
+
+    it("starts a new ID when the draft is edited after a failed attempt", async () => {
+      fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      renderChat();
+
+      await sendDraft("You're welcome");
+      await sendDraft("You're welcome!");
+
+      const [first, second] = sentIds();
+      expect(second).not.toBe(first);
+    });
+
+    it("starts a new ID after the server held it back as a conflict or unknown", async () => {
+      for (const reason of ["conflict", "unknown"]) {
+        fetchMock.mockReset();
+        fetchMock.mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: "Held.", reason }), { status: 409 }),
+        );
+        fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        renderChat();
+
+        await sendDraft("You're welcome");
+        await sendDraft("You're welcome");
+
+        const [first, second] = sentIds();
+        expect(second).not.toBe(first);
+        cleanup();
+      }
+    });
+
+    it("keeps the ID while an earlier send is still in flight", async () => {
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "Still sending.", reason: "in_flight" }), { status: 409 }),
+      );
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      renderChat();
+
+      await sendDraft("You're welcome");
+      await sendDraft("You're welcome");
+
+      const [first, second] = sentIds();
+      expect(second).toBe(first);
+    });
+  });
+
   it("shows Not sent with the reason, keeping the draft", async () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ error: "Not sent: this number texted STOP.", reason: "opted_out" }), {
