@@ -461,6 +461,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         case "texting_off":
         case "opted_out":
         case "not_found":
+        case "not_retryable":
           return { status: row.out_status };
       }
       throw safeOperationError("confirm conversation text", null);

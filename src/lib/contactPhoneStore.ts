@@ -89,20 +89,35 @@ export async function checkContactPhones(
 export const TEXT_IN_FLIGHT_MESSAGE =
   "A text to one of these numbers is being sent right now. Save again in a moment.";
 
+/** Another save kept changing the client's numbers while this one ran. */
+export const NUMBERS_CHANGED_MESSAGE =
+  "These numbers were changed by another save just now. Save again in a moment.";
+
+/** Saves tried in a row when another save changed the numbers meanwhile (40001). */
+const SAVE_ATTEMPTS = 3;
+
 export async function replaceContactPhones(
   supabase: SupabaseClient,
   organizationId: string,
   numbers: ContactPhoneNumber[],
 ): Promise<{ ok: true; welcome: string[] } | { ok: false; error: string; conflict: boolean }> {
-  const { data, error } = await supabase.rpc("replace_contact_phones", {
-    p_organization_id: organizationId,
-    p_numbers: numbers.map((number) => ({
-      contact_name: number.contactName,
-      phone_e164: number.phoneE164,
-      texting_enabled: number.textingEnabled,
-    })),
-  });
+  let data: unknown = null;
+  let error: { code?: string } | null = null;
+  for (let attempt = 1; attempt <= SAVE_ATTEMPTS; attempt += 1) {
+    ({ data, error } = await supabase.rpc("replace_contact_phones", {
+      p_organization_id: organizationId,
+      p_numbers: numbers.map((number) => ({
+        contact_name: number.contactName,
+        phone_e164: number.phoneE164,
+        texting_enabled: number.textingEnabled,
+      })),
+    }));
+    // 40001: a save that committed meanwhile added a number this one
+    // didn't lock. Nothing was written; save again, reading them afresh.
+    if (error?.code !== "40001") break;
+  }
   if (error) {
+    if (error.code === "40001") return { ok: false, error: NUMBERS_CHANGED_MESSAGE, conflict: true };
     // 55006: a text to one of the numbers this save removes or turns off
     // is being sent right now (its reservation in outbound_client_texts).
     if (error.code === "55006") return { ok: false, error: TEXT_IN_FLIGHT_MESSAGE, conflict: true };

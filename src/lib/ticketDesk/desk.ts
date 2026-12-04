@@ -872,7 +872,9 @@ export function createTicketDesk(ports: DeskPorts) {
    * under the number's lock, that the number is still this client's with
    * texting on and not opted out, and reserves it, so Client setup can't
    * remove or move it (or turn its texting off) while the text goes out.
-   * Anything else is not sent, with its reason.
+   * Anything else is not sent, with its reason. A Try again whose
+   * original is no longer failed at the re-check (a late `delivered`
+   * callback) is withdrawn by the store and reported `not_retryable`.
    *
    * A refusal removes the claim, so the same request can try again; a
    * timeout keeps it with no MessageSid (it may have gone out). A text
@@ -886,7 +888,7 @@ export function createTicketDesk(ports: DeskPorts) {
     claim: { conversationMessageId: string; to: string; body: string },
     organizationId: string,
     what: string,
-  ): Promise<ConversationReplyResult> {
+  ): Promise<ConversationReplyResult | { status: "not_retryable" }> {
     let confirmation: ConversationTextConfirmation;
     try {
       confirmation = await store.confirmConversationText({
@@ -903,6 +905,11 @@ export function createTicketDesk(ports: DeskPorts) {
       // The claim is gone or already finished: nothing of ours to take back.
       console.info(`[ticket-desk] ${what} claim not found at the re-check`);
       return { status: "not_sent", reason: "failed" };
+    }
+    if (confirmation.status === "not_retryable") {
+      // The store withdrew the retry's claim: nothing to finish.
+      console.info(`[ticket-desk] ${what} withdrawn at the re-check (the original is no longer failed)`);
+      return { status: "not_retryable" };
     }
     if (confirmation.status !== "confirmed") {
       console.info(`[ticket-desk] ${what} stopped at the re-check (${confirmation.status})`);
@@ -1853,7 +1860,9 @@ export function createTicketDesk(ports: DeskPorts) {
           break;
       }
 
-      return sendClaimedText({ ...claim, body: input.body }, input.organizationId, "quick reply");
+      const result = await sendClaimedText({ ...claim, body: input.body }, input.organizationId, "quick reply");
+      // Only a Try again's re-check finds its original no longer failed.
+      return result.status === "not_retryable" ? { status: "not_sent", reason: "failed" } : result;
     },
 
     /**

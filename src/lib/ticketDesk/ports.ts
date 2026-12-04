@@ -392,7 +392,9 @@ export interface TicketStore {
    * row lock: the number is still saved to `organizationId` with texting
    * on and not opted out. `confirmed` makes the claim a short reservation
    * (Client setup can't remove the number or turn its texting off until
-   * the claim is finished, or for 60 seconds); anything else means don't
+   * the claim is finished, or for 60 seconds); `not_retryable` (a Try
+   * again whose original, under its row lock, is no longer failed or
+   * undelivered) withdraws the retry's claim; anything else means don't
    * send (finish it `not_sent`).
    */
   confirmConversationText(input: {
@@ -725,7 +727,12 @@ export type ConversationTextConfirmation =
   | { status: "texting_off" }
   | { status: "opted_out" }
   /** The claim is gone or already finished. */
-  | { status: "not_found" };
+  | { status: "not_found" }
+  /**
+   * A Try again whose original is no longer failed (a late `delivered`
+   * callback): the retry's claim was withdrawn (deleted), so don't send.
+   */
+  | { status: "not_retryable" };
 
 /** `TicketStore.startTextRetry`'s outcome. */
 export type TextRetryClaim =

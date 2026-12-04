@@ -103,6 +103,11 @@ export interface InMemoryTicketStore extends TicketStore {
    */
   failOptOutLookup: boolean;
   /**
+   * Runs at the start of a quick reply's or Try again's re-check (right
+   * before the send), as other requests would between the claim and it.
+   */
+  beforeConversationTextCheck: (() => Promise<void> | void) | null;
+  /**
    * Whether a quick reply or Try again to the number is going out right
    * now (its claim re-checked and not yet finished):
    * Client setup can't remove it or turn its texting off.
@@ -475,6 +480,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     interruptNextIntake: false,
     loseNextCommitResponse: false,
     failOptOutLookup: false,
+    beforeConversationTextCheck: null,
     failNextFollowUpClaim: false,
     outboundTexts,
     followUps,
@@ -956,6 +962,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async confirmConversationText({ conversationMessageId, organizationId }) {
       // Like desk_confirm_conversation_text: under the number's lock, right
       // before the send; the claim becomes the reservation.
+      await store.beforeConversationTextCheck?.();
       if (store.failOptOutLookup) throw new Error("connection to the database lost");
       const claim = conversationMessages.find(
         (entry) =>
@@ -966,6 +973,15 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
           !finishedClaims.has(entry.id),
       );
       if (!claim?.toNumber) return { status: "not_found" as const };
+      if (claim.retryOfId) {
+        // Under the original's row lock: a late callback may have said it arrived.
+        const original = conversationMessages.find((entry) => entry.id === claim.retryOfId);
+        if (original?.deliveryStatus !== "failed" && original?.deliveryStatus !== "undelivered") {
+          conversationMessages.splice(conversationMessages.indexOf(claim), 1);
+          replyAnswers.delete(claim.id);
+          return { status: "not_retryable" as const };
+        }
+      }
       const to = claim.toNumber;
       if (!numberSavedTo(to, organizationId)) return { status: "no_number" as const };
       if (contactPhones.some((entry) => entry.phoneE164 === to && entry.textingEnabled === false)) {

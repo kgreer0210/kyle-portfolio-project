@@ -405,6 +405,22 @@ describe("ticket desk: Try again on a text that wasn't delivered", () => {
     expect(clientTexts(world.sms.sent)).toHaveLength(2);
   });
 
+  it("doesn't send the retry when the original's late delivered callback lands before the re-check", async () => {
+    const world = setup();
+    const failed = await undeliveredReply(world);
+    world.store.beforeConversationTextCheck = async () => {
+      world.store.beforeConversationTextCheck = null;
+      await world.desk.recordTextDelivery(callback(failed.providerMessageId!, "delivered", null));
+    };
+
+    expect(await world.desk.retryText(retry(failed.id))).toEqual({ status: "not_retryable" });
+
+    expect(clientTexts(world.sms.sent)).toHaveLength(1);
+    // The retry's claim is withdrawn: a repeat finds nothing to try again.
+    expect(world.store.conversationFor("org-1").filter((entry) => entry.retryOfId)).toEqual([]);
+    expect(await world.desk.retryText(retry(failed.id))).toEqual({ status: "not_retryable" });
+  });
+
   it("won't retry a text that hasn't failed, or another client's text", async () => {
     const world = setup();
     world.store.addOrganization({ id: "org-2", name: "Other" });

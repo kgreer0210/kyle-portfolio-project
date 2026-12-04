@@ -2717,5 +2717,101 @@ begin
     'grant: staged statuses writable by service_role';
 end $$;
 
+-- 33. Council round 2 fixes (20261204210000).
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c0c1', 'Council Three', 'council-three'),
+  ('00000000-0000-0000-0000-00000000c0c2', 'Council Four', 'council-four');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c0c1', 'Monica', '+14785553001'),
+  ('00000000-0000-0000-0000-00000000c0c2', 'Jared', '+14785553101');
+
+-- 33a. Try again: the original's late 'delivered' lands between the retry's
+--      claim and its re-check. The re-check withdraws the retry; nothing
+--      is sent twice, and a repeat finds nothing to retry.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c0c1'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_business text := '+14787775799';
+  v_reply uuid;
+  v_retry uuid;
+  r record;
+begin
+  perform public.desk_receive_client_text(
+    'SMr2in1', '+14785553001', v_business, now() - interval '5 minutes', v_org, 'is it fixed?');
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-4000-8000-0000000c0c01'::uuid, 'Yes', v_kyle, now() - interval '4 minutes',
+    '+14785553001', v_business);
+  v_reply := r.out_conversation_message_id;
+  select * into r from public.desk_confirm_conversation_text(v_reply, v_org);
+  assert r.out_status = 'confirmed', 'round 2: reply confirmed';
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMr2out1', now() - interval '4 minutes');
+  assert public.desk_record_text_delivery('SMr2out1', 'undelivered', '30003', now() - interval '3 minutes')
+    = 'applied', 'round 2: undelivered';
+
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, now(), v_business);
+  assert r.out_status = 'claimed', 'round 2: retry claimed';
+  v_retry := r.out_conversation_message_id;
+  assert public.desk_record_text_delivery('SMr2out1', 'delivered', null, now()) = 'applied',
+    'round 2: the original''s late delivered';
+
+  select * into r from public.desk_confirm_conversation_text(v_retry, v_org);
+  assert r.out_status = 'not_retryable' and r.out_to_number is null,
+    'round 2: retry withdrawn at the re-check, got ' || r.out_status;
+  assert not exists (select 1 from public.text_conversation_messages where id = v_retry),
+    'round 2: the retry claim is gone';
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, now(), v_business);
+  assert r.out_status = 'not_failed', 'round 2: nothing to retry now';
+end $$;
+reset role;
+
+-- 33b. A save that read the client's numbers before another save added one.
+--      The first save (racer6, removing every number) waits on the
+--      client's lock held here; this session adds a number and commits.
+--      The first save then holds no lock for that number, so it refuses
+--      (40001) instead of removing it unchecked.
+begin;
+select pg_advisory_xact_lock(
+  hashtextextended('contact_phone_numbers:00000000-0000-0000-0000-00000000c0c2', 0)) \g /dev/null
+select dblink_connect('racer6', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer6', $q$
+  select count(*) from public.replace_contact_phones(
+    '00000000-0000-0000-0000-00000000c0c2'::uuid, '[]'::jsonb)
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer6') = 1, 'save race: the first save waits for the client''s lock';
+end $$;
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c0c2', 'Dinesh', '+14785553102');
+commit;
+do $$
+begin
+  perform * from dblink_get_result('racer6', false) as t(n bigint);
+  assert dblink_error_message('racer6') like '%numbers changed during the save%',
+    'save race: refused, got ' || coalesce(dblink_error_message('racer6'), 'no error');
+  assert (select count(*) from public.contact_phone_numbers
+    where organization_id = '00000000-0000-0000-0000-00000000c0c2') = 2,
+    'save race: nothing removed';
+end $$;
+select dblink_disconnect('racer6') \g /dev/null
+
+-- A save that starts afresh locks every number and goes through.
+set role service_role;
+select count(*) from public.replace_contact_phones('00000000-0000-0000-0000-00000000c0c2'::uuid,
+  jsonb_build_array(jsonb_build_object('contact_name', 'Jared', 'phone_e164', '+14785553101'))) \g /dev/null
+reset role;
+do $$
+begin
+  assert (select array_agg(phone_e164) from public.contact_phone_numbers
+    where organization_id = '00000000-0000-0000-0000-00000000c0c2') = array['+14785553101'],
+    'save race: a fresh save applies';
+end $$;
+
 \o
 select 'ticket_desk database tests passed';
