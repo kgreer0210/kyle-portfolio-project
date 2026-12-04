@@ -120,29 +120,40 @@ export default function ChatView({
   // space above the view plus `bottomGap`, measured here. Where the browser
   // has a visual viewport (iOS Safari's on-screen keyboard shrinks it but
   // not the layout viewport, so vh/svh/dvh all stay too tall), the height
-  // follows its visible bottom instead (offsetTop + height), so the reply
-  // box stays above the keyboard. Without it the CSS chain alone applies.
+  // is what is visible below the view's top instead, both measured in the
+  // layout viewport's space: its visible bottom (offsetTop + height) minus
+  // the view's on-screen top (0 once scrolled above it), so the reply box
+  // stays above the keyboard. The CSS min-height is clamped to that, or it
+  // would push the box under the keyboard. Measured again when the page or
+  // the visual viewport scrolls or resizes. Without it the CSS chain alone
+  // applies.
   useEffect(() => {
     const section = sectionRef.current;
     if (!fullHeight || !section) return;
     const viewport = typeof window.visualViewport === "object" ? window.visualViewport : null;
     const measure = () => {
-      const top = Math.max(0, section.getBoundingClientRect().top + window.scrollY);
+      const rectTop = section.getBoundingClientRect().top;
+      const top = Math.max(0, rectTop + window.scrollY);
       section.style.setProperty("--chat-top", `calc(${Math.round(top)}px + ${bottomGap})`);
       if (viewport) {
-        const visibleBottom = Math.round(viewport.offsetTop + viewport.height);
-        section.style.height = `calc(${visibleBottom}px - var(--chat-top, 0px))`;
+        const available = Math.round(viewport.offsetTop + viewport.height - Math.max(0, rectTop));
+        const height = `calc(${Math.max(0, available)}px - ${bottomGap})`;
+        section.style.height = height;
+        section.style.minHeight = `min(22rem, ${height})`;
       }
     };
     measure();
     window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, { passive: true });
     viewport?.addEventListener("resize", measure);
     viewport?.addEventListener("scroll", measure);
     return () => {
       window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure);
       viewport?.removeEventListener("resize", measure);
       viewport?.removeEventListener("scroll", measure);
       section.style.removeProperty("height");
+      section.style.removeProperty("min-height");
     };
   }, [fullHeight, bottomGap]);
 

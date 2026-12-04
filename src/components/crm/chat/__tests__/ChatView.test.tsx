@@ -290,7 +290,7 @@ describe("ChatView in admin mode", () => {
     try {
       const { unmount } = render(<ChatView mode="admin" items={timeline} bottomGap="1.5rem" />);
       const section = screen.getByRole("log").closest("section")!;
-      expect(section.style.height).toBe("calc(700px - var(--chat-top, 0px))");
+      expect(section.style.height).toBe("calc(700px - 1.5rem)");
 
       // The keyboard opens: the visual viewport shrinks, the layout viewport doesn't.
       act(() => {
@@ -298,17 +298,61 @@ describe("ChatView in admin mode", () => {
         viewport.dispatchEvent(new Event("resize"));
       });
       expect(window.innerHeight).toBe(800);
-      expect(section.style.height).toBe("calc(380px - var(--chat-top, 0px))");
+      expect(section.style.height).toBe("calc(380px - 1.5rem)");
 
       // Safari scrolls the visual viewport to the focused box.
       act(() => {
         viewport.offsetTop = 120;
         viewport.dispatchEvent(new Event("scroll"));
       });
-      expect(section.style.height).toBe("calc(500px - var(--chat-top, 0px))");
+      expect(section.style.height).toBe("calc(500px - 1.5rem)");
       unmount();
     } finally {
       Reflect.deleteProperty(window, "visualViewport");
+    }
+  });
+
+  it("measures its top and the visible bottom in the same (viewport) space, on a scrolled page below a header", () => {
+    const viewport = Object.assign(new EventTarget(), { height: 700, offsetTop: 0 });
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: viewport });
+    const scrollY = Object.getOwnPropertyDescriptor(window, "scrollY");
+    Object.defineProperty(window, "scrollY", { configurable: true, value: 400 });
+    let top = 150;
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(() => ({ top }) as DOMRect);
+    try {
+      const { unmount } = render(<ChatView mode="admin" items={timeline} bottomGap="1.5rem" />);
+      const section = screen.getByRole("log").closest("section")!;
+      // 150px of header still on screen: the rest of the visible 700px, whatever the page's scroll.
+      expect(section.style.height).toBe("calc(550px - 1.5rem)");
+
+      // The page scrolls the header away: measured again on the window's scroll.
+      act(() => {
+        top = -40;
+        window.dispatchEvent(new Event("scroll"));
+      });
+      expect(section.style.height).toBe("calc(700px - 1.5rem)");
+
+      // The keyboard leaves less than the CSS min-height (22rem): the min-height
+      // is clamped to what's visible, so the reply box stays above the keyboard.
+      act(() => {
+        top = 60;
+        viewport.height = 260;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+      expect(section.style.height).toBe("calc(200px - 1.5rem)");
+      // (A calc() nested in min() serializes without its calc.)
+      expect(section.style.minHeight).toBe("min(22rem, 200px - 1.5rem)");
+
+      unmount();
+      expect(section.style.height).toBe("");
+      expect(section.style.minHeight).toBe("");
+    } finally {
+      rect.mockRestore();
+      Reflect.deleteProperty(window, "visualViewport");
+      if (scrollY) Object.defineProperty(window, "scrollY", scrollY);
+      else Reflect.deleteProperty(window, "scrollY");
     }
   });
 });
