@@ -117,43 +117,7 @@ describe("Supabase ticket store: receiveClientTextIntake", () => {
   });
 });
 
-describe("Supabase ticket store: splitText and assignUnmatchedTexts", () => {
-  it("splitText returns the new Ticket the RPC created, with no separate read", async () => {
-    const { store, rpc, from } = storeWith({
-      data: [{ ticket_id: ticketRow.id, ticket_number: 42, reply_message_id: "m-1", out_ticket: ticketRow }],
-      error: null,
-    });
-
-    const result = await store.splitText({
-      claim: { providerMessageId: "SMkyle", body: "#new", receivedAt: claim.receivedAt },
-      messageId: "m-0",
-      fromTicketId: "33333333-3333-4333-8333-333333333333",
-      title: "Synthetic title",
-      reply: null,
-      at: claim.receivedAt,
-    });
-
-    expect(result).toEqual({
-      ticket: expect.objectContaining({ id: ticketRow.id, number: 42, organizationName: "Acme" }),
-      replyMessageId: "m-1",
-    });
-    expect(rpc).toHaveBeenCalledWith("desk_split_text", expect.any(Object));
-    expect(from).not.toHaveBeenCalled();
-  });
-
-  it("splitText maps no row to null", async () => {
-    const { store } = storeWith({ data: [], error: null });
-    const result = await store.splitText({
-      claim: { providerMessageId: "SMkyle", body: "#new", receivedAt: claim.receivedAt },
-      messageId: "m-0",
-      fromTicketId: "t",
-      title: "t",
-      reply: null,
-      at: claim.receivedAt,
-    });
-    expect(result).toBeNull();
-  });
-
+describe("Supabase ticket store: assignUnmatchedTexts", () => {
   it("assignUnmatchedTexts returns the assigned Ticket the RPC created, with no separate read", async () => {
     const { store, from } = storeWith({
       data: [{ out_status: "assigned", out_ticket_id: ticketRow.id, out_saved_contact: true, out_ticket: ticketRow }],
@@ -295,52 +259,6 @@ describe("Supabase ticket store: Notion task create claim", () => {
 });
 
 describe("Supabase ticket store: Relay alerts", () => {
-  it("counts a pending alert as routable and marks it pending", async () => {
-    const record: Array<[string, unknown[]]> = [];
-    const store = createSupabaseTicketStore({
-      from: vi.fn(() =>
-        chain(
-          {
-            data: {
-              ticket_id: "t1",
-              unmatched_text_id: null,
-              message_id: null,
-              body: "[#1 Acme] hi",
-              sent_at: "2026-12-02T15:00:00+00:00",
-              provider_message_id: null,
-              pending: true,
-            },
-            error: null,
-          },
-          record,
-        ),
-      ),
-    } as unknown as StoreClient);
-
-    const alert = await store.findLatestRelayAlert({ since: "2026-11-25T15:00:00.000Z" });
-
-    expect(alert).toMatchObject({ ticketId: "t1", providerMessageId: null, pending: true });
-    expect(alert).not.toHaveProperty("conversationMessageId");
-    expect(record).toContainEqual(["or", ["provider_message_id.not.is.null,pending.is.true"]]);
-  });
-
-  it("finds any pending alert in the window, not only the latest", async () => {
-    const record: Array<[string, unknown[]]> = [];
-    const store = createSupabaseTicketStore({
-      from: vi.fn(() => chain({ data: null, count: 1, error: null } as never, record)),
-    } as unknown as StoreClient);
-
-    expect(await store.hasPendingRelayAlert({ since: "2026-11-25T15:00:00.000Z" })).toBe(true);
-    expect(record).toContainEqual(["eq", ["pending", true]]);
-    expect(record).toContainEqual(["gte", ["sent_at", "2026-11-25T15:00:00.000Z"]]);
-    expect(record.some(([method]) => method === "limit" || method === "order")).toBe(false);
-
-    const none = createSupabaseTicketStore({
-      from: vi.fn(() => chain({ data: null, count: 0, error: null } as never)),
-    } as unknown as StoreClient);
-    expect(await none.hasPendingRelayAlert({ since: "2026-11-25T15:00:00.000Z" })).toBe(false);
-  });
-
   it("logs an alert as pending before the send, and finishes only a pending one", async () => {
     const record: Array<[string, unknown[]]> = [];
     const store = createSupabaseTicketStore({
@@ -446,5 +364,54 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
       p_organization_id: "o",
       p_pending_group_id: "g",
     });
+  });
+});
+
+describe("Supabase ticket store: claimKylePhoneText", () => {
+  const kyleClaim = {
+    providerMessageId: "SMkyle1",
+    fromNumber: "+14785550199",
+    receivedAt: "2026-12-02T15:00:00.000Z",
+  };
+
+  it("inserts the claim alone into inbound_texts, linked to nothing", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const from = vi.fn(() => chain({ data: null, error: null }, record));
+    const store = createSupabaseTicketStore({ from } as unknown as StoreClient);
+
+    expect(await store.claimKylePhoneText(kyleClaim)).toBe(true);
+    expect(from).toHaveBeenCalledWith("inbound_texts");
+    expect(record).toEqual([
+      [
+        "insert",
+        [{ provider_message_id: "SMkyle1", from_number: "+14785550199", received_at: kyleClaim.receivedAt }],
+      ],
+    ]);
+  });
+
+  it("reports a claimed MessageSid (a retried webhook) as false", async () => {
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, error: { code: "23505", message: "duplicate" } })),
+    } as unknown as StoreClient);
+    expect(await store.claimKylePhoneText(kyleClaim)).toBe(false);
+  });
+
+  it("throws on any other error, carrying no database message", async () => {
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, error: { code: "42501", message: "+14785550188" } })),
+    } as unknown as StoreClient);
+    await expect(store.claimKylePhoneText(kyleClaim)).rejects.toThrow(/^claim Kyle's phone text failed$/);
+  });
+});
+
+describe("Supabase ticket store: listUnfinishedTicketFollowUps", () => {
+  it("lists only assignment follow-ups, never a retired split", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: [{ ticket_id: "t1" }], error: null }, record)),
+    } as unknown as StoreClient);
+
+    expect(await store.listUnfinishedTicketFollowUps(7)).toEqual(["t1"]);
+    expect(record).toContainEqual(["eq", ["kind", "assignment"]]);
   });
 });

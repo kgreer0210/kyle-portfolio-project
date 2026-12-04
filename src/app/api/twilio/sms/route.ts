@@ -1,4 +1,4 @@
-import { after, NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { getSiteUrl } from "@/lib/crm";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import { emptyTwimlResponse, getTwilioConfig } from "@/lib/twilio";
@@ -15,8 +15,9 @@ const WEBHOOK_PATH = "/api/twilio/sms";
  * Messaging Service's incoming-message webhook as an HTTP POST to exactly
  * `${NEXT_PUBLIC_SITE_URL}/api/twilio/sms`: the signature covers that URL.
  * Rejects bad signatures before anything else, then hands the text to the
- * ticket desk: Kyle's personal phone sends Relay replies, anyone else a
- * client text. Triage and Kyle's alert run after the response.
+ * ticket desk: a text from Kyle's personal phone gets one auto-answer
+ * pointing him to the Inbox (nothing is relayed); anyone else's is a client
+ * text.
  */
 export async function POST(request: NextRequest) {
   const rawBody = await request.text();
@@ -29,8 +30,7 @@ export async function POST(request: NextRequest) {
         config: getTwilioConfig(),
         url,
         receiveClientText: (input) => createProductionTicketDesk().receiveClientText(input),
-        receiveRelayReply: (input) => createProductionTicketDesk().receiveRelayReply(input),
-        runAfter: (task) => after(task),
+        receiveKylePhoneText: (input) => createProductionTicketDesk().receiveKylePhoneText(input),
       },
     );
 

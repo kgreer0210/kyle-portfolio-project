@@ -67,16 +67,11 @@ export function isCarrierKeyword(body: string): boolean {
 /**
  * Whether the desk may message the client about a Ticket on this Channel.
  * A Logged ticket is silent: Kyle keeps that conversation on his personal
- * phone, so no acknowledgement, Relay alert reply, reply delivery or Done
- * notice ever reaches the client (GLOSSARY.md, "Logged ticket"). Every
- * client-facing send, email or text, must check this.
+ * phone, so no reply delivery or Done notice (GLOSSARY.md, "Logged ticket"). Every client-facing send, email or text, must check this.
  */
 export function messagesClient(channel: TicketChannel): boolean {
   return channel !== "logged";
 }
-
-/** A Relay reply is accepted only if it answers an alert this recent (ADR-0002). */
-export const RELAY_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Whether Kyle gets Relay alerts about a Ticket on this Channel. Logged
@@ -126,31 +121,6 @@ export function newTicketAlertText(ticket: { title: string; description: string 
   return `${title}: ${description}`;
 }
 
-/**
- * How Kyle's text reply is routed: plain (the Ticket in his latest alert),
- * `#12 …` (Ticket 12), or `#new …` (split the client's latest text into a
- * new Ticket). `body` is the reply without the prefix; it may be empty.
- */
-export type RelayReplyRoute =
-  | { kind: "latest"; body: string }
-  | { kind: "number"; number: number; body: string }
-  | { kind: "new"; body: string };
-
-export function parseRelayReply(text: string): RelayReplyRoute {
-  const trimmed = text.trim();
-  const split = /^#new\b[\s:,-]*/i.exec(trimmed);
-  if (split) return { kind: "new", body: trimmed.slice(split[0].length).trim() };
-  const numbered = /^#(\d{1,9})\b[\s:,-]*/.exec(trimmed);
-  if (numbered) {
-    return {
-      kind: "number",
-      number: Number.parseInt(numbered[1], 10),
-      body: trimmed.slice(numbered[0].length).trim(),
-    };
-  }
-  return { kind: "latest", body: trimmed };
-}
-
 function relayExcerpt(text: string): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
   return oneLine.length <= RELAY_EXCERPT_MAX
@@ -170,6 +140,11 @@ function alertExcerpt(text: string): string {
 
 function adminUrl(siteUrl: string, path: string): string {
   return `${siteUrl.replace(/\/+$/, "")}${path}`;
+}
+
+/** The admin Inbox: every client's text conversation. */
+export function adminInboxUrl(siteUrl: string): string {
+  return adminUrl(siteUrl, "/admin/inbox");
 }
 
 /** A client's text conversation in the admin Inbox. */
@@ -215,9 +190,12 @@ export function formatUnmatchedAlert(fromNumber: string, url: string): string {
   return `[unknown] ${fromNumber}\n${url}`;
 }
 
-/** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */
-export function isIgnoreReply(text: string): boolean {
-  return /^ignore[.!]?$/i.test(text.trim());
+/**
+ * The one answer to a text from Kyle's personal phone to the Business
+ * number. Replies go out from the admin; nothing he texts there is relayed.
+ */
+export function kylePhoneAutoAnswer(inboxUrl: string): string {
+  return `KYGR Solutions: Replies go out from the admin now, so this text went to no one. Open your Inbox: ${inboxUrl}`;
 }
 
 /**

@@ -7,8 +7,8 @@ import { normalizePhoneNumber } from "@/lib/contactPhones";
 import type {
   ClientTextInput,
   ClientTextResult,
-  RelayReplyInput,
-  RelayReplyResult,
+  KylePhoneTextInput,
+  KylePhoneTextResult,
 } from "@/lib/ticketDesk/desk";
 import { verifyTwilioSignature, type TwilioConfig } from "@/lib/twilio";
 
@@ -17,15 +17,13 @@ export interface InboundSmsDeps {
   /** The public URL Twilio called, which the signature covers. */
   url: string;
   receiveClientText(input: ClientTextInput): Promise<ClientTextResult>;
-  /** A text from Kyle's personal phone: a Relay reply (ADR-0002). */
-  receiveRelayReply(input: RelayReplyInput): Promise<RelayReplyResult>;
-  /** Run work after the response is sent (Next's `after()`). */
-  runAfter(task: () => Promise<void>): void;
+  /** A text from Kyle's personal phone: a keyword, or one auto-answer. */
+  receiveKylePhoneText(input: KylePhoneTextInput): Promise<KylePhoneTextResult>;
 }
 
 export type InboundSmsOutcome =
   | ClientTextResult["status"]
-  | `relay_${RelayReplyResult["status"]}`
+  | `kyle_${KylePhoneTextResult["status"]}`
   | "malformed"
   | "not_configured"
   | "invalid_signature";
@@ -57,16 +55,12 @@ export async function handleInboundSms(
   }
 
   if (deps.config.kylePersonalPhone && from === deps.config.kylePersonalPhone) {
-    // Kyle's personal phone: never a client text, always a Relay reply.
-    const reply = await deps.receiveRelayReply({
+    // Kyle's personal phone: never a client text, and never relayed.
+    const handled = await deps.receiveKylePhoneText({
       body: params.get("Body") ?? "",
       providerMessageId,
     });
-    // A split's follow-up, or a retried `#new` resuming one an earlier
-    // attempt didn't finish.
-    if (reply.status === "split") deps.runAfter(reply.followUp);
-    if (reply.status === "duplicate" && reply.followUp) deps.runAfter(reply.followUp);
-    return { status: 200, outcome: `relay_${reply.status}` };
+    return { status: 200, outcome: `kyle_${handled.status}` };
   }
 
   const mediaCount = Number.parseInt(params.get("NumMedia") ?? "0", 10);

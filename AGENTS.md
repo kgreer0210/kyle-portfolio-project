@@ -266,7 +266,7 @@ Admin routes validate params and bodies with zod before any query
 Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
-`receiveClientText`, `receiveRelayReply`, `createLoggedTicket`,
+`receiveClientText`, `receiveKylePhoneText`, `createLoggedTicket`,
 `recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
 `sendText`, `welcomeContactNumber`, `resendWelcomeText`, `assignUnmatchedText`,
 `ignoreUnmatchedText`). Do not add state or
@@ -338,8 +338,8 @@ a failed connection (its default, `rc=1&rp=ct`), never a 500 or a timeout,
 and a text whose request failed is lost (only a log line remains). Every
 retry is safe: each desk write is keyed by the MessageSid. Every "Twilio
 retries" below assumes this override. It then calls the desk's
-`receiveClientText`, or `receiveRelayReply` for texts from
-`KYLE_PERSONAL_PHONE` (which never become client Tickets):
+`receiveClientText`, or `receiveKylePhoneText` for texts from
+`KYLE_PERSONAL_PHONE` (which never become client Tickets or Pending texts):
 
 - The sender is matched to a client by `contact_phone_numbers`. A text from
   a number not saved to any client becomes an Unmatched text, never a Ticket
@@ -379,9 +379,8 @@ retries" below assumes this override. It then calls the desk's
   recently active one (Waiting reopens to Open). Otherwise it is a Pending
   text, grouped with the client's other Pending texts, for Kyle to handle
   from `/admin/inbox`. No acknowledgement is sent. Kyle's Relay alert links
-  to the Ticket or the conversation; a Relay reply to a Pending-text alert is
-  refused (`pending_text`).
-- Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
+  to the Ticket or the conversation.
+- Kyle's public replies on a Text Ticket (admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
   number, instead of a client email. The number must still be saved to the
   Ticket's client with texting on; a former contact, a number now saved to
@@ -401,14 +400,14 @@ retries" below assumes this override. It then calls the desk's
   (478) 777-5799 or email me at kylegreer@kygrsolutions.com"
   (`src/lib/crm-notifications.ts`).
 
-### Relay alerts and Relay replies (ADR-0002)
+### Relay alerts and Kyle's phone (ADR-0002)
 
 Kyle gets no Ticket emails. Every new Ticket and every new client message, on
 any Channel except Logged, is texted to `KYLE_PERSONAL_PHONE` as a Relay alert.
 The gate is the incoming message's Channel: a client's text to the Business
 number that joins a Logged ticket still alerts Kyle, or nobody would see it.
-An alert suppressed because Kyle's phone opted out is not logged, so no
-Relay reply can follow it. An example alert:
+An alert suppressed because Kyle's phone opted out is not logged. An example
+alert:
 `[#12 Acme] can you swap the hero image?`. A new Ticket's alert is sent
 after triage and carries its triage flags (`⚠ likely out of scope`,
 `⚠ urgent`, `⚠ major work`, `⚠ missing info`); later alerts don't. Format and
@@ -416,98 +415,44 @@ flags live in `src/lib/ticketDesk/rules.ts`. Each alert is logged in
 `relay_alerts` (Ticket, message, text, time sent, Twilio SID; admins read,
 service role writes). The row is written as `pending` right before the send
 (`startRelayAlert`; if that write fails nothing is sent) and finished with
-Twilio's answer after it (`finishRelayAlert`). Only an alert Twilio accepted
-(a non-null SID) or one still pending can be answered: one the gateway
-didn't send (`SMS_GATEWAY_MODE` not `live`) or Twilio refused is logged for
-the record, but reply routing and the 7-day guard skip it. An alert that
-stays pending (a timeout, or a failed save after Twilio took it) may be on
-Kyle's phone, so a plain, `#new` or IGNORE reply while any alert from the
-last 7 days is still pending, his latest or an earlier one, is rejected
-(`unconfirmed_alert`, `hasPendingRelayAlert`: he is asked to start with the
-ticket number) instead of being routed by his latest alert. Pending rows are
-never expired or cleared automatically: after an uncertain send, Kyle needs
-`#12 …` for every reply until that row is finished or is older than 7 days.
-A numbered reply is unaffected.
-Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
+Twilio's answer after it (`finishRelayAlert`). An alert the gateway didn't
+send (`SMS_GATEWAY_MODE` not `live`) or Twilio refused is logged for the
+record. Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
 
-Kyle's text back to the Business number is a Relay reply:
+Kyle never replies to clients from his phone; replies go out from the admin.
+The Relay reply path (plain, `#12`, `#new` and IGNORE routing) is retired;
+`relay_replies` and its rows stay as read-only history, and the old
+`desk_split_text`, `desk_post_relay_reply` and
+`desk_ignore_unmatched_text_by_relay` database functions are no longer
+called. A text from `KYLE_PERSONAL_PHONE` to the Business number
+(`receiveKylePhoneText`):
 
-- A plain reply goes to the Ticket in his most recent alert; `#12 …` goes to
-  Ticket 12; `#new …` splits the client's latest Business-number text that
-  joined the alerted Ticket (any Channel; never a Ticket's opener: the text
-  that opened a Text Ticket, or one already split off) into a new Text
-  Ticket. The text's message moves to the new Ticket with its
-  `inbound_texts` link (found by `inbound_texts.message_id`), which is
-  marked as the new Ticket's opener (`opens_ticket`) so no later `#new`
-  moves it again; only texts that join afterwards can be split. Both
-  Tickets get an internal note, and it replies there if text follows. The
-  split, Kyle's reply on the new Ticket and the reply's log row commit
-  together (`desk_split_text`), so it happens once. The function returns
-  the new Ticket row (never read it back after the commit) and records a
-  `ticket_follow_ups` row. The new Ticket is triaged after the response,
-  then Kyle's alert with its number and triage flags goes out, then its
-  Notion task.
-- Follow-ups (`ticket_follow_ups`, kind `split` or `assignment`): the steps
-  after a `#new` or an Unmatched assignment commits (delivering Kyle's
-  reply, triage, the split alert, the Notion task, the welcome text) are
-  claimed with `desk_claim_ticket_follow_up` (a 10-minute lease). Each
-  send (Kyle's reply to the client, Kyle's confirming alert) has two marks:
-  `*_attempted_at` is set right before the send, and only after it
-  succeeds is it marked delivered (`reply_delivered_at`,
-  `kyle_alerted_at`). A send that failed clears its attempt, so a retry
-  sends it again. An attempt with no outcome (the request died mid-send) is
-  uncertain and is never sent again: it is settled as sent, and for the
-  reply Kyle gets a text saying it may not have reached the client. A
-  request that finds another one already started a send doesn't settle it
-  or close the follow-up: it stays open, and a resume after the lease finds
-  the attempt and treats it as uncertain. A provider error whose outcome is
-  unknown (`providerOutcomeUncertain` in `rules.ts`: a timeout, a lost
-  connection, or a 408/500/502/504) counts as possibly done, never as
-  failed: the split alert is settled, not resent. Only a refusal (any other
-  status Twilio or Notion sent back) is retried. On a
-  resume, Kyle's reply is read back first (a failed read leaves it owed; a
-  deleted message or missing admin profile texts Kyle a notice). Triage's
-  summary and flags are saved on the follow-up (`ticket_follow_ups.triage`)
-  before the Ticket is marked triaged, so a resume after triage still has
-  them for Kyle's alert. The follow-up is marked done only when every send
-  is settled, triage ran (a failed run or save leaves the Ticket untriaged
-  and is run again; triage that is off counts as done) and the Notion task
-  and welcome text didn't fail; otherwise it stays open. A retry that finds the committed `#new` or assignment
-  resumes the unfinished steps, and the daily cron
-  (`/api/cron/notion-sync`, `resumeUnfinishedFollowUps`) resumes any left
-  unfinished in the last 7 days. The cron runs `syncNotionTasks` first and
-  gives the sweep a deadline inside `maxDuration`, so a slow sweep never
-  delays closing Tickets done in Notion. Any route that can run triage must
-  be in `outputFileTracingIncludes` in `next.config.ts` (it reads
-  `ticket-triage.md`).
-- It is accepted only if it answers an alert from the last 7 days (for `#12`,
-  an alert about Ticket 12). This guards against caller-ID spoofing. Never
-  log or treat any other text as an alert.
-- The reply is posted as Kyle's public message (his admin profile, Channel
-  `text`) and delivered on the Ticket's Channel: SMS for Text Tickets, email
-  to the client contacts for Portal and Email Tickets. If the SMS isn't sent
-  (opted out, texting off, gateway disabled, Twilio error) it is emailed
-  instead.
-- Every reply is logged in `relay_replies` by Twilio `MessageSid` (so a
-  retried webhook posts once) with its outcome: relayed, split, ignored, or
-  rejected plus the reason. The row is the claim and is only ever written
-  with its outcome, never as a bare claim: with Kyle's message
-  (`desk_post_relay_reply`), with the split (`desk_split_text`), with the
-  dismissal for IGNORE (`desk_ignore_unmatched_text_by_relay`), or as one
-  insert for a rejected reply. Routing before that only reads. So an
-  interrupted request leaves nothing and the retry does the work; a retry
-  after the commit finds the row. Delivery failures after the commit are logged, not retried. A rejected reply also texts Kyle a short notice (not an
-  alert, so it can't be answered).
-- A carrier keyword (STOP, START, HELP, ...) from Kyle's phone is handled as
-  a keyword (consent row; Twilio sends the reply), never relayed to a
-  client.
-- If the latest alert is an "[unknown]" alert, IGNORE dismisses that
-  Unmatched text (outcome `ignored`). The dismissal and the log row are
-  one transaction that checks the MessageSid first, so a retried IGNORE
-  that is now routed to a newer "[unknown]" alert dismisses nothing. Any
-  other reply is rejected
-  (`unmatched_text`) so nothing reaches an unknown number, unless Kyle has
-  already assigned it, in which case the reply goes to its Ticket.
+- A carrier keyword (STOP, START, HELP, ...) is handled as from any number
+  (consent row; Twilio sends the reply).
+- Anything else is claimed by its `MessageSid` in `inbound_texts` (linked to
+  nothing) and answered once with `kylePhoneAutoAnswer` (in `rules.ts`, with
+  the Inbox link). Nothing is relayed to a client and nothing else is
+  written; a retried webhook finds the claim and sends nothing. The answer
+  goes out after the claim, so a failed send is logged, never repeated.
+
+Follow-ups (`ticket_follow_ups`, kind `assignment`): the steps after an
+Unmatched assignment commits (triage, the Notion task, the welcome text) are
+claimed with `desk_claim_ticket_follow_up` (a 10-minute lease). Triage's
+result is saved on the follow-up (`ticket_follow_ups.triage`) before the
+Ticket is marked triaged, so a resume after triage still has the Notion
+summary. The follow-up is marked done only when triage ran (a failed run or
+save leaves the Ticket untriaged and is run again; triage that is off counts
+as done) and the Notion task and welcome text didn't fail; otherwise it
+stays open. A provider error whose outcome is unknown
+(`providerOutcomeUncertain` in `rules.ts`: a timeout, a lost connection, or
+a 408/500/502/504) counts as possibly done, never as failed. Assigning again
+resumes the unfinished steps, and the daily cron (`/api/cron/notion-sync`,
+`resumeUnfinishedFollowUps`) resumes any left unfinished in the last 7 days.
+The cron runs `syncNotionTasks` first and gives the sweep a deadline inside
+`maxDuration`, so a slow sweep never delays closing Tickets done in Notion.
+Any route that can run triage must be in `outputFileTracingIncludes` in
+`next.config.ts` (it reads `ticket-triage.md`). Older `split` follow-ups are
+no longer resumed.
 
 ### Unmatched texts
 
@@ -540,8 +485,8 @@ to the sender.
   writes nothing and returns `matched`, and the desk routes the text as a
   client text (joined to an open Ticket, or Pending).
 - Ignoring one (the admin list's Ignore button,
-  `POST /api/admin/unmatched-texts/[id]/ignore`, or an IGNORE Relay reply)
-  only marks it `ignored`; nothing else happens.
+  `POST /api/admin/unmatched-texts/[id]/ignore`) only marks it `ignored`;
+  nothing else happens.
 
 Email replies and the admin Ticket page remain as backup reply paths.
 

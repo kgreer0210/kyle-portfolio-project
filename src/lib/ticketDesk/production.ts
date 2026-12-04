@@ -20,12 +20,9 @@ import type {
   DeskTicket,
   Mailer,
   NotionTaskStatus,
-  RelayAlert,
-  RelayReplyOutcome,
   TextContact,
   TicketFollowUp,
   FollowUpTriage,
-  TicketFollowUpSend,
   TicketNotionTask,
   TicketPatch,
   TicketStore,
@@ -366,6 +363,19 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data === true;
     },
 
+    async claimKylePhoneText(claim) {
+      // The claim alone, linked to nothing: a retried webhook hits the
+      // unique MessageSid and answers nothing twice.
+      const { error } = await supabase.from("inbound_texts").insert({
+        provider_message_id: claim.providerMessageId,
+        from_number: claim.fromNumber,
+        received_at: claim.receivedAt,
+      });
+      if (!error) return true;
+      if (error.code === "23505") return false;
+      throw safeOperationError("claim Kyle's phone text", error);
+    },
+
     async findTextNumberForTicket(ticketId) {
       const { data, error } = await supabase
         .from("inbound_texts")
@@ -435,20 +445,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("record client text result", error);
     },
 
-    async findRelayReply(providerMessageId) {
-      const { data, error } = await supabase
-        .from("relay_replies")
-        .select("outcome, ticket_id")
-        .eq("provider_message_id", providerMessageId)
-        .maybeSingle();
-      if (error) throw safeOperationError("findRelayReply", error);
-      if (!data) return null;
-      return {
-        outcome: data.outcome as RelayReplyOutcome["outcome"],
-        ticketId: (data.ticket_id as string | null) ?? null,
-      };
-    },
-
     async claimTicketFollowUp(ticketId) {
       const { data, error } = await supabase.rpc("desk_claim_ticket_follow_up", {
         p_ticket_id: ticketId,
@@ -459,13 +455,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return {
         ticketId: row.ticket_id as string,
         kind: row.kind as TicketFollowUp["kind"],
-        splitFromTicketId: (row.split_from_ticket_id as string | null) ?? null,
-        replyMessageId: (row.reply_message_id as string | null) ?? null,
         welcomePhone: (row.welcome_phone as string | null) ?? null,
-        replyAttempted: row.reply_attempted_at != null,
-        replyDelivered: row.reply_delivered_at != null,
-        kyleAlertAttempted: row.kyle_alert_attempted_at != null,
-        kyleAlerted: row.kyle_alerted_at != null,
         triage: toFollowUpTriage(row.triage),
       };
     },
@@ -485,6 +475,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       const { data, error } = await supabase
         .from("ticket_follow_ups")
         .select("ticket_id")
+        // Only assignments: a `split` (the retired Relay `#new`) is never resumed.
+        .eq("kind", "assignment")
         .is("done_at", null)
         .gte("created_at", createdCutoff)
         .or(`claimed_at.is.null,claimed_at.lt.${leaseCutoff}`)
@@ -492,40 +484,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .limit(50);
       if (error) throw safeOperationError("listUnfinishedTicketFollowUps", error);
       return (data ?? []).map((row) => row.ticket_id as string);
-    },
-
-    async getMessage(messageId) {
-      const { data, error } = await supabase
-        .from("ticket_messages")
-        .select(messageColumns)
-        .eq("id", messageId)
-        .maybeSingle();
-      if (error) throw safeOperationError("getMessage", error);
-      return data ? toDeskMessage(data) : null;
-    },
-
-    async startTicketFollowUpSend(ticketId, send) {
-      const { attempted, delivered } = followUpSendColumns[send];
-      const { data, error } = await supabase
-        .from("ticket_follow_ups")
-        .update({ [attempted]: new Date().toISOString() })
-        .eq("ticket_id", ticketId)
-        .is(attempted, null)
-        .is(delivered, null)
-        .select("ticket_id")
-        .maybeSingle();
-      if (error) throw safeOperationError("startTicketFollowUpSend", error);
-      return Boolean(data);
-    },
-
-    async settleTicketFollowUpSend(ticketId, send, outcome) {
-      const { attempted, delivered } = followUpSendColumns[send];
-      const { error } = await supabase
-        .from("ticket_follow_ups")
-        .update(outcome === "sent" ? { [delivered]: new Date().toISOString() } : { [attempted]: null })
-        .eq("ticket_id", ticketId)
-        .is(delivered, null);
-      if (error) throw safeOperationError("settleTicketFollowUpSend", error);
     },
 
     async markTicketFollowUpDone(ticketId) {
@@ -688,167 +646,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("discardRelayAlert", error);
     },
 
-    async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
-      // Alerts Twilio accepted (a provider SID) or still pending (outcome
-      // never recorded) can be answered; one known not to have gone can't.
-      let query = supabase
-        .from("relay_alerts")
-        .select(
-          "ticket_id, unmatched_text_id, conversation_message_id, message_id, body, sent_at, provider_message_id, pending",
-        )
-        .or("provider_message_id.not.is.null,pending.is.true")
-        .gte("sent_at", since);
-      if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
-      const { data, error } = await query
-        .order("sent_at", { ascending: false })
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (error) throw safeOperationError("findLatestRelayAlert", error);
-      if (!data) return null;
-      return {
-        ticketId: (data.ticket_id as string | null) ?? null,
-        ...(data.unmatched_text_id ? { unmatchedTextId: data.unmatched_text_id as string } : {}),
-        ...(data.conversation_message_id
-          ? { conversationMessageId: data.conversation_message_id as string }
-          : {}),
-        messageId: (data.message_id as string | null) ?? null,
-        body: data.body as string,
-        sentAt: data.sent_at as string,
-        providerMessageId: (data.provider_message_id as string | null) ?? null,
-        ...(data.pending === true ? { pending: true } : {}),
-      };
-    },
-
-    async hasPendingRelayAlert({ since }) {
-      const { count, error } = await supabase
-        .from("relay_alerts")
-        .select("id", { count: "exact", head: true })
-        .eq("pending", true)
-        .gte("sent_at", since);
-      if (error) throw safeOperationError("hasPendingRelayAlert", error);
-      return (count ?? 0) > 0;
-    },
-
-    async findTicketByNumber(number) {
-      const { data, error } = await supabase
-        .from("tickets")
-        .select(ticketColumns)
-        .eq("number", number)
-        .maybeSingle();
-      if (error) throw safeOperationError("findTicketByNumber", error);
-      return data ? toDeskTicket(data) : null;
-    },
-
-    async findAdminAuthor() {
-      const { data, error } = await supabase
-        .from("profiles")
-        .select("id, email")
-        .eq("role", "admin")
-        .order("created_at", { ascending: true })
-        .limit(20);
-      if (error) throw safeOperationError("findAdminAuthor", error);
-      const admins = (data ?? []) as Array<{ id: string; email: string }>;
-      const kyleEmails = getAdminNotificationEmails();
-      const admin =
-        admins.find((profile) => kyleEmails.includes(profile.email.toLowerCase())) ?? admins[0];
-      return admin ? { id: admin.id, email: admin.email } : null;
-    },
-
-    async findLatestJoinedText(ticketId) {
-      // The inbound text's direct link to the message it became.
-      const { data, error } = await supabase
-        .from("inbound_texts")
-        .select("from_number, message_id, ticket_messages(id, body)")
-        .eq("ticket_id", ticketId)
-        .not("message_id", "is", null)
-        // Never the Ticket's opener, including a text already split off.
-        .eq("opens_ticket", false)
-        .order("received_at", { ascending: false })
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (error) throw safeOperationError("find joined text", error);
-      const message = data?.ticket_messages as unknown as { id: string; body: string } | null;
-      if (!data || !message) return null;
-      return { messageId: message.id, body: message.body, fromNumber: data.from_number as string };
-    },
-
-    async splitText({ claim, messageId, fromTicketId, title, reply, at }) {
-      const { data, error } = await supabase.rpc("desk_split_text", {
-        p_relay_provider_message_id: claim.providerMessageId,
-        p_reply_text: claim.body,
-        p_received_at: claim.receivedAt,
-        p_message_id: messageId,
-        p_from_ticket_id: fromTicketId,
-        p_title: title,
-        p_author_id: reply?.authorId ?? null,
-        p_reply_body: reply?.body ?? null,
-        p_at: at,
-      });
-      if (error) throw safeOperationError("split text", error);
-      // The RPC returns the new Ticket itself: a read after the commit could
-      // fail and leave the split's follow-up for a retry to find.
-      const row = (
-        (data ?? []) as Array<{ reply_message_id: string | null; out_ticket: Record<string, unknown> | null }>
-      )[0];
-      if (!row) return null;
-      if (!row.out_ticket) throw safeOperationError("split text", null);
-      return { ticket: toDeskTicket(row.out_ticket), replyMessageId: row.reply_message_id ?? null };
-    },
-
-    async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
-      const { data, error } = await supabase.rpc("desk_post_relay_reply", {
-        p_provider_message_id: claim.providerMessageId,
-        p_reply_text: claim.body,
-        p_received_at: claim.receivedAt,
-        p_ticket_id: ticketId,
-        p_author_id: authorId,
-        p_body: body,
-        p_at: at,
-      });
-      if (error) throw safeOperationError("post relay reply", error);
-      return (data as string | null) ?? null;
-    },
-
-    async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {
-      const { data, error } = await supabase.rpc("desk_ignore_unmatched_text_by_relay", {
-        p_provider_message_id: claim.providerMessageId,
-        p_reply_text: claim.body,
-        p_received_at: claim.receivedAt,
-        p_unmatched_text_id: unmatchedTextId,
-        p_at: at,
-      });
-      if (error) throw safeOperationError("ignore unmatched text by relay", error);
-      switch (data) {
-        case "ignored":
-        case "already_assigned":
-        case "not_found":
-        case "duplicate":
-          return data;
-        default:
-          throw new SafeOperationError("ignore unmatched text by relay");
-      }
-    },
-
-    async recordRelayReply(claim, outcome) {
-      // The claim and its outcome in one insert: never a bare claim.
-      const { error } = await supabase.from("relay_replies").insert({
-        provider_message_id: claim.providerMessageId,
-        body: claim.body,
-        received_at: claim.receivedAt,
-        outcome: outcome.outcome,
-        reason: outcome.reason,
-        ticket_id: outcome.ticketId,
-        message_id: outcome.messageId,
-        unmatched_text_id: outcome.unmatchedTextId ?? null,
-      });
-      if (!error) return true;
-      // Unique violation on provider_message_id: a retried webhook.
-      if (error.code === "23505") return false;
-      throw safeOperationError("record relay reply", error);
-    },
-
     async recordUnmatchedText(input) {
       const { data, error } = await supabase.rpc("desk_record_unmatched_text", {
         p_provider_message_id: input.providerMessageId,
@@ -1009,11 +806,6 @@ function toFollowUpTriage(value: unknown): FollowUpTriage | null {
     : [];
   return { summary, flags };
 }
-
-const followUpSendColumns: Record<TicketFollowUpSend, { attempted: string; delivered: string }> = {
-  reply: { attempted: "reply_attempted_at", delivered: "reply_delivered_at" },
-  kyle_alert: { attempted: "kyle_alert_attempted_at", delivered: "kyle_alerted_at" },
-};
 
 const unmatchedTextColumns =
   "id, provider_message_id, from_number, body, received_at, outcome, organization_id, ticket_id, resolved_at";
