@@ -920,8 +920,9 @@ export interface OutboundSms {
 export interface SmsGateway {
   /**
    * Send a text from the Business number. `providerMessageId` is null when
-   * nothing was sent (the gateway is disabled until A2P approval). Throws
-   * on failure; see `providerOutcomeUncertain` for which errors mean the
+   * nothing was sent (the gateway is disabled until A2P approval), and
+   * only then: an accepted send whose answer has no usable MessageSid
+   * throws an uncertain error. Throws on failure; see `providerOutcomeUncertain` for which errors mean the
    * text may still have gone out.
    */
   send(message: OutboundSms): Promise<{ providerMessageId: string | null }>;

@@ -146,8 +146,15 @@ export function createTwilioSmsGateway(
         const error = (await response.json().catch(() => null)) as { code?: unknown } | null;
         throw new SafeOperationError("twilio send", safeTwilioCode(error?.code), response.status);
       }
-      const data = (await response.json().catch(() => null)) as { sid?: string } | null;
-      return { providerMessageId: data?.sid ?? null };
+      // Twilio took it (2xx), so it may go out: a body we can't read in
+      // time, or one without a MessageSid, is an unknown outcome (no
+      // status on the error), never "not sent", which would invite a
+      // second send.
+      const data = (await response.json().catch(() => null)) as { sid?: unknown } | null;
+      if (typeof data?.sid !== "string" || !data.sid) {
+        throw new SafeOperationError("twilio send (no MessageSid in the answer)");
+      }
+      return { providerMessageId: data.sid };
     },
   };
 }
