@@ -2278,10 +2278,13 @@ declare
 begin
   select id into v_reply from public.text_conversation_messages where provider_message_id = 'SMreply1';
 
-  assert public.desk_record_text_delivery('SMnobody', 'delivered', null, '2026-12-04 12:00Z') = 'unknown',
-    'delivery: unknown SID';
-  assert public.desk_record_text_delivery('SMinboxdismiss1', 'delivered', null, '2026-12-04 12:00Z') = 'unknown',
+  -- A SID no outbound text has (yet) is staged, not applied to anything.
+  assert public.desk_record_text_delivery('SMnobody', 'delivered', null, '2026-12-04 12:00Z') = 'staged',
+    'delivery: unknown SID staged';
+  assert public.desk_record_text_delivery('SMinboxdismiss1', 'delivered', null, '2026-12-04 12:00Z') = 'staged',
     'delivery: an inbound SID is not an outbound text';
+  assert (select delivery_status from public.text_conversation_messages
+          where provider_message_id = 'SMinboxdismiss1') is null, 'delivery: the inbound text is untouched';
   assert public.desk_record_text_delivery('SMreply1', 'sent', null, '2026-12-04 12:00Z') = 'applied',
     'delivery: sent applied';
   assert public.desk_record_text_delivery('SMreply1', 'queued', null, '2026-12-04 12:01Z') = 'stale',
@@ -2499,6 +2502,220 @@ begin
     = 'archived', 'dismiss race: the old group archived';
 end $$;
 select dblink_disconnect('racer10') \g /dev/null
+
+
+-- 32. Council round 1 fixes (20261204200000).
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c0b1', 'Council One', 'council-one'),
+  ('00000000-0000-0000-0000-00000000c0b2', 'Council Two', 'council-two');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c0b1', 'Gavin', '+14785552001'),
+  ('00000000-0000-0000-0000-00000000c0b1', 'Big Head', '+14785552002'),
+  ('00000000-0000-0000-0000-00000000c0b2', 'Richard', '+14785552101');
+
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c0b1'::uuid;
+  v_other uuid := '00000000-0000-0000-0000-00000000c0b2'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_business text := '+14787775799';
+  v_request uuid := '00000000-0000-4000-8000-0000000c0b01'::uuid;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000eb'::uuid;
+  v_reply uuid;
+  v_reply2 uuid;
+  v_retry uuid;
+  v_claim uuid;
+  v_outbound uuid;
+  r record;
+begin
+  -- An assigned Unmatched text has no to_number: the reply is still from
+  -- the Business number.
+  select * into r from public.desk_receive_client_text(
+    'SMcrin1', '+14785552001', null, '2026-12-06 10:00Z', v_org, 'is the site down?');
+  assert r.out_status = 'pending', 'council: pending text';
+
+  -- The reply box showed another number: nothing is claimed.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:01Z', '+14785552002', v_business);
+  assert r.out_status = 'number_changed' and r.out_to_number = '+14785552001',
+    'council: number changed, got ' || r.out_status;
+  assert not exists (select 1 from public.text_conversation_messages where request_id = v_request),
+    'council: number changed claims nothing';
+
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:01Z', '+14785552001', v_business);
+  assert r.out_status = 'claimed', 'council: claimed, got ' || r.out_status;
+  v_reply := r.out_conversation_message_id;
+  assert (select from_number from public.text_conversation_messages where id = v_reply) = v_business,
+    'council: from the Business number';
+
+  -- Repeats: in flight; another body or another client is a conflict.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:01:30Z', '+14785552001', v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'in_flight', 'council: repeat in flight';
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Something else', v_kyle, '2026-12-06 10:01:30Z', null, v_business);
+  assert r.out_status = 'conflict', 'council: another body is a conflict';
+  select * into r from public.desk_start_conversation_reply(
+    v_other, v_request, 'Looking now', v_kyle, '2026-12-06 10:01:30Z', null, v_business);
+  assert r.out_status = 'conflict', 'council: another client is a conflict';
+
+  -- The re-check reserves the number: Client setup can't remove it or turn
+  -- its texting off; a rename goes through.
+  select * into r from public.desk_confirm_conversation_text(v_reply, v_org);
+  assert r.out_status = 'confirmed' and r.out_to_number = '+14785552001', 'council: confirmed';
+  assert (select sending_at from public.text_conversation_messages where id = v_reply) is not null,
+    'council: reserved';
+  select * into r from public.desk_confirm_conversation_text(v_reply, v_other);
+  assert r.out_status = 'not_found', 'council: another client''s claim is not found';
+  begin
+    perform public.replace_contact_phones(v_org, jsonb_build_array(
+      jsonb_build_object('contact_name', 'Big Head', 'phone_e164', '+14785552002')));
+    assert false, 'council: removing a reserved number must fail';
+  exception when sqlstate '55006' then null;
+  end;
+  begin
+    perform public.replace_contact_phones(v_org, jsonb_build_array(
+      jsonb_build_object('contact_name', 'Gavin', 'phone_e164', '+14785552001', 'texting_enabled', false),
+      jsonb_build_object('contact_name', 'Big Head', 'phone_e164', '+14785552002')));
+    assert false, 'council: texting off on a reserved number must fail';
+  exception when sqlstate '55006' then null;
+  end;
+  perform public.replace_contact_phones(v_org, jsonb_build_array(
+    jsonb_build_object('contact_name', 'Gavin B', 'phone_e164', '+14785552001'),
+    jsonb_build_object('contact_name', 'Big Head', 'phone_e164', '+14785552002')));
+
+  -- Twilio's callback lands before the SID is saved: staged, then applied.
+  assert public.desk_record_text_delivery('SMcr1', 'sent', null, '2026-12-06 10:01:02Z') = 'staged',
+    'council: early sent staged';
+  assert public.desk_record_text_delivery('SMcr1', 'delivered', null, '2026-12-06 10:01:03Z') = 'staged',
+    'council: early delivered staged';
+  assert public.desk_record_text_delivery('SMcr1', 'sent', null, '2026-12-06 10:01:04Z') = 'staged',
+    'council: a late sent is staged too';
+  assert (select status from public.text_delivery_early_statuses where provider_message_id = 'SMcr1') = 'delivered',
+    'council: staged forward only';
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMcr1', '2026-12-06 10:01:05Z');
+  select * into r from public.text_conversation_messages where id = v_reply;
+  assert r.delivery_status = 'delivered' and r.delivery_status_at = '2026-12-06 10:01:03Z',
+    'council: early status applied, got ' || coalesce(r.delivery_status, 'null');
+  assert r.sending_at is null and r.send_finished_at = '2026-12-06 10:01:05Z', 'council: reservation cleared';
+  assert not exists (select 1 from public.text_delivery_early_statuses where provider_message_id = 'SMcr1'),
+    'council: staged row used';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMcrin1')
+    = 'answered', 'council: the reply answered the text';
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:30Z', null, v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'sent' and r.out_provider_message_id = 'SMcr1',
+    'council: repeat after it went out';
+
+  -- The number moves to another client, or its texting is turned off,
+  -- between the claim and the re-check: not confirmed, nothing reserved.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, gen_random_uuid(), 'One more thing', v_kyle, '2026-12-06 10:05Z', null, v_business);
+  v_claim := r.out_conversation_message_id;
+  update public.contact_phone_numbers set organization_id = v_other where phone_e164 = '+14785552001';
+  select * into r from public.desk_confirm_conversation_text(v_claim, v_org);
+  assert r.out_status = 'no_number' and r.out_to_number is null, 'council: moved number not confirmed';
+  update public.contact_phone_numbers set organization_id = v_org where phone_e164 = '+14785552001';
+  update public.contact_phone_numbers set texting_enabled = false where phone_e164 = '+14785552001';
+  select * into r from public.desk_confirm_conversation_text(v_claim, v_org);
+  assert r.out_status = 'texting_off', 'council: texting off not confirmed';
+  update public.contact_phone_numbers set texting_enabled = true where phone_e164 = '+14785552001';
+  assert (select sending_at from public.text_conversation_messages where id = v_claim) is null,
+    'council: a refused re-check reserves nothing';
+  perform public.desk_finish_conversation_reply(v_claim, 'not_sent', null, '2026-12-06 10:05Z');
+  assert not exists (select 1 from public.text_conversation_messages where id = v_claim),
+    'council: a refused claim is removed';
+
+  -- A claim whose request died is unknown on a repeat, never sent.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-4000-8000-0000000c0b02'::uuid, 'Lost', v_kyle, '2026-12-06 10:06Z', null, v_business);
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-4000-8000-0000000c0b02'::uuid, 'Lost', v_kyle, '2026-12-06 10:08Z', null, v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'unknown', 'council: abandoned claim is unknown';
+  select * into r from public.desk_confirm_conversation_text(r.out_conversation_message_id, v_org);
+  assert r.out_status = 'confirmed', 'council: an unfinished claim can still be confirmed';
+
+  -- Canceled counts as failed; Try again answers what the original answered.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, gen_random_uuid(), 'Fixed it', v_kyle, '2026-12-06 10:10Z', null, v_business);
+  v_reply2 := r.out_conversation_message_id;
+  perform public.desk_finish_conversation_reply(v_reply2, 'sent', 'SMcr2', '2026-12-06 10:10Z');
+  assert public.desk_record_text_delivery('SMcr2', 'canceled', null, '2026-12-06 10:11Z') = 'applied',
+    'council: canceled applied';
+  assert (select delivery_status from public.text_conversation_messages where id = v_reply2) = 'failed',
+    'council: canceled is failed';
+  assert public.desk_text_delivery_rank('canceled') = 2, 'council: canceled ranks as failed';
+  select * into r from public.desk_receive_client_text(
+    'SMcrin2', '+14785552001', null, '2026-12-06 10:12Z', v_org, 'also the logo');
+  select * into r from public.desk_start_text_retry(v_org, v_reply2, v_kyle, '2026-12-06 10:13Z', v_business);
+  assert r.out_status = 'claimed', 'council: retry claimed, got ' || r.out_status;
+  v_retry := r.out_conversation_message_id;
+  assert (select answers_pending_ids from public.text_conversation_messages where id = v_retry)
+    = (select answers_pending_ids from public.text_conversation_messages where id = v_reply2),
+    'council: retry carries the original''s answers';
+  assert (select from_number from public.text_conversation_messages where id = v_retry) = v_business,
+    'council: retry from the Business number';
+  select * into r from public.desk_start_text_retry(v_org, v_reply2, v_kyle, '2026-12-06 10:13:20Z', v_business);
+  assert r.out_status = 'duplicate' and r.out_conversation_message_id = v_retry and r.out_send_state = 'in_flight',
+    'council: retry repeat in flight';
+  select * into r from public.desk_confirm_conversation_text(v_retry, v_org);
+  assert r.out_status = 'confirmed', 'council: retry confirmed';
+  perform public.desk_finish_conversation_reply(v_retry, 'sent', 'SMcr3', '2026-12-06 10:13:30Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMcrin2')
+    = 'pending', 'council: a text after the original reply stays pending';
+  select * into r from public.desk_start_text_retry(v_org, v_reply2, v_kyle, '2026-12-06 10:20Z', v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'sent', 'council: retry repeat sent';
+
+  -- A texted Ticket reply: from the Business number, early status applied.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+  values (v_ticket, v_org, null, 'text', 'open', 'Logo', 'logo');
+  insert into public.outbound_client_texts (ticket_id, organization_id, to_number, kind, authorized_at, outcome)
+  values (v_ticket, v_org, '+14785552001', 'reply', '2026-12-06 10:40Z', 'sending')
+  returning id into v_outbound;
+  assert public.desk_record_text_delivery('SMcrt1', 'undelivered', '30003', '2026-12-06 10:40:01Z') = 'staged',
+    'council: early Ticket reply status staged';
+  perform public.desk_record_ticket_reply_text(
+    v_outbound, 'SMcrt1', v_ticket, null, v_org, 'On it.', v_kyle, '2026-12-06 10:40Z', v_business);
+  select * into r from public.text_conversation_messages where provider_message_id = 'SMcrt1';
+  assert r.from_number = v_business and r.delivery_status = 'undelivered' and r.delivery_error_code = '30003',
+    'council: Ticket reply text from the Business number with its early status';
+
+  -- Convert opens the Ticket at the first text's time.
+  perform public.desk_receive_client_text(
+    'SMcrpp1', '+14785552101', '+14787775799', '2026-12-06 09:00Z', v_other, 'the form is broken');
+  perform public.desk_receive_client_text(
+    'SMcrpp2', '+14785552101', '+14787775799', '2026-12-06 09:30Z', v_other, 'still broken');
+  select * into r from public.desk_convert_pending_texts(v_other,
+    (select pending_group_id from public.text_conversation_messages where provider_message_id = 'SMcrpp1'),
+    'Form', '2026-12-06 12:00Z');
+  assert r.out_status = 'converted', 'council: converted';
+  assert (select created_at from public.tickets where id = r.out_ticket_id) = '2026-12-06 09:00Z',
+    'council: Ticket opens at the first text';
+  assert (select last_activity_at from public.tickets where id = r.out_ticket_id) = '2026-12-06 12:00Z',
+    'council: last activity is the convert';
+end $$;
+reset role;
+
+-- 32b. Grants: the new functions and table are service-role only.
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_confirm_conversation_text(uuid, uuid)', 'execute'), 'grant: confirm not for authenticated';
+  assert has_function_privilege('service_role',
+    'public.desk_confirm_conversation_text(uuid, uuid)', 'execute'), 'grant: confirm for service_role';
+  assert not has_function_privilege('authenticated',
+    'public.desk_start_conversation_reply(uuid, uuid, text, uuid, timestamptz, text, text)', 'execute'),
+    'grant: reply claim not for authenticated';
+  assert not has_table_privilege('authenticated', 'public.text_delivery_early_statuses', 'select'),
+    'grant: staged statuses not readable by authenticated';
+  assert has_table_privilege('service_role', 'public.text_delivery_early_statuses', 'insert'),
+    'grant: staged statuses writable by service_role';
+end $$;
 
 \o
 select 'ticket_desk database tests passed';

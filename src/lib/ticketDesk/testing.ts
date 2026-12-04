@@ -13,7 +13,9 @@ import { createTicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   AttachFilesInput,
   Clock,
+  ClaimSendState,
   ConversationMessage,
+  TextDeliveryStatus,
   DeskConfig,
   DeskEmail,
   DeskMessage,
@@ -95,8 +97,17 @@ export interface InMemoryTicketStore extends TicketStore {
    * throw, as when the database committed but its response was lost.
    */
   loseNextCommitResponse: boolean;
-  /** Make the opt-out lookup before a send fail, as a lost database connection would. */
+  /**
+   * Make the opt-out lookup before a send fail, as a lost database
+   * connection would (including a quick reply's or Try again's re-check).
+   */
   failOptOutLookup: boolean;
+  /**
+   * Whether a quick reply or Try again to the number is going out right
+   * now (its claim re-checked and not yet finished):
+   * Client setup can't remove it or turn its texting off.
+   */
+  textReservedFor(phoneE164: string): boolean;
   /** Make the next follow-up claim fail, as a lost database connection would. */
   failNextFollowUpClaim: boolean;
   /** Every text the desk authorized to a client (`outbound_client_texts`). */
@@ -180,6 +191,28 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const replyRequests = new Map<string, string>();
   /** The Pending texts each claimed reply answers once sent: those pending at its claim. */
   const replyAnswers = new Map<string, string[]>();
+  /** Claimed quick replies and retries whose outcome was recorded. */
+  const finishedClaims = new Set<string>();
+  /** Re-checked claims going out now, with their number (the reservation; the 60-second expiry isn't modeled). */
+  const reservations = new Map<string, string>();
+  /** Delivery statuses Twilio posted before the desk saved their MessageSid. */
+  const earlyDeliveries = new Map<string, { status: TextDeliveryStatus; errorCode: string | null; at: string }>();
+  /** Apply a status Twilio posted before the SID was saved, forward only. */
+  const applyEarlyDelivery = (row: ConversationMessage) => {
+    const early = row.providerMessageId ? earlyDeliveries.get(row.providerMessageId) : undefined;
+    if (!early || !row.providerMessageId) return;
+    earlyDeliveries.delete(row.providerMessageId);
+    const current = row.deliveryStatus === "email_fallback" ? null : row.deliveryStatus;
+    if (!textDeliveryAdvances(current, early.status)) return;
+    Object.assign(row, { deliveryStatus: early.status, deliveryStatusAt: early.at, deliveryErrorCode: early.errorCode });
+  };
+  /** What became of an earlier claim of the same request (see `ClaimSendState`). */
+  const sendStateOf = (row: ConversationMessage, at: string): ClaimSendState =>
+    row.providerMessageId
+      ? "sent"
+      : !finishedClaims.has(row.id) && Date.parse(row.createdAt) >= Date.parse(at) - 60_000
+        ? "in_flight"
+        : "unknown";
   const pendingNow = (organizationId: string) =>
     conversationMessages
       .filter((entry) => entry.organizationId === organizationId && entry.pendingState === "pending")
@@ -759,18 +792,17 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
     },
 
-    async recordTicketReplyText({ outboundId, providerMessageId, ticketId, ticketMessageId, organizationId, body, authorId, at }) {
+    async recordTicketReplyText({ outboundId, providerMessageId, ticketId, ticketMessageId, organizationId, body, authorId, fromNumber, at }) {
       // One transaction, like desk_record_ticket_reply_text.
       await store.recordClientTextResult(outboundId, providerMessageId);
       const entry = outboundTexts.find((text) => text.id === outboundId);
       if (!providerMessageId || !entry) return;
       if (conversationMessages.some((message) => message.ticketMessageId === ticketMessageId)) return;
-      const latestIn = conversationMessages.filter((m) => m.organizationId === organizationId && m.direction === "in").at(-1);
-      insertConversationMessage({
+      const saved = insertConversationMessage({
         organizationId,
         direction: "out",
         body,
-        fromNumber: latestIn?.toNumber ?? null,
+        fromNumber,
         toNumber: entry.to,
         providerMessageId,
         deliveryStatus: "queued",
@@ -780,6 +812,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         authorId,
         createdAt: at,
       });
+      applyEarlyDelivery(saved);
     },
 
     async recordTicketReplyEmailFallback({ ticketId, ticketMessageId, organizationId, body, authorId, at }) {
@@ -819,22 +852,25 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) entry.triage = { ...triage, flags: [...triage.flags] };
     },
 
-    async startConversationReply({ organizationId, requestId, body, authorId, at }) {
+    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
       // One transaction, like desk_start_conversation_reply.
       const claimedId = replyRequests.get(requestId);
       const claimed = conversationMessages.find((entry) => entry.id === claimedId);
       if (claimed) {
+        if (claimed.organizationId !== organizationId || claimed.body !== body) return { status: "conflict" as const };
         return {
           status: "duplicate" as const,
           conversationMessageId: claimed.id,
           to: claimed.toNumber,
           providerMessageId: claimed.providerMessageId,
+          sendState: sendStateOf(claimed, at),
         };
       }
       const latest = conversationMessages
         .filter((entry) => entry.organizationId === organizationId && entry.direction === "in")
         .at(-1);
       const to = latest?.fromNumber;
+      if (latest && to && expectedTo && to !== expectedTo) return { status: "number_changed" as const, to };
       if (!latest || !to || !numberSavedTo(to, organizationId)) return { status: "no_number" as const };
       if (optedOutNow(to)) return { status: "opted_out" as const, to };
       if (contactPhones.some((entry) => entry.phoneE164 === to && entry.textingEnabled === false)) {
@@ -844,7 +880,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         organizationId,
         direction: "out",
         body,
-        fromNumber: latest.toNumber,
+        fromNumber,
         toNumber: to,
         authorId,
         createdAt: at,
@@ -858,13 +894,17 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       const index = conversationMessages.findIndex((entry) => entry.id === conversationMessageId);
       if (index < 0) return;
       const reply = conversationMessages[index];
+      reservations.delete(reply.id);
       if (outcome === "not_sent") {
+        if (reply.providerMessageId) return;
         conversationMessages.splice(index, 1);
         for (const [requestId, id] of replyRequests) if (id === reply.id) replyRequests.delete(requestId);
         return;
       }
+      finishedClaims.add(reply.id);
       if (providerMessageId) {
-        Object.assign(reply, { providerMessageId, deliveryStatus: "queued", deliveryStatusAt: at });
+        Object.assign(reply, { providerMessageId, deliveryStatus: reply.deliveryStatus ?? "queued", deliveryStatusAt: reply.deliveryStatusAt ?? at });
+        applyEarlyDelivery(reply);
       }
       // A Ticket reply's Try again answers nothing in the Inbox.
       if (reply.ticketId) return;
@@ -875,7 +915,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       }
     },
 
-    async startTextRetry({ organizationId, conversationMessageId, authorId, at }) {
+    async startTextRetry({ organizationId, conversationMessageId, authorId, fromNumber, at }) {
       // One transaction under the intake lock and the row's lock, like
       // desk_start_text_retry (no awaits: nothing interleaves).
       const failed = conversationMessages.find(
@@ -885,7 +925,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (!failed) return { status: "not_found" as const };
       // The first retry comes back even if a late callback since said the original arrived.
       const earlier = conversationMessages.find((entry) => entry.retryOfId === failed.id);
-      if (earlier) return { status: "duplicate" as const, conversationMessageId: earlier.id };
+      if (earlier) {
+        return { status: "duplicate" as const, conversationMessageId: earlier.id, sendState: sendStateOf(earlier, at) };
+      }
       if (failed.deliveryStatus !== "failed" && failed.deliveryStatus !== "undelivered") {
         return { status: "not_failed" as const };
       }
@@ -899,15 +941,43 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         organizationId,
         direction: "out",
         body: failed.body,
-        fromNumber: failed.fromNumber,
+        fromNumber,
         toNumber: to,
         ticketId: failed.ticketId,
         authorId,
         retryOfId: failed.id,
         createdAt: at,
       });
-      if (!failed.ticketId) replyAnswers.set(saved.id, pendingNow(organizationId));
+      // A quick reply's retry answers what the original answered.
+      if (!failed.ticketId) replyAnswers.set(saved.id, [...(replyAnswers.get(failed.id) ?? [])]);
       return { status: "claimed" as const, conversationMessageId: saved.id, to, body: failed.body };
+    },
+
+    async confirmConversationText({ conversationMessageId, organizationId }) {
+      // Like desk_confirm_conversation_text: under the number's lock, right
+      // before the send; the claim becomes the reservation.
+      if (store.failOptOutLookup) throw new Error("connection to the database lost");
+      const claim = conversationMessages.find(
+        (entry) =>
+          entry.id === conversationMessageId &&
+          entry.organizationId === organizationId &&
+          entry.direction === "out" &&
+          !entry.providerMessageId &&
+          !finishedClaims.has(entry.id),
+      );
+      if (!claim?.toNumber) return { status: "not_found" as const };
+      const to = claim.toNumber;
+      if (!numberSavedTo(to, organizationId)) return { status: "no_number" as const };
+      if (contactPhones.some((entry) => entry.phoneE164 === to && entry.textingEnabled === false)) {
+        return { status: "texting_off" as const };
+      }
+      if (optedOutNow(to)) return { status: "opted_out" as const };
+      reservations.set(claim.id, to);
+      return { status: "confirmed" as const, to };
+    },
+
+    textReservedFor(phoneE164) {
+      return [...reservations.values()].includes(phoneE164);
     },
 
     async applyTextDeliveryStatus({ providerMessageId, status, errorCode, at }) {
@@ -915,7 +985,14 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       const row = conversationMessages.find(
         (entry) => entry.direction === "out" && entry.providerMessageId === providerMessageId,
       );
-      if (!row) return "unknown" as const;
+      if (!row) {
+        // Twilio posted before the desk saved the SID: kept, forward only.
+        const early = earlyDeliveries.get(providerMessageId);
+        if (!early || textDeliveryAdvances(early.status, status)) {
+          earlyDeliveries.set(providerMessageId, { status, errorCode, at });
+        }
+        return "staged" as const;
+      }
       const current = row.deliveryStatus === "email_fallback" ? null : row.deliveryStatus;
       if (!textDeliveryAdvances(current, status)) return "stale" as const;
       Object.assign(row, { deliveryStatus: status, deliveryStatusAt: at, deliveryErrorCode: errorCode });
@@ -952,8 +1029,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         category: null,
         title,
         description: first.body,
-        createdAt: at,
-      });
+        // Opens at the first text's time; last activity is the convert.
+        createdAt: first.createdAt < at ? first.createdAt : at,
+      }, { lastActivityAt: first.createdAt > at ? first.createdAt : at });
       moveIntoTicket(texts, ticket.id, "converted", first);
       followUps.set(ticket.id, {
         ticketId: ticket.id,
@@ -1465,6 +1543,8 @@ export const testAdminEmail = "kyle@kygrsolutions.com";
 export const testSiteUrl = "https://kygrsolutions.test";
 /** Kyle's personal phone in tests: Relay alerts go here; his texts get one auto-answer. */
 export const testKylePhone = "+14785550199";
+/** The Business number in tests: Kyle's texts go out from it. */
+export const testBusinessNumber = "+14787775799";
 
 /** A desk wired to fresh fakes, plus the fakes for seeding and assertions. */
 /** A Portal Ticket the test expects to be created; throws otherwise. */
@@ -1485,6 +1565,7 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
       adminEmails: [testAdminEmail],
       kylePersonalPhone: testKylePhone,
       siteUrl: testSiteUrl,
+      businessNumber: testBusinessNumber,
       ...config,
     },
   };

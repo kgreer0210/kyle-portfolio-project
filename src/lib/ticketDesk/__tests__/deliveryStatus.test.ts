@@ -145,14 +145,14 @@ describe("ticket desk: outbound text delivery status", () => {
     });
   });
 
-  it("ignores unknown MessageSids and statuses", async () => {
+  it("changes no text for an unknown MessageSid (kept until a text gets it) or status", async () => {
     const world = setup();
     const row = await quickReplySent(world);
     const before = structuredClone(world.store.conversationMessages);
 
     expect(
       await world.desk.recordTextDelivery(callback("SMnobody", "delivered")),
-    ).toEqual({ status: "unknown" });
+    ).toEqual({ status: "staged" });
     // An inbound text's SID is not an outbound text.
     const inbound = world.store
       .conversationFor("org-1")
@@ -162,7 +162,7 @@ describe("ticket desk: outbound text delivery status", () => {
         callback(inbound.providerMessageId!, "delivered"),
       ),
     ).toEqual({
-      status: "unknown",
+      status: "staged",
     });
     expect(
       await world.desk.recordTextDelivery(
@@ -383,8 +383,9 @@ describe("ticket desk: Try again on a text that wasn't delivered", () => {
     ]);
     const third = await world.desk.retryText(retry(failed.id));
 
-    const statuses = [first.status, second.status, third.status].sort();
-    expect(statuses).toEqual(["duplicate", "duplicate", "sent"]);
+    // The second arrives while the first is sending; the third after it went out.
+    expect([first.status, second.status].sort()).toEqual(["in_flight", "sent"]);
+    expect(third.status).toBe("duplicate");
     expect(clientTexts(world.sms.sent)).toHaveLength(2);
     expect(
       world.store

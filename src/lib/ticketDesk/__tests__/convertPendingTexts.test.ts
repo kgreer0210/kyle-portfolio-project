@@ -46,6 +46,24 @@ function convert(world: ReturnType<typeof setup>, overrides: { title?: string | 
 }
 
 describe("ticket desk: Convert to Ticket", () => {
+  it("opens the Ticket at the first text's time, so its timeline never runs backward", async () => {
+    const world = setup();
+    const { desk, clock } = world;
+    clock.set("2026-12-01T09:00:00.000Z");
+    await desk.receiveClientText(text("the form is broken"));
+    clock.set("2026-12-02T08:00:00.000Z");
+    await desk.receiveClientText(text("still broken"));
+    clock.set("2026-12-03T12:00:00.000Z");
+
+    const result = await convert(world);
+    if (result.status !== "converted") throw new Error(result.status);
+
+    expect(result.ticket).toMatchObject({
+      createdAt: "2026-12-01T09:00:00.000Z",
+      lastActivityAt: "2026-12-03T12:00:00.000Z",
+    });
+  });
+
   it("returns the new Ticket when claiming its follow-up fails, leaving the follow-up for later", async () => {
     const world = setup();
     const { desk, store, notion } = world;

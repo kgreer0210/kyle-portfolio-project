@@ -3,6 +3,7 @@
  * Resend, Twilio (SMS, disabled by default), Notion, the OpenRouter triage,
  * and the system clock. Server-only: never import this from client components.
  */
+import { SMS_BUSINESS_NUMBER_E164 } from "@/data/contact";
 import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import {
   listClientContactEmails,
@@ -15,6 +16,7 @@ import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
 import { createTicketDesk, type TicketDesk } from "@/lib/ticketDesk/desk";
 import type {
+  ClaimSendState,
   Clock,
   ConversationMessage,
   DeskMessage,
@@ -51,6 +53,11 @@ const ticketColumns =
 
 const messageColumns =
   "id, ticket_id, organization_id, author_id, visibility, channel, body, is_system, external_message_id, created_at";
+
+/** A claim's `out_send_state`, or null if it isn't one (see `ClaimSendState`). */
+function claimSendState(value: string | null | undefined): ClaimSendState | null {
+  return value === "sent" || value === "in_flight" || value === "unknown" ? value : null;
+}
 
 function toDeskTicket(row: Record<string, unknown>): DeskTicket {
   return {
@@ -288,13 +295,15 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("receive client text", null);
     },
 
-    async startConversationReply({ organizationId, requestId, body, authorId, at }) {
+    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
       const { data, error } = await supabase.rpc("desk_start_conversation_reply", {
         p_organization_id: organizationId,
         p_request_id: requestId,
         p_body: body,
         p_author_id: authorId,
         p_at: at,
+        p_expected_to: expectedTo,
+        p_from_number: fromNumber,
       });
       if (error) throw safeOperationError("start conversation reply", error);
       const row = (
@@ -303,6 +312,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           out_conversation_message_id?: string | null;
           out_to_number?: string | null;
           out_provider_message_id?: string | null;
+          out_send_state?: string | null;
         }>
       )[0];
       switch (row?.out_status) {
@@ -311,15 +321,23 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
             return { status: "claimed", conversationMessageId: row.out_conversation_message_id, to: row.out_to_number };
           }
           break;
-        case "duplicate":
-          if (row.out_conversation_message_id) {
+        case "duplicate": {
+          const sendState = claimSendState(row.out_send_state);
+          if (row.out_conversation_message_id && sendState) {
             return {
               status: "duplicate",
               conversationMessageId: row.out_conversation_message_id,
               to: row.out_to_number ?? null,
               providerMessageId: row.out_provider_message_id ?? null,
+              sendState,
             };
           }
+          break;
+        }
+        case "conflict":
+          return { status: "conflict" };
+        case "number_changed":
+          if (row.out_to_number) return { status: "number_changed", to: row.out_to_number };
           break;
         case "no_number":
           return { status: "no_number" };
@@ -351,6 +369,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_body: input.body,
         p_author_id: input.authorId,
         p_at: input.at,
+        p_from_number: input.fromNumber,
       });
       if (error) throw safeOperationError("record ticket reply text", error);
     },
@@ -375,16 +394,17 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_at: at,
       });
       if (error) throw safeOperationError("record text delivery", error);
-      if (data === "applied" || data === "stale" || data === "unknown") return data;
+      if (data === "applied" || data === "stale" || data === "staged") return data;
       throw safeOperationError("record text delivery", null);
     },
 
-    async startTextRetry({ organizationId, conversationMessageId, authorId, at }) {
+    async startTextRetry({ organizationId, conversationMessageId, authorId, fromNumber, at }) {
       const { data, error } = await supabase.rpc("desk_start_text_retry", {
         p_organization_id: organizationId,
         p_conversation_message_id: conversationMessageId,
         p_author_id: authorId,
         p_at: at,
+        p_from_number: fromNumber,
       });
       if (error) throw safeOperationError("start text retry", error);
       const row = (
@@ -393,6 +413,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           out_conversation_message_id?: string | null;
           out_to_number?: string | null;
           out_body?: string | null;
+          out_send_state?: string | null;
         }>
       )[0];
       switch (row?.out_status) {
@@ -406,11 +427,13 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
             };
           }
           break;
-        case "duplicate":
-          if (row.out_conversation_message_id) {
-            return { status: "duplicate", conversationMessageId: row.out_conversation_message_id };
+        case "duplicate": {
+          const sendState = claimSendState(row.out_send_state);
+          if (row.out_conversation_message_id && sendState) {
+            return { status: "duplicate", conversationMessageId: row.out_conversation_message_id, sendState };
           }
           break;
+        }
         case "not_found":
         case "not_failed":
         case "no_number":
@@ -421,6 +444,26 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           break;
       }
       throw safeOperationError("start text retry", null);
+    },
+
+    async confirmConversationText({ conversationMessageId, organizationId }) {
+      const { data, error } = await supabase.rpc("desk_confirm_conversation_text", {
+        p_conversation_message_id: conversationMessageId,
+        p_organization_id: organizationId,
+      });
+      if (error) throw safeOperationError("confirm conversation text", error);
+      const row = ((data ?? []) as Array<{ out_status: string; out_to_number: string | null }>)[0];
+      switch (row?.out_status) {
+        case "confirmed":
+          if (!row.out_to_number) break;
+          return { status: "confirmed", to: row.out_to_number };
+        case "no_number":
+        case "texting_off":
+        case "opted_out":
+        case "not_found":
+          return { status: row.out_status };
+      }
+      throw safeOperationError("confirm conversation text", null);
     },
 
     async archivePendingGroup({ organizationId, pendingGroupId }) {
@@ -1090,6 +1133,7 @@ export function createProductionTicketDesk() {
       adminEmails: getAdminNotificationEmails(),
       kylePersonalPhone: twilio?.kylePersonalPhone ?? null,
       siteUrl: getSiteUrl(),
+      businessNumber: twilio?.businessNumber ?? SMS_BUSINESS_NUMBER_E164,
     },
   });
 }

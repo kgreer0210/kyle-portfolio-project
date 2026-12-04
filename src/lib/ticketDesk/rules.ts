@@ -238,9 +238,14 @@ const TEXT_DELIVERY_RANK: Record<TextDeliveryStatus, number> = {
   delivered: 3,
 };
 
-/** Twilio's MessageStatus, if it is one a text's delivery tracks (else null). */
+/**
+ * Twilio's MessageStatus, if it is one a text's delivery tracks (else
+ * null). `canceled` (Twilio dropped a queued text) counts as `failed`: it
+ * never went out, and Kyle can try it again.
+ */
 export function parseTextDeliveryStatus(value: string | null | undefined): TextDeliveryStatus | null {
   const status = value?.trim().toLowerCase() ?? "";
+  if (status === "canceled") return "failed";
   return Object.hasOwn(TEXT_DELIVERY_RANK, status) ? (status as TextDeliveryStatus) : null;
 }
 

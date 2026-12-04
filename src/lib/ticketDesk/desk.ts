@@ -18,7 +18,9 @@ import type {
   OutboundSms,
   SmsGateway,
   TextContact,
+  ClaimSendState,
   ClientTextConfirmation,
+  ConversationTextConfirmation,
   FollowUpTriage,
   NotionTaskCreateClaim,
   RelayAlert,
@@ -331,6 +333,12 @@ export interface ConversationReplyInput {
   body: string;
   /** Made once per draft by the reply box, so a double-submit sends once. */
   requestId: string;
+  /**
+   * The number the reply box showed. If another number has texted since,
+   * nothing is sent (`number_changed`), so the reply never goes to a number
+   * Kyle didn't see. Omitted or null skips the check.
+   */
+  expectedTo?: string | null;
 }
 
 /** Why a quick reply wasn't sent. There is no email fallback. */
@@ -344,8 +352,20 @@ export type ConversationReplyNotSentReason =
 export type ConversationReplyResult =
   /** `uncertain`: the gateway timed out, so it may have gone out; it is kept as sent. */
   | { status: "sent"; conversationMessageId: string; to: string; uncertain?: true }
-  /** The same request again (a double-submit): nothing new was sent. */
+  /** The same request again (a double-submit) after it was sent: nothing new was sent. */
   | { status: "duplicate"; conversationMessageId: string }
+  /** The same request again while the first is still sending: nothing new was sent. */
+  | { status: "in_flight"; conversationMessageId: string }
+  /**
+   * The same request again, but whether the first went out is unknown (it
+   * timed out, or its request died before recording it). Nothing new was
+   * sent; Kyle checks the conversation before sending again.
+   */
+  | { status: "unknown"; conversationMessageId: string }
+  /** The requestId was used for a different text, or by another client. Nothing was sent. */
+  | { status: "conflict" }
+  /** Another number texted after the page showed the reply's number. Nothing was sent. */
+  | { status: "number_changed"; to: string }
   | { status: "not_sent"; reason: ConversationReplyNotSentReason };
 
 /** What Kyle reads when a quick reply couldn't go out (first person: Kyle). */
@@ -384,8 +404,11 @@ export interface TextDeliveryInput {
 export type TextDeliveryResult =
   /** `stale`: not ahead of the saved status (late or repeated); nothing written. */
   | { status: "applied" | "stale" }
-  /** No outbound text has that MessageSid. */
-  | { status: "unknown" }
+  /**
+   * No outbound text has that MessageSid yet (Twilio posted before the
+   * desk saved it): kept, and applied once the SID is saved.
+   */
+  | { status: "staged" }
   /** A MessageStatus delivery doesn't track (e.g. `receiving`). */
   | { status: "ignored" };
 
@@ -752,16 +775,24 @@ export function createTicketDesk(ports: DeskPorts) {
       logFailure(`text failed on ticket #${ticket.number}; emailing`)(error);
     }
     if (reply) {
+      const record = {
+        outboundId: authorization.outboundId,
+        providerMessageId,
+        ticketId: ticket.id,
+        ticketMessageId: reply.messageId,
+        organizationId: ticket.organizationId,
+        body,
+        authorId: reply.authorId,
+        fromNumber: config.businessNumber,
+        at: nowIso(),
+      };
+      // A sent reply missing from the conversation would never show its
+      // delivery status: one more try before giving up (logged).
       await store
-        .recordTicketReplyText({
-          outboundId: authorization.outboundId,
-          providerMessageId,
-          ticketId: ticket.id,
-          ticketMessageId: reply.messageId,
-          organizationId: ticket.organizationId,
-          body,
-          authorId: reply.authorId,
-          at: nowIso(),
+        .recordTicketReplyText(record)
+        .catch(async (error: unknown) => {
+          logFailure("ticket reply text record failed; retrying")(error);
+          await store.recordTicketReplyText(record);
         })
         .catch(logFailure("ticket reply text record failed"));
     } else {
@@ -792,47 +823,114 @@ export function createTicketDesk(ports: DeskPorts) {
    * was made, sync is off, or Kyle was told to check.
    */
   /**
+   * Record what became of a claimed quick reply or Try again, trying once
+   * more if the write fails. Returns false when both tries failed (logged).
+   */
+  async function finishClaim(
+    claim: { conversationMessageId: string },
+    outcome: "sent" | "uncertain" | "not_sent",
+    providerMessageId: string | null,
+    what: string,
+  ): Promise<boolean> {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        await store.finishConversationReply({
+          conversationMessageId: claim.conversationMessageId,
+          outcome,
+          providerMessageId,
+          at: nowIso(),
+        });
+        return true;
+      } catch (error) {
+        logFailure(`${what} record (${outcome}) failed, attempt ${attempt}`)(error);
+      }
+    }
+    return false;
+  }
+
+  /**
    * Send an outbound conversation text already claimed in the store (a
-   * quick reply or a Try again) and record what became of it. A refusal
-   * removes the claim, so the same request can try again; a timeout keeps
-   * it as sent with no MessageSid (it may have gone out).
+   * quick reply or a Try again) and record what became of it.
+   *
+   * Right before the gateway call, `confirmConversationText` checks again,
+   * under the number's lock, that the number is still this client's with
+   * texting on and not opted out, and reserves it, so Client setup can't
+   * remove or move it (or turn its texting off) while the text goes out.
+   * Anything else is not sent, with its reason.
+   *
+   * A refusal removes the claim, so the same request can try again; a
+   * timeout keeps it with no MessageSid (it may have gone out). A text
+   * Twilio took is reported sent even if recording it fails: the claim
+   * then has no MessageSid, so its bubble reads "Status unknown", never a
+   * "Not sent" that would invite a second send. A failed record of a
+   * refusal leaves the claim unfinished: a resubmit reports it unknown,
+   * never sent.
    */
   async function sendClaimedText(
     claim: { conversationMessageId: string; to: string; body: string },
+    organizationId: string,
     what: string,
   ): Promise<ConversationReplyResult> {
-    const finish = (outcome: "sent" | "uncertain" | "not_sent", providerMessageId: string | null) =>
-      store.finishConversationReply({
-        conversationMessageId: claim.conversationMessageId,
-        outcome,
-        providerMessageId,
-        at: nowIso(),
-      });
-
-    let sent: Awaited<ReturnType<typeof sms.send>>;
+    let confirmation: ConversationTextConfirmation;
     try {
-      sent = await sms.send({ to: claim.to, body: claim.body, statusCallbackUrl });
+      confirmation = await store.confirmConversationText({
+        conversationMessageId: claim.conversationMessageId,
+        organizationId,
+      });
+    } catch (error) {
+      // Nothing reached Twilio.
+      logFailure(`${what} re-check failed; not sent`)(error);
+      await finishClaim(claim, "not_sent", null, what);
+      return { status: "not_sent", reason: "failed" };
+    }
+    if (confirmation.status !== "confirmed") {
+      console.info(`[ticket-desk] ${what} stopped at the re-check (${confirmation.status})`);
+      await finishClaim(claim, "not_sent", null, what);
+      return {
+        status: "not_sent",
+        reason: confirmation.status === "not_found" ? "failed" : confirmation.status,
+      };
+    }
+
+    let providerMessageId: string | null;
+    try {
+      // The raw gateway: the re-check above checked the opt-out and
+      // texting switch under the number's lock, and re-reading them here,
+      // outside it, is the race it closes.
+      ({ providerMessageId } = await ports.sms.send({ to: confirmation.to, body: claim.body, statusCallbackUrl }));
     } catch (error) {
       logFailure(`${what} text failed`)(error);
-      if (sendMayHaveGoneOut(error)) {
-        await finish("uncertain", null);
+      if (providerOutcomeUncertain(error)) {
+        await finishClaim(claim, "uncertain", null, what);
         return {
           status: "sent",
           conversationMessageId: claim.conversationMessageId,
-          to: claim.to,
+          to: confirmation.to,
           uncertain: true,
         };
       }
-      await finish("not_sent", null);
+      await finishClaim(claim, "not_sent", null, what);
       return { status: "not_sent", reason: "failed" };
     }
-    if (!sent.providerMessageId) {
-      await finish("not_sent", null);
-      const reason = sent.optedOut ? "opted_out" : sent.textingOff ? "texting_off" : "gateway_off";
-      return { status: "not_sent", reason };
+    if (!providerMessageId) {
+      await finishClaim(claim, "not_sent", null, what);
+      return { status: "not_sent", reason: "gateway_off" };
     }
-    await finish("sent", sent.providerMessageId);
-    return { status: "sent", conversationMessageId: claim.conversationMessageId, to: claim.to };
+    // It went out: report it sent whatever happens to the record.
+    await finishClaim(claim, "sent", providerMessageId, what);
+    return { status: "sent", conversationMessageId: claim.conversationMessageId, to: confirmation.to };
+  }
+
+  /** A repeat of a claimed request, by what became of the first. */
+  function repeatedClaim(claim: { conversationMessageId: string; sendState: ClaimSendState }): ConversationReplyResult {
+    switch (claim.sendState) {
+      case "sent":
+        return { status: "duplicate", conversationMessageId: claim.conversationMessageId };
+      case "in_flight":
+        return { status: "in_flight", conversationMessageId: claim.conversationMessageId };
+      case "unknown":
+        return { status: "unknown", conversationMessageId: claim.conversationMessageId };
+    }
   }
 
   async function startNotionTask(ticket: DeskTicket, triageSummary: string | null): Promise<boolean> {
@@ -1714,11 +1812,17 @@ export function createTicketDesk(ports: DeskPorts) {
         requestId: input.requestId,
         body: input.body,
         authorId: input.author.id,
+        expectedTo: input.expectedTo ?? null,
+        fromNumber: config.businessNumber,
         at,
       });
       switch (claim.status) {
         case "duplicate":
-          return { status: "duplicate", conversationMessageId: claim.conversationMessageId };
+          return repeatedClaim(claim);
+        case "conflict":
+          return { status: "conflict" };
+        case "number_changed":
+          return { status: "number_changed", to: claim.to };
         case "no_number":
         case "opted_out":
         case "texting_off":
@@ -1727,7 +1831,7 @@ export function createTicketDesk(ports: DeskPorts) {
           break;
       }
 
-      return sendClaimedText({ ...claim, body: input.body }, "quick reply");
+      return sendClaimedText({ ...claim, body: input.body }, input.organizationId, "quick reply");
     },
 
     /**
@@ -1742,11 +1846,12 @@ export function createTicketDesk(ports: DeskPorts) {
         organizationId: input.organizationId,
         conversationMessageId: input.conversationMessageId,
         authorId: input.author.id,
+        fromNumber: config.businessNumber,
         at: nowIso(),
       });
       switch (claim.status) {
         case "duplicate":
-          return { status: "duplicate", conversationMessageId: claim.conversationMessageId };
+          return repeatedClaim(claim);
         case "not_found":
           return { status: "not_found" };
         case "not_failed":
@@ -1756,7 +1861,7 @@ export function createTicketDesk(ports: DeskPorts) {
         case "texting_off":
           return { status: "not_sent", reason: claim.status };
         case "claimed":
-          return sendClaimedText(claim, "retried text");
+          return sendClaimedText(claim, input.organizationId, "retried text");
       }
     },
 

@@ -311,6 +311,8 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
     requestId: "33333333-3333-4333-8333-333333333333",
     body: "Synthetic reply",
     authorId: "44444444-4444-4444-8444-444444444444",
+    expectedTo: "+14785550188",
+    fromNumber: "+14787775799",
     at: claim.receivedAt,
   };
 
@@ -333,6 +335,8 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
       p_body: start.body,
       p_author_id: start.authorId,
       p_at: start.at,
+      p_expected_to: start.expectedTo,
+      p_from_number: start.fromNumber,
     });
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
@@ -341,9 +345,15 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
   it("maps a double-submit and every refusal", async () => {
     const answers = [
       [
-        { out_status: "duplicate", out_conversation_message_id: "cm-9", out_to_number: "+14785550188", out_provider_message_id: "SM9" },
-        { status: "duplicate", conversationMessageId: "cm-9", to: "+14785550188", providerMessageId: "SM9" },
+        { out_status: "duplicate", out_conversation_message_id: "cm-9", out_to_number: "+14785550188", out_provider_message_id: "SM9", out_send_state: "sent" },
+        { status: "duplicate", conversationMessageId: "cm-9", to: "+14785550188", providerMessageId: "SM9", sendState: "sent" },
       ],
+      [
+        { out_status: "duplicate", out_conversation_message_id: "cm-9", out_to_number: "+14785550188", out_provider_message_id: null, out_send_state: "in_flight" },
+        { status: "duplicate", conversationMessageId: "cm-9", to: "+14785550188", providerMessageId: null, sendState: "in_flight" },
+      ],
+      [{ out_status: "conflict" }, { status: "conflict" }],
+      [{ out_status: "number_changed", out_to_number: "+14785550199" }, { status: "number_changed", to: "+14785550199" }],
       [{ out_status: "no_number" }, { status: "no_number" }],
       [{ out_status: "opted_out", out_to_number: "+14785550188" }, { status: "opted_out", to: "+14785550188" }],
       [{ out_status: "texting_off", out_to_number: "+14785550188" }, { status: "texting_off", to: "+14785550188" }],
@@ -505,7 +515,7 @@ describe("Supabase ticket store: Convert to Ticket and Add to Ticket", () => {
 });
 
 describe("Supabase ticket store: delivery status and Try again (#189)", () => {
-  it.each(["applied", "stale", "unknown"] as const)("applies a status callback in one RPC: %s", async (answer) => {
+  it.each(["applied", "stale", "staged"] as const)("applies a status callback in one RPC: %s", async (answer) => {
     const { store, rpc, from } = storeWith({ data: answer, error: null });
     expect(
       await store.applyTextDeliveryStatus({
@@ -543,7 +553,7 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
       authorId: "a-1",
       at: claim.receivedAt,
     };
-    await store.recordTicketReplyText({ ...reply, outboundId: "ob-1", providerMessageId: "SM1" });
+    await store.recordTicketReplyText({ ...reply, outboundId: "ob-1", providerMessageId: "SM1", fromNumber: "+14787775799" });
     await store.recordTicketReplyEmailFallback(reply);
     expect(rpc).toHaveBeenCalledWith("desk_record_ticket_reply_text", {
       p_outbound_id: "ob-1",
@@ -554,6 +564,7 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
       p_body: "Fixed.",
       p_author_id: "a-1",
       p_at: claim.receivedAt,
+      p_from_number: "+14787775799",
     });
     expect(rpc).toHaveBeenCalledWith("desk_record_ticket_reply_email_fallback", {
       p_ticket_id: "t-1",
@@ -568,13 +579,22 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
   });
 
   it("claims a Try again in one RPC and maps every answer", async () => {
-    const input = { organizationId: "o-1", conversationMessageId: "cm-1", authorId: "a-1", at: claim.receivedAt };
+    const input = {
+      organizationId: "o-1",
+      conversationMessageId: "cm-1",
+      authorId: "a-1",
+      fromNumber: "+14787775799",
+      at: claim.receivedAt,
+    };
     const answers = [
       [
         { out_status: "claimed", out_conversation_message_id: "cm-2", out_to_number: "+14785550188", out_body: "Hi" },
         { status: "claimed", conversationMessageId: "cm-2", to: "+14785550188", body: "Hi" },
       ],
-      [{ out_status: "duplicate", out_conversation_message_id: "cm-2" }, { status: "duplicate", conversationMessageId: "cm-2" }],
+      [
+        { out_status: "duplicate", out_conversation_message_id: "cm-2", out_send_state: "unknown" },
+        { status: "duplicate", conversationMessageId: "cm-2", sendState: "unknown" },
+      ],
       [{ out_status: "not_found" }, { status: "not_found" }],
       [{ out_status: "not_failed" }, { status: "not_failed" }],
       [{ out_status: "no_number" }, { status: "no_number" }],
@@ -589,10 +609,36 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
         p_conversation_message_id: "cm-1",
         p_author_id: "a-1",
         p_at: claim.receivedAt,
+        p_from_number: "+14787775799",
       });
       expect(rpc).toHaveBeenCalledTimes(1);
     }
     const { store } = storeWith({ data: [], error: null });
     await expect(store.startTextRetry(input)).rejects.toThrow();
+  });
+
+  it("re-checks a claimed reply or Try again in one RPC and maps every answer", async () => {
+    const input = { conversationMessageId: "cm-2", organizationId: "o-1" };
+    const answers = [
+      [{ out_status: "confirmed", out_to_number: "+14785550188" }, { status: "confirmed", to: "+14785550188" }],
+      [{ out_status: "no_number", out_to_number: null }, { status: "no_number" }],
+      [{ out_status: "texting_off", out_to_number: null }, { status: "texting_off" }],
+      [{ out_status: "opted_out", out_to_number: null }, { status: "opted_out" }],
+      [{ out_status: "not_found", out_to_number: null }, { status: "not_found" }],
+    ] as const;
+    for (const [row, expected] of answers) {
+      const { store, rpc, from } = storeWith({ data: [row], error: null });
+      expect(await store.confirmConversationText(input)).toEqual(expected);
+      expect(rpc).toHaveBeenCalledWith("desk_confirm_conversation_text", {
+        p_conversation_message_id: "cm-2",
+        p_organization_id: "o-1",
+      });
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(from).not.toHaveBeenCalled();
+    }
+    const { store } = storeWith({ data: [{ out_status: "confirmed", out_to_number: null }], error: null });
+    await expect(store.confirmConversationText(input)).rejects.toThrow();
+    const failing = storeWith({ data: null, error: { message: "secret +14785550188", code: "XX000" } });
+    await expect(failing.store.confirmConversationText(input)).rejects.not.toThrow(/secret|\+1478/);
   });
 });

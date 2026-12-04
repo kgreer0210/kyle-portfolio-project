@@ -335,6 +335,8 @@ export interface TicketStore {
     organizationId: string;
     body: string;
     authorId: string;
+    /** The Business number it went out from. */
+    fromNumber: string;
     at: string;
   }): Promise<void>;
   /**
@@ -355,15 +357,18 @@ export interface TicketStore {
    * Apply a Twilio status callback to the outbound text with that
    * MessageSid, forward only (`desk_record_text_delivery`, row-locked):
    * queued/accepted/sending < sent < failed/undelivered < delivered.
-   * `stale` (nothing written) when it isn't ahead of the saved status;
-   * `unknown` when no outbound text has that SID.
+   * `stale` (nothing written) when it isn't ahead of the saved status.
+   * `staged` when no outbound text has that SID yet (Twilio can post
+   * before the desk saves the SID): it is kept, forward only, and applied
+   * when the SID is saved (`finishConversationReply`,
+   * `recordTicketReplyText`).
    */
   applyTextDeliveryStatus(input: {
     providerMessageId: string;
     status: TextDeliveryStatus;
     errorCode: string | null;
     at: string;
-  }): Promise<"applied" | "stale" | "unknown">;
+  }): Promise<"applied" | "stale" | "staged">;
   /**
    * Claim a Try again of a failed or undelivered outbound text, in one
    * transaction (`desk_start_text_retry`) under the client's intake lock
@@ -377,8 +382,23 @@ export interface TicketStore {
     organizationId: string;
     conversationMessageId: string;
     authorId: string;
+    /** The Business number it goes out from. */
+    fromNumber: string;
     at: string;
   }): Promise<TextRetryClaim>;
+  /**
+   * Re-check a claimed quick reply or Try again right before the gateway
+   * call (`desk_confirm_conversation_text`), under the number's lock and
+   * row lock: the number is still saved to `organizationId` with texting
+   * on and not opted out. `confirmed` makes the claim a short reservation
+   * (Client setup can't remove the number or turn its texting off until
+   * the claim is finished, or for 60 seconds); anything else means don't
+   * send (finish it `not_sent`).
+   */
+  confirmConversationText(input: {
+    conversationMessageId: string;
+    organizationId: string;
+  }): Promise<ConversationTextConfirmation>;
 
   /**
    * Whether the number is opted out now (`sms_is_opted_out`): its latest
@@ -570,11 +590,19 @@ export interface TicketStore {
     requestId: string;
     body: string;
     authorId: string;
+    /**
+     * The number the reply box showed. When another number has texted
+     * since, nothing is claimed (`number_changed`). Null skips the check.
+     */
+    expectedTo: string | null;
+    /** The Business number it goes out from. */
+    fromNumber: string;
     at: string;
   }): Promise<ConversationReplyClaim>;
   /**
    * Record what became of a claimed reply (`desk_finish_conversation_reply`):
-   * `sent` saves Twilio's MessageSid with status `queued`; `sent` and
+   * `sent` saves Twilio's MessageSid with status `queued` (or a status
+   * Twilio posted before it, see `applyTextDeliveryStatus`); `sent` and
    * `uncertain` (it may have gone out) mark the client's Pending texts
    * received up to the reply as answered, together; `not_sent` removes the
    * claim, so the same request can try again.
@@ -661,6 +689,14 @@ export type PendingGroupAttachment =
   /** No such Ticket, or it is another client's. */
   | { status: "ticket_not_found" };
 
+/**
+ * What became of an earlier claim of the same request: `sent` (it has
+ * Twilio's MessageSid), `in_flight` (claimed under a minute ago and not
+ * finished: it may be sending now), or `unknown` (no MessageSid: it timed
+ * out, or its request died before recording what happened).
+ */
+export type ClaimSendState = "sent" | "in_flight" | "unknown";
+
 /** `TicketStore.startConversationReply`'s outcome. */
 export type ConversationReplyClaim =
   | { status: "claimed"; conversationMessageId: string; to: string }
@@ -670,17 +706,32 @@ export type ConversationReplyClaim =
       conversationMessageId: string;
       to: string | null;
       providerMessageId: string | null;
+      sendState: ClaimSendState;
     }
+  /** The requestId was used for a different text, or by another client. */
+  | { status: "conflict" }
+  /** Another number texted since the reply box showed `expectedTo`; `to` is where it would go now. */
+  | { status: "number_changed"; to: string }
   /** No client text yet, or the number that last texted isn't saved to the client now. */
   | { status: "no_number" }
   | { status: "opted_out"; to: string }
   | { status: "texting_off"; to: string };
 
+/** `TicketStore.confirmConversationText`'s outcome. */
+export type ConversationTextConfirmation =
+  | { status: "confirmed"; to: string }
+  /** The number isn't saved to the client now (removed, or moved to another client). */
+  | { status: "no_number" }
+  | { status: "texting_off" }
+  | { status: "opted_out" }
+  /** The claim is gone or already finished. */
+  | { status: "not_found" };
+
 /** `TicketStore.startTextRetry`'s outcome. */
 export type TextRetryClaim =
   | { status: "claimed"; conversationMessageId: string; to: string; body: string }
   /** It was retried already (a double-submit): nothing new was written. */
-  | { status: "duplicate"; conversationMessageId: string }
+  | { status: "duplicate"; conversationMessageId: string; sendState: ClaimSendState }
   /** No such outbound text for this client. */
   | { status: "not_found" }
   /** It hasn't failed (or isn't a text): nothing to retry. */
@@ -932,6 +983,12 @@ export interface DeskConfig {
   kylePersonalPhone: string | null;
   /** The site's absolute URL (`NEXT_PUBLIC_SITE_URL`), for admin links in alerts. */
   siteUrl: string;
+  /**
+   * The Business number (E.164) Kyle's texts go out from, recorded as an
+   * outbound text's `from_number` (an assigned Unmatched text has no
+   * `to_number` to copy it from).
+   */
+  businessNumber: string;
 }
 
 export interface DeskPorts {

@@ -179,7 +179,8 @@ describe("ticket desk: Kyle replies in a client's conversation", () => {
     ]);
     const third = await desk.replyInConversation(attempt);
 
-    expect([first.status, second.status].sort()).toEqual(["duplicate", "sent"]);
+    // The second arrives while the first is sending; the third after it went out.
+    expect([first.status, second.status].sort()).toEqual(["in_flight", "sent"]);
     expect(third).toMatchObject({ status: "duplicate" });
     expect(clientTexts(sms.sent)).toEqual([{ to: janePhone, body: "Looking now", statusCallbackUrl: `${testSiteUrl}/api/twilio/status` }]);
     expect(store.conversationFor("org-1").filter((message) => message.direction === "out")).toHaveLength(1);
