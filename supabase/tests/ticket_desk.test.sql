@@ -2135,7 +2135,117 @@ begin
 end $$;
 select dblink_disconnect('racer7') \g /dev/null
 
--- 29. Delivery status (#189): callbacks apply forward only by MessageSid,
+-- 29. Convert to Ticket and Add to Ticket (#188): a pending group opens one
+--     Text Ticket (the oldest text its opener, the rest messages, claims
+--     linked, a 'convert' follow-up), or joins a Ticket of the same client
+--     (Done reopens and its Notion reset is marked). Texts already in a
+--     Ticket are never moved again; answered and archived ones still are.
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c009', 'Raviga', 'raviga'),
+  ('00000000-0000-0000-0000-00000000c00a', 'Endframe', 'endframe');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c009', 'Laurie', '+14785550901');
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description, done_at, last_activity_at)
+values
+  ('00000000-0000-0000-0000-00000000c9f1'::uuid, '00000000-0000-0000-0000-00000000c009', null,
+    'portal', 'done', 'Old work', 'done', '2026-12-04 09:00Z', '2026-12-04 09:00Z'),
+  ('00000000-0000-0000-0000-00000000caf2'::uuid, '00000000-0000-0000-0000-00000000c00a', null,
+    'portal', 'done', 'Not theirs', 'x', '2026-12-04 09:00Z', '2026-12-04 09:00Z');
+insert into public.ticket_notion_tasks (ticket_id, organization_id, notion_task_id, notion_status)
+values ('00000000-0000-0000-0000-00000000c9f1', '00000000-0000-0000-0000-00000000c009', 'task-f1', 'Done');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c009'::uuid;
+  v_done uuid := '00000000-0000-0000-0000-00000000c9f1'::uuid;
+  r record;
+  v_group uuid;
+  v_ticket uuid;
+begin
+  -- Two pending texts, then convert.
+  select * into r from public.desk_receive_client_text(
+    'SMconv1', '+14785550901', null, '2026-12-04 12:00Z', v_org, 'hey');
+  v_group := r.out_pending_group_id;
+  perform public.desk_receive_client_text(
+    'SMconv2', '+14785550901', null, '2026-12-04 12:01Z', v_org, 'the form is broken');
+  select * into r from public.desk_convert_pending_texts(v_org, v_group, '  Form broken  ', '2026-12-04 12:05Z');
+  assert r.out_status = 'converted', 'convert: converted, got ' || coalesce(r.out_status, 'null');
+  v_ticket := r.out_ticket_id;
+  assert r.out_ticket ->> 'title' = 'Form broken', 'convert: trimmed title';
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Raviga', 'convert: returns the client name';
+  assert (select created_by from public.tickets where id = v_ticket) is null, 'convert: no author';
+  assert (select channel from public.tickets where id = v_ticket) = 'text', 'convert: a Text Ticket';
+  assert (select description from public.tickets where id = v_ticket) = 'hey', 'convert: opener is the oldest text';
+  assert (select count(*) from public.ticket_messages where ticket_id = v_ticket and body = 'the form is broken'
+          and visibility = 'public' and channel = 'text' and created_at = '2026-12-04 12:01Z') = 1,
+    'convert: the rest are public messages at their own time';
+  assert (select count(*) from public.text_conversation_messages
+          where pending_group_id = v_group and pending_state = 'converted' and ticket_id = v_ticket) = 2,
+    'convert: both texts converted';
+  assert (select opens_ticket from public.inbound_texts where provider_message_id = 'SMconv1'),
+    'convert: the oldest claim opens the Ticket';
+  assert (select ticket_id from public.inbound_texts where provider_message_id = 'SMconv2') = v_ticket,
+    'convert: claims link to the Ticket';
+  assert (select kind from public.ticket_follow_ups where ticket_id = v_ticket) = 'convert',
+    'convert: a convert follow-up';
+
+  -- A double-submit converts nothing more.
+  select * into r from public.desk_convert_pending_texts(v_org, v_group, null, '2026-12-04 12:05:01Z');
+  assert r.out_status = 'already_in_ticket' and r.out_ticket_id = v_ticket, 'convert again: already in the Ticket';
+  assert (select count(*) from public.tickets where organization_id = v_org) = 2, 'convert again: one new Ticket';
+  select * into r from public.desk_attach_pending_texts(v_org, v_group, v_done, '2026-12-04 12:06Z');
+  assert r.out_status = 'already_in_ticket', 'attach after convert: refused';
+  select * into r from public.desk_convert_pending_texts(
+    v_org, '00000000-0000-0000-0000-0000000009a9'::uuid, null, '2026-12-04 12:06Z');
+  assert r.out_status = 'not_found', 'convert: unknown group';
+
+  -- An archived text joins a Done Ticket, which reopens.
+  update public.tickets set status = 'done', done_at = '2026-12-04 12:07Z' where id = v_ticket;
+  select * into r from public.desk_receive_client_text(
+    'SMconv3', '+14785550901', null, '2026-12-04 12:10Z', v_org, 'thanks!');
+  v_group := r.out_pending_group_id;
+  assert r.out_status = 'pending', 'attach: the text is pending (no Open Ticket)';
+  assert public.desk_archive_pending_group(v_org, v_group) = 'archived', 'attach: archived first';
+  select * into r from public.desk_attach_pending_texts(
+    v_org, v_group, '00000000-0000-0000-0000-00000000caf2'::uuid, '2026-12-04 12:11Z');
+  assert r.out_status = 'ticket_not_found', 'attach: another client''s Ticket is refused';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMconv3')
+    = 'archived', 'attach refused: nothing moved';
+  select * into r from public.desk_attach_pending_texts(v_org, v_group, v_done, '2026-12-04 12:12Z');
+  assert r.out_status = 'attached' and r.out_previous_status = 'done', 'attach: attached to the Done Ticket';
+  assert (select status from public.tickets where id = v_done) = 'open', 'attach: Done reopens';
+  assert (select done_at from public.tickets where id = v_done) is null, 'attach: done_at cleared';
+  assert (select last_activity_at from public.tickets where id = v_done) = '2026-12-04 12:12Z', 'attach: activity';
+  assert (select reset_pending from public.ticket_notion_tasks where ticket_id = v_done) is not null,
+    'attach: Notion reset marked';
+  assert (select count(*) from public.ticket_messages where ticket_id = v_done and body = 'thanks!') = 1,
+    'attach: one message';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMconv3')
+    = 'attached', 'attach: marked attached';
+  assert (select message_id from public.inbound_texts where provider_message_id = 'SMconv3') is not null,
+    'attach: claim linked';
+  select * into r from public.desk_attach_pending_texts(v_org, v_group, v_done, '2026-12-04 12:13Z');
+  assert r.out_status = 'already_in_ticket' and r.out_ticket_id = v_done, 'attach again: already in the Ticket';
+  assert (select count(*) from public.ticket_messages where ticket_id = v_done and body = 'thanks!') = 1,
+    'attach again: still one message';
+end $$;
+reset role;
+
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_convert_pending_texts(uuid, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot convert pending texts';
+  assert not has_function_privilege('authenticated',
+    'public.desk_attach_pending_texts(uuid, uuid, uuid, timestamptz)', 'execute'),
+    'authenticated cannot attach pending texts';
+  assert has_function_privilege('service_role',
+    'public.desk_convert_pending_texts(uuid, uuid, text, timestamptz)', 'execute'),
+    'service_role can convert pending texts';
+end $$;
+
+-- 30. Delivery status (#189): callbacks apply forward only by MessageSid,
 --     unknown SIDs are ignored; a Ticket reply's text and its email
 --     fallback are saved in the conversation; Try again claims one retry
 --     per failed text.

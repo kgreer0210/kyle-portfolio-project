@@ -16,6 +16,7 @@ import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safe
 import { createTicketDesk, type TicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   Clock,
+  ConversationMessage,
   DeskMessage,
   DeskTicket,
   Mailer,
@@ -432,6 +433,84 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("archive pending group", null);
     },
 
+    async listPendingGroupTexts({ organizationId, pendingGroupId }) {
+      const { data, error } = await supabase
+        .from("text_conversation_messages")
+        .select(conversationMessageColumns)
+        .eq("organization_id", organizationId)
+        .eq("pending_group_id", pendingGroupId)
+        .eq("direction", "in")
+        .order("created_at", { ascending: true });
+      if (error) throw safeOperationError("list pending group texts", error);
+      return (data ?? []).map((row) => toConversationMessage(row as Record<string, unknown>));
+    },
+
+    async convertPendingGroup({ organizationId, pendingGroupId, title, at }) {
+      const { data, error } = await supabase.rpc("desk_convert_pending_texts", {
+        p_organization_id: organizationId,
+        p_pending_group_id: pendingGroupId,
+        p_title: title,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("convert pending texts", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_ticket?: Record<string, unknown> | null;
+          out_ticket_id?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "converted":
+          // The RPC returns the new Ticket itself (no read after the commit).
+          if (row.out_ticket) return { status: "converted", ticket: toDeskTicket(row.out_ticket) };
+          break;
+        case "already_in_ticket":
+          if (row.out_ticket_id) return { status: "already_in_ticket", ticketId: row.out_ticket_id };
+          break;
+        case "not_found":
+          return { status: "not_found" };
+      }
+      throw safeOperationError("convert pending texts", null);
+    },
+
+    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
+      const { data, error } = await supabase.rpc("desk_attach_pending_texts", {
+        p_organization_id: organizationId,
+        p_pending_group_id: pendingGroupId,
+        p_ticket_id: ticketId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("attach pending texts", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_ticket?: Record<string, unknown> | null;
+          out_previous_status?: TicketStatus | null;
+          out_ticket_id?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "attached":
+          if (row.out_ticket && row.out_previous_status) {
+            return {
+              status: "attached",
+              ticket: toDeskTicket(row.out_ticket),
+              previousStatus: row.out_previous_status,
+            };
+          }
+          break;
+        case "already_in_ticket":
+          if (row.out_ticket_id) return { status: "already_in_ticket", ticketId: row.out_ticket_id };
+          break;
+        case "not_found":
+          return { status: "not_found" };
+        case "ticket_not_found":
+          return { status: "ticket_not_found" };
+      }
+      throw safeOperationError("attach pending texts", null);
+    },
+
     async recordTextKeyword({ claim, consent }) {
       // Append-only: a later START or STOP is a new row, never an update.
       const { data, error } = await supabase.rpc("desk_record_text_keyword", {
@@ -557,8 +636,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       const { data, error } = await supabase
         .from("ticket_follow_ups")
         .select("ticket_id")
-        // Only assignments: a `split` (the retired Relay `#new`) is never resumed.
-        .eq("kind", "assignment")
+        // Assignments and converts: a `split` (the retired Relay `#new`) is never resumed.
+        .in("kind", ["assignment", "convert"])
         .is("done_at", null)
         .gte("created_at", createdCutoff)
         .or(`claimed_at.is.null,claimed_at.lt.${leaseCutoff}`)
@@ -875,6 +954,33 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         ticketRevision: (row.tickets as unknown as { updated_at: string }).updated_at,
       }));
     },
+  };
+}
+
+const conversationMessageColumns =
+  "id, conversation_id, organization_id, direction, body, from_number, to_number, provider_message_id, delivery_status, delivery_status_at, delivery_error_code, pending_state, pending_group_id, ticket_id, ticket_message_id, author_id, retry_of_id, created_at";
+
+function toConversationMessage(row: Record<string, unknown>): ConversationMessage {
+  const text = (key: string) => (row[key] as string | null) ?? null;
+  return {
+    id: row.id as string,
+    conversationId: row.conversation_id as string,
+    organizationId: row.organization_id as string,
+    direction: row.direction as ConversationMessage["direction"],
+    body: row.body as string,
+    fromNumber: text("from_number"),
+    toNumber: text("to_number"),
+    providerMessageId: text("provider_message_id"),
+    deliveryStatus: text("delivery_status") as ConversationMessage["deliveryStatus"],
+    deliveryStatusAt: text("delivery_status_at"),
+    deliveryErrorCode: text("delivery_error_code"),
+    pendingState: text("pending_state") as ConversationMessage["pendingState"],
+    pendingGroupId: text("pending_group_id"),
+    ticketId: text("ticket_id"),
+    ticketMessageId: text("ticket_message_id"),
+    authorId: text("author_id"),
+    retryOfId: text("retry_of_id"),
+    createdAt: row.created_at as string,
   };
 }
 

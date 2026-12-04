@@ -26,6 +26,12 @@ const items: ChatTimelineItem[] = [
   },
 ];
 
+const TICKET = "9a8b7c6d-1111-4222-8333-444455556666";
+const tickets = [
+  { id: TICKET, number: 12, title: "Contact form", statusLabel: "Done" },
+  { id: "9a8b7c6d-1111-4222-8333-444455557777", number: 9, title: "Logo swap", statusLabel: "Open" },
+];
+
 const fetchMock = vi.fn();
 
 beforeEach(() => {
@@ -45,8 +51,8 @@ function renderChat(overrides: Partial<React.ComponentProps<typeof InboxConversa
       organizationId={ORG}
       organizationName="Acme"
       items={items}
-      pendingGroupId={GROUP}
-      pendingCount={1}
+      group={{ id: GROUP, textCount: 1, pending: true, defaultTitle: "thanks!" }}
+      tickets={tickets}
       sendLabel="Text (478) …-0101"
       disabledReason={null}
       {...overrides}
@@ -84,7 +90,7 @@ describe("InboxConversationChat", () => {
 
   it("tries an undelivered text again and refreshes", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
-    renderChat({ items: [...items, undelivered], pendingGroupId: null, pendingCount: 0 });
+    renderChat({ items: [...items, undelivered], group: null });
 
     expect(screen.getByText(/Not delivered/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -100,7 +106,7 @@ describe("InboxConversationChat", () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ error: "Not sent: this number texted STOP." }), { status: 422 }),
     );
-    renderChat({ items: [...items, undelivered], pendingGroupId: null, pendingCount: 0 });
+    renderChat({ items: [...items, undelivered], group: null });
 
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
 
@@ -109,9 +115,10 @@ describe("InboxConversationChat", () => {
   });
 
   it("has no action bar when nothing is pending", () => {
-    renderChat({ pendingGroupId: null, pendingCount: 0 });
+    renderChat({ group: null });
 
     expect(screen.queryByRole("button", { name: "No reply needed" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Convert to Ticket" })).not.toBeInTheDocument();
   });
 
   it("sends a reply to the named number and refreshes", async () => {
@@ -148,5 +155,92 @@ describe("InboxConversationChat", () => {
 
     expect(screen.getByText("Nobody to text: no saved number has texted me.")).toBeInTheDocument();
     expect(screen.getByRole("textbox")).toBeDisabled();
+  });
+
+  it("converts the pending texts with an editable title, then links to the new Ticket", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ ticketId: TICKET, ticketNumber: 13 }), { status: 201 }));
+    renderChat({ group: { id: GROUP, textCount: 2, pending: true, defaultTitle: "the form is broken" } });
+
+    expect(screen.getByText("2 pending texts")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Convert to Ticket" }));
+    const dialog = screen.getByRole("dialog", { name: "Convert to Ticket" });
+    const title = screen.getByLabelText("Ticket title");
+    expect(title).toHaveValue("the form is broken");
+    fireEvent.change(title, { target: { value: "Contact form not sending" } });
+    fireEvent.click(screen.getByRole("button", { name: "Convert" }));
+
+    const link = await screen.findByRole("link", { name: "Open #13" });
+    expect(link).toHaveAttribute("href", `/admin/tickets/${TICKET}`);
+    expect(dialog).not.toBeInTheDocument();
+    expect(router.refresh).toHaveBeenCalled();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`/api/admin/inbox/${ORG}/convert`);
+    expect(JSON.parse(init.body)).toEqual({ pendingGroupId: GROUP, title: "Contact form not sending" });
+  });
+
+  it("converts once on a double tap", async () => {
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockReturnValue(new Promise<Response>((resolve) => (answer = resolve)));
+    renderChat();
+
+    fireEvent.click(screen.getByRole("button", { name: "Convert to Ticket" }));
+    const convert = screen.getByRole("button", { name: "Convert" });
+    fireEvent.click(convert);
+    fireEvent.click(convert);
+    answer(new Response(JSON.stringify({ ticketId: TICKET, ticketNumber: 13 }), { status: 201 }));
+
+    await screen.findByRole("link", { name: "Open #13" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("adds the texts to one of the client's Tickets, picked from that client's list only", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ ticketId: TICKET, reopened: true }), { status: 200 }));
+    renderChat();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add to Ticket" }));
+    const picker = screen.getByLabelText("Ticket");
+    expect([...(picker as HTMLSelectElement).options].map((option) => option.textContent)).toEqual([
+      "Choose a Ticket",
+      "#12 Contact form (Done)",
+      "#9 Logo swap (Open)",
+    ]);
+    fireEvent.change(picker, { target: { value: TICKET } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+    expect(await screen.findByRole("link", { name: "Open #12" })).toHaveAttribute("href", `/admin/tickets/${TICKET}`);
+    expect(screen.getByText(/reopened/i)).toBeInTheDocument();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`/api/admin/inbox/${ORG}/attach`);
+    expect(JSON.parse(init.body)).toEqual({ pendingGroupId: GROUP, ticketId: TICKET });
+  });
+
+  it("says when the client has no Ticket to add to", () => {
+    renderChat({ tickets: [] });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add to Ticket" }));
+
+    expect(screen.getByText("This client has no Tickets yet.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add" })).not.toBeInTheDocument();
+  });
+
+  it("still offers Convert and Add for answered or archived texts, without No reply needed", () => {
+    renderChat({ group: { id: GROUP, textCount: 2, pending: false, defaultTitle: "thanks!" } });
+
+    expect(screen.getByText("2 texts in no Ticket")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Convert to Ticket" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add to Ticket" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "No reply needed" })).not.toBeInTheDocument();
+  });
+
+  it("shows why a convert failed and keeps the dialog open", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: "Those texts no longer exist." }), { status: 404 }));
+    renderChat();
+
+    fireEvent.click(screen.getByRole("button", { name: "Convert to Ticket" }));
+    fireEvent.click(screen.getByRole("button", { name: "Convert" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Those texts no longer exist.");
+    expect(screen.getByRole("dialog", { name: "Convert to Ticket" })).toBeInTheDocument();
+    expect(router.refresh).not.toHaveBeenCalled();
   });
 });

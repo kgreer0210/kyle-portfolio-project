@@ -39,6 +39,7 @@ describe("inboxChatTimeline", () => {
     organizationName: "Acme",
     replyNumber: "+14785550101",
     pendingGroupId: "group-1",
+    openGroup: null,
     texts: [
       {
         id: "cm-1",
@@ -165,6 +166,7 @@ describe("inboxChatTimeline: a Ticket reply sent by email instead", () => {
         organizationName: "Acme",
         replyNumber: null,
         pendingGroupId: null,
+        openGroup: null,
         texts: [
           {
             id: "cm-7",

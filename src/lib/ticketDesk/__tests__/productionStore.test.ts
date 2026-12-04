@@ -229,7 +229,7 @@ describe("welcomeContactNumbers", () => {
 /** A minimal PostgREST query chain: every filter returns itself; awaiting gives `result`. */
 function chain(result: { data: unknown; error: unknown }, record: Array<[string, unknown[]]> = []) {
   const query: Record<string, unknown> = {};
-  for (const method of ["insert", "update", "delete", "select", "eq", "is", "or", "gte", "order", "limit"]) {
+  for (const method of ["insert", "update", "delete", "select", "eq", "in", "is", "or", "gte", "order", "limit"]) {
     query[method] = (...args: unknown[]) => {
       record.push([method, args]);
       return query;
@@ -422,14 +422,78 @@ describe("Supabase ticket store: claimKylePhoneText", () => {
 });
 
 describe("Supabase ticket store: listUnfinishedTicketFollowUps", () => {
-  it("lists only assignment follow-ups, never a retired split", async () => {
+  it("lists assignment and convert follow-ups, never a retired split", async () => {
     const record: Array<[string, unknown[]]> = [];
     const store = createSupabaseTicketStore({
       from: vi.fn(() => chain({ data: [{ ticket_id: "t1" }], error: null }, record)),
     } as unknown as StoreClient);
 
     expect(await store.listUnfinishedTicketFollowUps(7)).toEqual(["t1"]);
-    expect(record).toContainEqual(["eq", ["kind", "assignment"]]);
+    expect(record).toContainEqual(["in", ["kind", ["assignment", "convert"]]]);
+  });
+});
+
+describe("Supabase ticket store: Convert to Ticket and Add to Ticket", () => {
+  const group = { organizationId: "o", pendingGroupId: "g" };
+
+  it("converts a pending group in one RPC that returns the new Ticket", async () => {
+    const { store, rpc, from } = storeWith({
+      data: [{ out_status: "converted", out_ticket: ticketRow, out_ticket_id: ticketRow.id }],
+      error: null,
+    });
+    const result = await store.convertPendingGroup({ ...group, title: "Form", at: claim.receivedAt });
+    expect(result).toMatchObject({ status: "converted", ticket: { id: ticketRow.id, number: 42, organizationName: "Acme" } });
+    expect(rpc).toHaveBeenCalledWith("desk_convert_pending_texts", {
+      p_organization_id: "o",
+      p_pending_group_id: "g",
+      p_title: "Form",
+      p_at: claim.receivedAt,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("reads a convert's other answers, and throws on an unknown one without database detail", async () => {
+    const answers = [
+      [{ out_status: "already_in_ticket", out_ticket_id: "t9" }, { status: "already_in_ticket", ticketId: "t9" }],
+      [{ out_status: "not_found" }, { status: "not_found" }],
+    ] as const;
+    for (const [row, expected] of answers) {
+      const { store } = storeWith({ data: [row], error: null });
+      expect(await store.convertPendingGroup({ ...group, title: "x", at: claim.receivedAt })).toEqual(expected);
+    }
+    const { store } = storeWith({ data: [], error: null });
+    await expect(store.convertPendingGroup({ ...group, title: "x", at: claim.receivedAt })).rejects.toThrow();
+    const failing = storeWith({ data: null, error: { message: "secret +14785550188", code: "XX000" } });
+    await expect(
+      failing.store.convertPendingGroup({ ...group, title: "x", at: claim.receivedAt }),
+    ).rejects.not.toThrow(/secret|\+1478/);
+  });
+
+  it("attaches a pending group in one RPC that returns the Ticket and its state before", async () => {
+    const { store, rpc } = storeWith({
+      data: [{ out_status: "attached", out_ticket: { ...ticketRow, status: "done" }, out_previous_status: "done" }],
+      error: null,
+    });
+    const result = await store.attachPendingGroup({ ...group, ticketId: ticketRow.id, at: claim.receivedAt });
+    expect(result).toMatchObject({ status: "attached", previousStatus: "done", ticket: { id: ticketRow.id } });
+    expect(rpc).toHaveBeenCalledWith("desk_attach_pending_texts", {
+      p_organization_id: "o",
+      p_pending_group_id: "g",
+      p_ticket_id: ticketRow.id,
+      p_at: claim.receivedAt,
+    });
+  });
+
+  it("reads an attach's other answers", async () => {
+    const answers = [
+      [{ out_status: "already_in_ticket", out_ticket_id: "t9" }, { status: "already_in_ticket", ticketId: "t9" }],
+      [{ out_status: "not_found" }, { status: "not_found" }],
+      [{ out_status: "ticket_not_found" }, { status: "ticket_not_found" }],
+    ] as const;
+    for (const [row, expected] of answers) {
+      const { store } = storeWith({ data: [row], error: null });
+      expect(await store.attachPendingGroup({ ...group, ticketId: "t", at: claim.receivedAt })).toEqual(expected);
+    }
   });
 });
 

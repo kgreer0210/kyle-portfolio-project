@@ -48,6 +48,7 @@ import {
   relayTriageFlags,
   sendsRelayAlert,
   textBodyWithMedia,
+  textTicketTitle,
 } from "@/lib/ticketDesk/rules";
 import { errorSummary } from "@/lib/safeError";
 import { planTicketStatusChange } from "@/lib/ticketStatus";
@@ -387,6 +388,49 @@ export type DismissPendingTextsResult =
   /** Nothing left pending in the group: already archived, answered or converted. */
   | { status: "already_handled" }
   | { status: "not_found" };
+
+export interface ConvertPendingTextsInput {
+  organizationId: string;
+  pendingGroupId: string;
+  /** Kyle's edited title; blank or null uses the first text's first line. */
+  title: string | null;
+  /** Kyle, who converted it (not the Ticket's author: a Text Ticket has none). */
+  actor: DeskAuthor;
+}
+
+export type ConvertPendingTextsResult =
+  | {
+      status: "converted";
+      ticket: DeskTicket;
+      /** Triage and the Notion task; run it after the response. Never throws. */
+      followUp: () => Promise<void>;
+    }
+  | {
+      /**
+       * Nothing left to convert: the group is in a Ticket already (a
+       * double-submit, or Add to Ticket got there first). `followUp`
+       * resumes an earlier convert's unfinished triage or Notion task.
+       */
+      status: "already_in_ticket";
+      ticketId: string;
+      followUp?: () => Promise<void>;
+    }
+  | { status: "not_found" };
+
+export interface AttachPendingTextsInput {
+  organizationId: string;
+  pendingGroupId: string;
+  /** The client's Ticket to add the texts to. */
+  ticketId: string;
+}
+
+export type AttachPendingTextsResult =
+  | { status: "attached"; ticketId: string; reopened: boolean }
+  /** Nothing left to add: the group is in a Ticket already. */
+  | { status: "already_in_ticket"; ticketId: string }
+  | { status: "not_found" }
+  /** No such Ticket, or it is another client's. */
+  | { status: "ticket_not_found" };
 
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
@@ -1055,7 +1099,7 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * The rest of an assignment's follow-up, as the holder of its claim:
+   * The rest of an assignment's or a convert's follow-up, as the holder of its claim:
    * triage (unless already triaged; what a resume needs from it is saved on
    * the follow-up before the Ticket is marked triaged), the Notion task (at
    * most one per Ticket), and the welcome text when the assignment saved
@@ -1115,7 +1159,7 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * A retry of the request that made a Ticket (an assignment), or the
+   * A retry of the request that made a Ticket (an assignment or a convert), or the
    * daily sweep, found its follow-up unfinished: claim it if nobody holds
    * it, and return the rest to run after the response. Null when there is
    * nothing to resume (done, held, or no follow-up).
@@ -1706,6 +1750,62 @@ export function createTicketDesk(ports: DeskPorts) {
       return { status: await store.archivePendingGroup(input) };
     },
 
+    /**
+     * Convert to Ticket: a client's pending group (pending, answered or
+     * archived texts in no Ticket) opens a Text Ticket with no author, in
+     * one transaction. Its triage and Notion task run after the response
+     * through the Ticket's follow-up, so a failure is resumed by converting
+     * again or by the daily sweep. The client gets no message and Kyle no
+     * alert (he is already there). A double-submit converts once.
+     */
+    async convertPendingTexts(input: ConvertPendingTextsInput): Promise<ConvertPendingTextsResult> {
+      const group = await store.listPendingGroupTexts(input);
+      if (group.length === 0) return { status: "not_found" };
+      const first = group.find((text) => text.ticketId === null) ?? group[0];
+      const title = input.title?.trim() || textTicketTitle(first.body);
+
+      const converted = await store.convertPendingGroup({
+        organizationId: input.organizationId,
+        pendingGroupId: input.pendingGroupId,
+        title,
+        at: nowIso(),
+      });
+      if (converted.status === "not_found") return converted;
+      if (converted.status === "already_in_ticket") {
+        const followUp = await resumeFollowUp(converted.ticketId);
+        return followUp
+          ? { status: "already_in_ticket", ticketId: converted.ticketId, followUp }
+          : { status: "already_in_ticket", ticketId: converted.ticketId };
+      }
+      // The convert returns its new Ticket: no read after the commit. Its
+      // follow-up is claimed here; if this request dies before finishing
+      // it, converting again or the daily sweep resumes it.
+      const { ticket } = converted;
+      const followUp = await store.claimTicketFollowUp(ticket.id);
+      return {
+        status: "converted",
+        ticket,
+        followUp: followUp ? () => finishFollowUp(ticket, followUp) : async () => {},
+      };
+    },
+
+    /**
+     * Add to Ticket: a client's pending group joins one of that client's
+     * Tickets, in one transaction. A Waiting-on-client or Done Ticket
+     * reopens to Open, and a Done one's Notion task is set back to To do,
+     * as a client message does. No alert or client message. Safe to repeat.
+     */
+    async attachPendingTexts(input: AttachPendingTextsInput): Promise<AttachPendingTextsResult> {
+      const attached = await store.attachPendingGroup({ ...input, at: nowIso() });
+      if (attached.status !== "attached") return attached;
+      if (attached.previousStatus === "done") await reopenNotionTask(attached.ticket.id);
+      return {
+        status: "attached",
+        ticketId: attached.ticket.id,
+        reopened: attached.previousStatus !== "open",
+      };
+    },
+
     /** Kyle replied (admin screen or email), publicly or as an internal note. */
     recordKyleReply(input: KyleReplyInput): Promise<ReplyResult> {
       return postReply(input, input.visibility, false);
@@ -1755,7 +1855,7 @@ export function createTicketDesk(ports: DeskPorts) {
     },
 
     /**
-     * The daily sweep: finish follow-ups (assignments) made in the last 7
+     * The daily sweep: finish follow-ups (assignments and converts) made in the last 7
      * days that are not done and that nobody holds (their request died, or
      * triage, the Notion task or the welcome text failed). With a `deadline` (epoch ms, by the
      * desk's clock) it starts no follow-up after it; the rest wait for the

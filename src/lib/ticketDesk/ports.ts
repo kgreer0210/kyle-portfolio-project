@@ -548,7 +548,7 @@ export interface TicketStore {
    */
   saveTicketFollowUpTriage(ticketId: string, triage: FollowUpTriage): Promise<void>;
   /**
-   * Ticket IDs of assignment follow-ups that are not done, that nobody
+   * Ticket IDs of assignment and convert follow-ups that are not done, that nobody
    * holds a live claim on, and that were made within `withinDays` (the
    * daily sweep). Rows of the retired `split` kind are never listed.
    */
@@ -594,7 +594,72 @@ export interface TicketStore {
     organizationId: string;
     pendingGroupId: string;
   }): Promise<"archived" | "already_handled" | "not_found">;
+
+  // Convert to Ticket and Add to Ticket (#188). Admin-only data.
+
+  /**
+   * A pending group's inbound texts, oldest first (whatever their state),
+   * or an empty list when the client has no such group. A read only: the
+   * convert and attach transactions decide again under the client's lock.
+   */
+  listPendingGroupTexts(input: {
+    organizationId: string;
+    pendingGroupId: string;
+  }): Promise<ConversationMessage[]>;
+  /**
+   * Convert to Ticket, in one transaction (`desk_convert_pending_texts`)
+   * under the client's intake lock: the group's texts that are in no
+   * Ticket yet (pending, answered or archived) open a Text Ticket with no
+   * author. The oldest is its opener (title `title`, description its
+   * body); the rest are public client messages. Each text's claim links
+   * to the Ticket (so Kyle's replies are texted back), the texts are
+   * marked `converted`, and the Ticket's `convert` follow-up (triage, the
+   * Notion task) is recorded. Returns the new Ticket (no read after the
+   * commit). `already_in_ticket` when nothing in the group was left to
+   * convert (a double-submit, or Add to Ticket got there first).
+   */
+  convertPendingGroup(input: {
+    organizationId: string;
+    pendingGroupId: string;
+    title: string;
+    at: string;
+  }): Promise<PendingGroupConversion>;
+  /**
+   * Add to Ticket, in one transaction (`desk_attach_pending_texts`) under
+   * the client's intake lock: the group's texts in no Ticket yet join
+   * `ticketId` (which must be this client's) as public client messages,
+   * marked `attached`, with their claims linked. The Ticket's last activity
+   * is bumped, and a Waiting-on-client or Done Ticket reopens to Open (a
+   * Done one also marks its Notion task's reset pending, as a client
+   * message does). `already_in_ticket` when nothing was left to attach.
+   */
+  attachPendingGroup(input: {
+    organizationId: string;
+    pendingGroupId: string;
+    ticketId: string;
+    at: string;
+  }): Promise<PendingGroupAttachment>;
 }
+
+/** `TicketStore.convertPendingGroup`'s outcome. */
+export type PendingGroupConversion =
+  | { status: "converted"; ticket: DeskTicket }
+  /** Every text in the group is in a Ticket already (the latest one's). */
+  | { status: "already_in_ticket"; ticketId: string }
+  | { status: "not_found" };
+
+/** `TicketStore.attachPendingGroup`'s outcome. */
+export type PendingGroupAttachment =
+  | {
+      status: "attached";
+      /** The Ticket as it was before (its state then is `previousStatus`). */
+      ticket: DeskTicket;
+      previousStatus: TicketStatus;
+    }
+  | { status: "already_in_ticket"; ticketId: string }
+  | { status: "not_found" }
+  /** No such Ticket, or it is another client's. */
+  | { status: "ticket_not_found" };
 
 /** `TicketStore.startConversationReply`'s outcome. */
 export type ConversationReplyClaim =
@@ -637,7 +702,8 @@ export type NotionTaskCreateClaim =
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
   ticketId: string;
-  kind: "assignment";
+  /** `assignment`: an Unmatched assignment. `convert`: Convert to Ticket (no welcome text). */
+  kind: "assignment" | "convert";
   /** An assignment that newly saved the number: welcome it. */
   welcomePhone: string | null;
   /** Saved once triage ran, for a resume after it. */

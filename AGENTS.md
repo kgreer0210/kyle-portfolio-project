@@ -435,10 +435,12 @@ called. A text from `KYLE_PERSONAL_PHONE` to the Business number
   written; a retried webhook finds the claim and sends nothing. The answer
   goes out after the claim, so a failed send is logged, never repeated.
 
-Follow-ups (`ticket_follow_ups`, kind `assignment`): the steps a new Ticket
-still owes after its transaction (triage, the Notion task, the welcome
-text). Unmatched assignments no longer make one (they open no Ticket; see
-"Unmatched texts"), so only older assignments' rows use it now. They are
+Follow-ups (`ticket_follow_ups`, kinds `convert` and `assignment`): the
+steps a new Ticket still owes after its transaction (triage, the Notion
+task, and for an assignment the welcome text). An Inbox Convert to Ticket
+makes a `convert` one. Unmatched assignments no longer make one (they open
+no Ticket; see "Unmatched texts"), so only older assignments' rows use
+`assignment`. They are
 claimed with `desk_claim_ticket_follow_up` (a 10-minute lease). Triage's
 result is saved on the follow-up (`ticket_follow_ups.triage`) before the
 Ticket is marked triaged, so a resume after triage still has the Notion
@@ -447,8 +449,9 @@ save leaves the Ticket untriaged and is run again; triage that is off counts
 as done) and the Notion task and welcome text didn't fail; otherwise it
 stays open. A provider error whose outcome is unknown
 (`providerOutcomeUncertain` in `rules.ts`: a timeout, a lost connection, or
-a 408/500/502/504) counts as possibly done, never as failed. Assigning such
-an older text again resumes the unfinished steps, and the daily cron (`/api/cron/notion-sync`,
+a 408/500/502/504) counts as possibly done, never as failed. Converting the
+same texts (or assigning such an older text) again resumes the unfinished
+steps, and the daily cron (`/api/cron/notion-sync`,
 `resumeUnfinishedFollowUps`) resumes any left unfinished in the last 7 days.
 The cron runs `syncNotionTasks` first and gives the sweep a deadline inside
 `maxDuration`, so a slow sweep never delays closing Tickets done in Notion.

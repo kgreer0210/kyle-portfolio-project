@@ -39,6 +39,8 @@ const nextConfig: NextConfig = {
     "/api/admin/tickets/logged": ["./src/data/knowledge/**/*.md"],
     // Assigning again can resume an older assignment's follow-up, which triages.
     "/api/admin/unmatched-texts/*/assign": ["./src/data/knowledge/**/*.md"],
+    // Convert to Ticket triages the new Ticket after the response.
+    "/api/admin/inbox/*/convert": ["./src/data/knowledge/**/*.md"],
     // The daily cron resumes unfinished follow-ups, which can run triage.
     "/api/cron/notion-sync": ["./src/data/knowledge/**/*.md"],
   },
