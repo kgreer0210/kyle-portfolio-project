@@ -315,6 +315,69 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("hold client text", null);
     },
 
+    async findHeldConversationByNumber(number) {
+      const { data, error } = await supabase
+        .from("held_conversations")
+        .select("id, number, organization_id, state, ticket_id, held_at, organizations(name)")
+        .eq("number", number)
+        .maybeSingle();
+      if (error) throw safeOperationError("findHeldConversationByNumber", error);
+      return data ? toHeldConversation(data as Record<string, unknown>) : null;
+    },
+
+    async listHeldTexts(heldConversationId) {
+      const { data, error } = await supabase
+        .from("held_texts")
+        .select("id, held_conversation_id, from_number, body, received_at")
+        .eq("held_conversation_id", heldConversationId)
+        .order("received_at", { ascending: true })
+        .order("created_at", { ascending: true });
+      if (error) throw safeOperationError("listHeldTexts", error);
+      return ((data ?? []) as Array<Record<string, unknown>>).map(toHeldText);
+    },
+
+    async approveHeldConversation({ heldConversationId, claim, settledBy, titles, reply, at }) {
+      const { data, error } = await supabase.rpc("desk_approve_held_conversation", {
+        p_held_conversation_id: heldConversationId,
+        p_relay_provider_message_id: claim?.providerMessageId ?? null,
+        p_reply_text: claim?.body ?? null,
+        p_received_at: claim?.receivedAt ?? null,
+        p_settled_by: settledBy,
+        p_titles: titles,
+        p_author_id: reply?.authorId ?? null,
+        p_reply_body: reply?.body ?? null,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("approve held conversation", error);
+      // The RPC returns the new Ticket itself: a read after the commit could
+      // fail and leave the approval's follow-up for a retry to find.
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_ticket?: Record<string, unknown> | null;
+          out_reply_message_id?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "approved":
+          if (!row.out_ticket) break;
+          return {
+            status: "approved",
+            ticket: toDeskTicket(row.out_ticket),
+            replyMessageId: row.out_reply_message_id ?? null,
+          };
+        case "already_approved":
+          if (!row.out_ticket) break;
+          return { status: "already_approved", ticket: toDeskTicket(row.out_ticket) };
+        case "duplicate":
+        case "not_found":
+        case "answered":
+        case "ignored":
+          return { status: row.out_status };
+      }
+      throw safeOperationError("approve held conversation", null);
+    },
+
     async recordTextKeyword({ claim, consent }) {
       // Append-only: a later START or STOP is a new row, never an update.
       const { data, error } = await supabase.rpc("desk_record_text_keyword", {
@@ -679,7 +742,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("discardRelayAlert", error);
     },
 
-    async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
+    async findLatestRelayAlert({ since, ticketId, heldConversationId }): Promise<RelayAlert | null> {
       // Alerts Twilio accepted (a provider SID) or still pending (outcome
       // never recorded) can be answered; one known not to have gone can't.
       let query = supabase
@@ -690,6 +753,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .or("provider_message_id.not.is.null,pending.is.true")
         .gte("sent_at", since);
       if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
+      if (heldConversationId !== undefined) query = query.eq("held_conversation_id", heldConversationId);
       const { data, error } = await query
         .order("sent_at", { ascending: false })
         .order("created_at", { ascending: false })

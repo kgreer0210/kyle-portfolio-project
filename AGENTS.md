@@ -511,10 +511,11 @@ Kyle's text back to the Business number is a Relay reply:
   (opted out, texting off, gateway disabled, Twilio error) it is emailed
   instead.
 - Every reply is logged in `relay_replies` by Twilio `MessageSid` (so a
-  retried webhook posts once) with its outcome: relayed, split, ignored, or
+  retried webhook posts once) with its outcome: relayed, split, ignored, approved, or
   rejected plus the reason. The row is the claim and is only ever written
   with its outcome, never as a bare claim: with Kyle's message
   (`desk_post_relay_reply`), with the split (`desk_split_text`), with the
+  approval (`desk_approve_held_conversation`), with the
   dismissal for IGNORE (`desk_ignore_unmatched_text_by_relay`), or as one
   insert for a rejected reply. Routing before that only reads. So an
   interrupted request leaves nothing and the retry does the work; a retry
@@ -535,14 +536,37 @@ Kyle's text back to the Business number is a Relay reply:
   Unmatched text or a held conversation). `parseRelayReply` recognises
   `#ok`, `#ok H7 …` (kind `approve`, `heldNumber` null for a bare `#ok`)
   and `#H7 …` (kind `held`, with `ignore` for `#H7 IGNORE`),
-  case-insensitively. Until settling held texts by text is built (spec
-  #176), every `#ok` and `#H7` reply, and any plain or IGNORE reply whose
-  latest alert is a held-text alert, is rejected (`held_not_supported`,
-  logged with the conversation) and nothing reaches the client; `#new` on
-  a held-text alert is `nothing_to_split`. The schema already accepts the
-  outcomes `approved` and `answered`, the reasons `held_ignored`,
-  `held_not_sendable`, `not_held_alert` and `unknown_held`, and the
-  follow-up kind `approval`.
+  case-insensitively.
+- `#ok` approves a held conversation into one Text Ticket (ADR-0003).
+  A bare `#ok` goes to Kyle's latest alert under the same pending-alert
+  guard as plain replies (`unconfirmed_alert`); if that alert isn't a
+  held-text alert it is rejected (`not_held_alert`). `#ok H7` names the
+  conversation, so it skips the guard, but needs a held-text alert about
+  H7 from the last 7 days (`no_recent_alert`; `unknown_held` for no such
+  H number). One transaction (`desk_approve_held_conversation`, the
+  store's `approveHeldConversation`) takes the client's intake lock, then
+  writes the reply's log row (outcome `approved`), opens a Text Ticket
+  (Channel `text`, no author) from the oldest held text, adds the rest as
+  client messages, links each `inbound_texts` claim (the oldest as
+  `opens_ticket`), posts Kyle's words after `#ok` as his public message,
+  marks the conversation `approved` with the Ticket, and records the
+  `approval` follow-up. The client then gets Kyle's words, or
+  `TEXT_ACKNOWLEDGEMENT` for a bare `#ok`, through the guarded
+  client-text path with its email fallback (`deliverFollowUpReply`, at
+  most once). After the response the follow-up runs triage, then the
+  numbered new-Ticket alert with flags (`[#12 Acme] … ⚠ urgent`), then
+  the Notion task, with the usual claim, lease and resume (a retried
+  `#ok` or the daily sweep finishes it; nothing settled is resent). A
+  retried MessageSid or a second `#ok` opens nothing. `#ok` on an
+  ignored or answered conversation is rejected (`held_ignored`,
+  `held_answered`). The desk's `approveHeldConversation` takes a null
+  Relay claim for an admin approval (`settledBy` the admin): no reply
+  row, and the follow-up owes no numbered alert.
+- Until answering and ignoring held texts by text is built (spec #176),
+  every `#H7` reply, and any plain or IGNORE reply whose latest alert is a
+  held-text alert, is rejected (`held_not_supported`, logged with the
+  conversation) and nothing reaches the client; `#new` on a held-text
+  alert is `nothing_to_split`.
 
 ### Unmatched texts
 

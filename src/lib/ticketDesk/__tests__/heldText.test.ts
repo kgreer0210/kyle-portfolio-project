@@ -310,7 +310,7 @@ describe("ticket desk: two texts arriving together", () => {
   });
 });
 
-describe("ticket desk: Relay replies about held texts, before Kyle can settle them by text", () => {
+describe("ticket desk: Relay replies about held texts, before Kyle can answer or ignore them by text", () => {
   let replySid = 0;
   function kyleText(body: string) {
     replySid += 1;
@@ -325,7 +325,8 @@ describe("ticket desk: Relay replies about held texts, before Kyle can settle th
     return { ...world, conversation: held.conversation };
   }
 
-  for (const reply of ["#ok", "#OK yes, on it tomorrow", "#ok H{n}", "#H{n} we're open till 5", "#H{n} IGNORE", "sounds good", "IGNORE"]) {
+  // `#ok` approves (heldApproval.test.ts).
+  for (const reply of ["#H{n} we're open till 5", "#H{n} IGNORE", "sounds good", "IGNORE"]) {
     it(`rejects "${reply}" with a clear reason and changes nothing`, async () => {
       const world = await heldWorld();
       const body = reply.replace("{n}", String(world.conversation.number));
@@ -363,7 +364,7 @@ describe("ticket desk: Relay replies about held texts, before Kyle can settle th
 
   it("logs a retried reply once and notices Kyle once", async () => {
     const world = await heldWorld();
-    const reply = kyleText("#ok");
+    const reply = kyleText("sounds good");
 
     await world.desk.receiveRelayReply(reply);
     expect(await world.desk.receiveRelayReply(reply)).toEqual({ status: "duplicate" });
