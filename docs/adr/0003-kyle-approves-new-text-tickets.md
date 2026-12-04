@@ -28,5 +28,9 @@ because it's part of a conversation Kyle is already having.
   when Kyle approves, and only then are triage and the Notion task run.
 - Each held conversation has its own number (`H7`), so `#ok H7` works even
   when an unconfirmed Relay alert blocks plain replies.
+- Settling is final. An answered or ignored conversation never becomes a
+  Ticket, and IGNORE doesn't undo an approval or an answer. The client's
+  next text starts a new held conversation, unless an approval's Ticket is
+  still active, in which case it joins that Ticket.
 - Held texts and Kyle's answers are admin-only. Clients see them only after
   approval, as the new Ticket's messages.

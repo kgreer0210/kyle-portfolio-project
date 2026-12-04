@@ -87,8 +87,8 @@ _Avoid_: Resolved, closed, in progress
 
 **Relay alert**:
 A text to Kyle's personal phone announcing a new Ticket, a **Held text**, or
-a client message.
-Kyle's text reply to it goes to the client on the Ticket's Channel.
+a client message. Kyle's text reply to it goes to the client on the Ticket's
+Channel, or by text from the Business number for a Held text.
 _Avoid_: Notification (too broad), forward
 
 **Logged ticket**:
