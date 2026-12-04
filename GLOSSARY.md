@@ -51,8 +51,10 @@ logs it, which makes a Logged ticket.
 _Avoid_: Source
 
 **Business number**:
-Kyle's public business line. Clients may text it, and those texts become
-Tickets; calls to it ring Kyle directly. Clients are never required to use it.
+Kyle's public business line. Clients may text it: a text that would start a
+new **Ticket** becomes a **Held text** until Kyle decides, and a text about a
+Ticket already in progress joins it. Calls to it ring Kyle directly. Clients
+are never required to use it.
 _Avoid_: AI line, Twilio number
 
 **Unmatched text**:
@@ -60,6 +62,14 @@ A text to the Business number from a number not saved to any client. It is
 not a Ticket: assigning it to a client opens a Ticket from it, and ignoring it
 only marks it ignored, so it never becomes one.
 _Avoid_: Triage (that means the AI analysis of a new Ticket), lead (until assigned as one)
+
+**Held text**:
+A saved client's text to the **Business number** that would start a new
+**Ticket** and waits for Kyle's decision: approved (it becomes a Ticket),
+answered (Kyle replied, no Ticket), or ignored. A client's held texts waiting
+together form one conversation and are settled together.
+_Avoid_: Pending text (pending means an unconfirmed **Relay alert** or an
+open **Unmatched text**), draft ticket, request
 
 **SMS consent**:
 A number's choice to get texts from the Business number: opted in through the
@@ -76,7 +86,8 @@ on a Done Ticket reopens it.
 _Avoid_: Resolved, closed, in progress
 
 **Relay alert**:
-A text to Kyle's personal phone announcing a new Ticket or client message.
+A text to Kyle's personal phone announcing a new Ticket, a **Held text**, or
+a client message.
 Kyle's text reply to it goes to the client on the Ticket's Channel.
 _Avoid_: Notification (too broad), forward
 

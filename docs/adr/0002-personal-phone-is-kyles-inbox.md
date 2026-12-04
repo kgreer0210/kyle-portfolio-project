@@ -3,7 +3,8 @@
 Clients text Kyle instead of using the portal, and Kyle doesn't open the
 admin. So the system goes to the text messages instead of asking either side
 to change. Clients may text the Business number, and those texts become
-Tickets. Every Ticket event reaches Kyle as a Relay alert on his personal
+Tickets (amended by ADR-0003: a text that would open a new Ticket waits for
+Kyle's approval). Every Ticket event reaches Kyle as a Relay alert on his personal
 phone. Kyle's text reply goes back to the client on the Ticket's Channel. It
 is accepted only if it answers a Relay alert sent in the last 7 days, which
 guards against caller-ID spoofing. Texts clients send to Kyle's personal phone
