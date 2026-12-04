@@ -146,7 +146,7 @@ describe("ticket desk: approving a held conversation with #ok", () => {
     expect(world.store.followUps.get(ticket.id)).toMatchObject({ kind: "approval", done: true });
   });
 
-  it("emails the acknowledgement when the client's number can't be texted", async () => {
+  it("never emails the acknowledgement when the client's number can't be texted", async () => {
     const world = await heldWorld();
     world.store.contactPhones[0].textingEnabled = false;
 
@@ -154,9 +154,57 @@ describe("ticket desk: approving a held conversation with #ok", () => {
 
     expect(result.status).toBe("approved");
     expect(world.sms.sent).toEqual([]);
+    expect(world.mailer.sent).toEqual([]);
+  });
+
+  it("never emails the acknowledgement when its text fails", async () => {
+    const world = await heldWorld();
+    world.sms.failing = true;
+
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+    if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+    world.sms.failing = false;
+    await result.followUp();
+
+    expect(world.mailer.sentOf("reply")).toEqual([]);
+    expect(world.sms.sent.filter((message) => message.to !== testKylePhone)).toEqual([]);
+  });
+
+  it("emails Kyle's words when the client's number can't be texted", async () => {
+    const world = await heldWorld();
+    world.store.contactPhones[0].textingEnabled = false;
+
+    const result = await world.desk.receiveRelayReply(kyleText("#ok on it today"));
+
+    expect(result.status).toBe("approved");
+    expect(world.sms.sent).toEqual([]);
     expect(world.mailer.sentOf("reply")).toEqual([
-      expect.objectContaining({ to: ["jane@acme.com"], body: TEXT_ACKNOWLEDGEMENT }),
+      expect.objectContaining({ to: ["jane@acme.com"], body: "on it today" }),
     ]);
+  });
+
+  it("triages the Ticket on every held text, without changing what the client sees", async () => {
+    const world = await heldWorld([
+      ["The contact form is broken"],
+      ["It shows an error on submit"],
+      ["Joe here: same on my phone", joePhone],
+    ]);
+
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+    if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+    await result.followUp();
+
+    expect(world.triage.requests).toHaveLength(1);
+    const triaged = world.triage.requests[0].ticket;
+    expect(triaged.title).toBe("The contact form is broken");
+    for (const text of ["The contact form is broken", "It shows an error on submit", "Joe here: same on my phone"]) {
+      expect(triaged.description).toContain(text);
+    }
+    const ticket = world.store.tickets.get(result.ticket.id)!;
+    expect(ticket.description).toBe("The contact form is broken");
+    expect(
+      world.store.messagesFor(ticket.id).filter((message) => message.visibility === "public").map((m) => m.body),
+    ).toEqual(["It shows an error on submit", "Joe here: same on my phone"]);
   });
 
   it("lets a later text from the client within 3 days join the new Ticket", async () => {
@@ -255,6 +303,17 @@ describe("ticket desk: #ok on a conversation settled another way", () => {
       expect(world.store.relayReplies[0]).toMatchObject({ heldConversationId: world.conversation.id });
     });
   }
+
+  it("tells Kyle an ignored conversation was not approved", async () => {
+    const world = await heldWorld();
+    world.store.heldConversations[0].state = "ignored";
+
+    await world.desk.receiveRelayReply(kyleText("#ok"));
+
+    expect(world.sms.sent).toEqual([
+      { to: testKylePhone, body: "Not approved: you dismissed that held text, so I didn't make a ticket." },
+    ]);
+  });
 });
 
 describe("ticket desk: approving once", () => {

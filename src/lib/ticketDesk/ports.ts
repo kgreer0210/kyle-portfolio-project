@@ -170,10 +170,18 @@ export type HeldAnswerAuthorization =
   | { status: "authorized"; to: string; outboundId: string }
   /**
    * This same Relay reply (its MessageSid) already has an authorized send:
-   * an earlier attempt died before its log row. `outcome` says how far it
-   * got, so the retry never sends twice.
+   * an earlier attempt died before its log row, or is still running (a
+   * duplicate delivery). `outcome` says how far it got, so the retry never
+   * sends twice; `authorizedAt` and `sendingAt` (when it was confirmed)
+   * tell a live attempt from a dead one.
    */
-  | { status: "resumed"; outboundId: string; outcome: OutboundClientTextOutcome }
+  | {
+      status: "resumed";
+      outboundId: string;
+      outcome: OutboundClientTextOutcome;
+      authorizedAt: string;
+      sendingAt: string | null;
+    }
   /** The conversation is approved or ignored: there's nothing to answer. */
   | { status: "settled" }
   | {
@@ -297,6 +305,8 @@ export interface TicketStore {
   }): Promise<HoldClientTextResult>;
   /** A held conversation's texts, oldest first. */
   listHeldTexts(heldConversationId: string): Promise<HeldText[]>;
+  /** The held texts of the conversation approved into this Ticket, oldest first (none if it wasn't). */
+  listHeldTextsForTicket(ticketId: string): Promise<HeldText[]>;
   /**
    * Approve a held conversation into one Text Ticket, in one transaction
    * (`desk_approve_held_conversation`): with a Relay reply's `claim`, its
@@ -400,8 +410,9 @@ export interface TicketStore {
    * row (its claim, outcome `answered`, the conversation): the answer
    * (`held_answers`, with its send) and the conversation marked `answered`
    * (if it is still `held` or `answered`). Call it only once the send was
-   * confirmed, or its outcome is unknown. Returns false, writing nothing,
-   * when the reply is already logged.
+   * confirmed, or its outcome is unknown. Returns the conversation's state
+   * after the write, or null, writing nothing, when the reply is already
+   * logged.
    */
   answerHeldConversation(input: {
     claim: RelayReplyClaim;
@@ -409,7 +420,13 @@ export interface TicketStore {
     body: string;
     outboundId: string;
     at: string;
-  }): Promise<boolean>;
+  }): Promise<HeldConversationState | null>;
+  /**
+   * Kyle's answer send keyed by this Relay reply's MessageSid, if one was
+   * authorized: a retry whose earlier attempt died before its log row
+   * resumes against the recorded conversation instead of routing again.
+   */
+  findHeldAnswerSend(providerMessageId: string): Promise<{ heldConversationId: string } | null>;
   /**
    * Ignore a held conversation, in one transaction. With a Relay `claim`
    * (IGNORE or `#H7 IGNORE`) it is keyed by the reply's provider message ID,
@@ -765,7 +782,11 @@ export type ClientTextAuthorization =
 
 export type ClientTextConfirmation =
   | { status: "confirmed"; to: string }
-  | { status: "wrong_client" | "not_client_number" | "texting_off" | "opted_out" };
+  | { status: "wrong_client" | "not_client_number" | "texting_off" | "opted_out" }
+  /** Another attempt already confirmed or settled this row: it is left as it is. */
+  | { status: "already_started" }
+  /** An answer whose held conversation was approved or ignored since it was authorized. */
+  | { status: "revoked" };
 
 export type AssignUnmatchedTextsOutcome =
   | { status: "assigned"; ticket: DeskTicket; savedContact: boolean }

@@ -179,6 +179,26 @@ const MAX_NOTION_RESET_ROUNDS = 3;
  */
 const NOTION_CREATE_LEASE_MS = 10 * 60 * 1000;
 
+/**
+ * How long a client text's confirmed send is reserved
+ * (`desk_confirm_client_text`). A held answer's attempt younger than this
+ * may still be running in another request, so a duplicate delivery of the
+ * same reply leaves it alone.
+ */
+const CLIENT_TEXT_RESERVATION_MS = 60 * 1000;
+
+/**
+ * A duplicate delivery of one of Kyle's held answers found the first one
+ * still running. Nothing is logged or settled: the request fails so Twilio
+ * retries it later, when the first has settled it (or is stale).
+ */
+class HeldAnswerInProgressError extends Error {
+  constructor() {
+    super("held answer already in progress");
+    this.name = "HeldAnswerInProgressError";
+  }
+}
+
 /*
  * Every text a client can get from the Business number. Each names the
  * brand, because carriers check the campaign's sample messages against
@@ -328,7 +348,7 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
   held_not_sendable: "Not sent: I couldn't text your answer, so nothing went to the client. It's still waiting.",
   not_held_alert:
     "Not approved: your latest alert isn't a held text. Name the held text, like #ok H7.",
-  held_ignored: "Not sent: you dismissed that held text, so nothing went to the client.",
+  held_ignored: "Not approved: you dismissed that held text, so I didn't make a ticket.",
   held_answered: "Not approved: you already answered that held text, so I didn't make a ticket.",
 };
 
@@ -1011,7 +1031,30 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * A split's reply to the client, at most once and never marked delivered
+   * `TEXT_ACKNOWLEDGEMENT` for a bare approval, by SMS only (`sendText`), to
+   * the number that last texted about the Ticket while it is still saved
+   * to the Ticket's client. Never emailed. Never throws.
+   */
+  async function textAcknowledgement(ticket: DeskTicket): Promise<void> {
+    try {
+      const number = await store.findTextNumberForTicket(ticket.id);
+      const contact = number ? await store.findContactByPhone(number) : null;
+      if (!number || contact?.organizationId !== ticket.organizationId) {
+        console.info(`[ticket-desk] no number to acknowledge #${ticket.number} by text`);
+        return;
+      }
+      const sent = await sendText({ to: number, body: TEXT_ACKNOWLEDGEMENT });
+      if (sent.status !== "sent") {
+        console.info(`[ticket-desk] acknowledgement on #${ticket.number} not texted (${sent.status})`);
+      }
+    } catch (error) {
+      logFailure(`acknowledgement on #${ticket.number} failed`)(error);
+    }
+  }
+
+  /**
+   * A split's reply to the client (or an approval's: Kyle's words, or the
+   * SMS-only acknowledgement), at most once and never marked delivered
    * before it was. The attempt is recorded right before the send and the
    * delivery only after it succeeded; a send that fails clears the attempt,
    * so the reply stays owed for the next resume (a webhook retry or the
@@ -1037,12 +1080,18 @@ export function createTicketDesk(ports: DeskPorts) {
         await noticeToKyle(followUpReplyUncertainNotice(ticket.number));
         return true;
       }
+      if (owesAcknowledgement) {
+        // SMS only, at most once: no email fallback, since no Ticket
+        // message holds it.
+        if (!(await store.startTicketFollowUpSend(ticket.id, "reply"))) return false;
+        await textAcknowledgement(ticket);
+        await store.settleTicketFollowUpSend(ticket.id, "reply", "sent");
+        return true;
+      }
       let delivery = reply;
-      if (!delivery) {
+      if (!delivery && followUp.replyMessageId) {
         const [message, author] = await Promise.all([
-          followUp.replyMessageId
-            ? store.getMessage(followUp.replyMessageId)
-            : Promise.resolve({ body: TEXT_ACKNOWLEDGEMENT }),
+          store.getMessage(followUp.replyMessageId),
           store.findAdminAuthor(),
         ]);
         if (!message || !author) {
@@ -1053,6 +1102,7 @@ export function createTicketDesk(ports: DeskPorts) {
         }
         delivery = { author, body: message.body };
       }
+      if (!delivery) return true;
       // Someone else started it: theirs to settle. Not settled here, so the
       // follow-up stays open: if that request died, the next resume finds
       // the attempt and tells Kyle.
@@ -1132,7 +1182,7 @@ export function createTicketDesk(ports: DeskPorts) {
       let triageComplete = true;
       if (!ticket.aiTriagedAt) {
         const run = await triageTicket(
-          ticket,
+          followUp.kind === "approval" ? await withEveryHeldText(ticket) : ticket,
           billingType === undefined ? await textTicketBillingType(ticket) : billingType,
           [],
           (found) =>
@@ -1168,6 +1218,23 @@ export function createTicketDesk(ports: DeskPorts) {
       }
     } catch (error) {
       logFailure("ticket follow-up failed")(error);
+    }
+  }
+
+  /**
+   * What triage reads for a Ticket approved from a held conversation: its
+   * description holds only the oldest held text (the rest are client
+   * messages), so triage gets every held text, oldest first. The Ticket
+   * itself is unchanged. On a failed read, the Ticket as it is.
+   */
+  async function withEveryHeldText(ticket: DeskTicket): Promise<DeskTicket> {
+    try {
+      const texts = await store.listHeldTextsForTicket(ticket.id);
+      if (texts.length < 2) return ticket;
+      return { ...ticket, description: texts.map((text) => text.body).join("\n\n") };
+    } catch (error) {
+      logFailure(`held texts for #${ticket.number} unreadable; triaging the first`)(error);
+      return ticket;
     }
   }
 
@@ -1461,6 +1528,15 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
+   * Whether a send attempt that started at `at` may still be running: a
+   * confirmed send's reservation lasts this long, far longer than the
+   * Twilio call.
+   */
+  function withinReservation(at: string): boolean {
+    return clock.now().getTime() - new Date(at).getTime() < CLIENT_TEXT_RESERVATION_MS;
+  }
+
+  /**
    * Text Kyle's answer to a held conversation's client (a plain reply to
    * its alert, or `#H7 …`; also for answering again once it is answered).
    * No Ticket is made and there is no email fallback. The send is guarded
@@ -1469,12 +1545,18 @@ export function createTicketDesk(ports: DeskPorts) {
    * then `confirmClientText` right before the gateway call. Only once the
    * send is confirmed, or its outcome is unknown, is the answer recorded
    * with the reply's log row (`answerHeldConversation`), marking the
-   * conversation answered. Otherwise nothing is sent, the conversation
+   * conversation answered (unless the client texted again meanwhile: then
+   * it stays held for Kyle). Otherwise nothing is sent, the conversation
    * stays as it was, and the reply is rejected (`held_not_sendable`) with a
-   * notice naming the client, the reason and `#ok H7`. An unknown outcome
+   * notice naming the client and the reason (and `#ok H7` while it is
+   * held). An approve or ignore that lands before the re-check stops the
+   * send, and the reply goes where the new state says. An unknown outcome
    * is never resent: it counts as answered and Kyle is told to check. The
    * authorization is keyed by the reply's MessageSid, so a retry after an
-   * earlier attempt died picks up where it stopped instead of sending again.
+   * earlier attempt died picks up where it stopped instead of sending
+   * again. A duplicate delivery that finds the attempt still fresh (inside
+   * the send reservation) settles nothing and throws, so Twilio retries it
+   * later; only a stale `sending` counts as uncertain.
    */
   async function answerHeldConversation(
     conversation: HeldConversation,
@@ -1497,26 +1579,53 @@ export function createTicketDesk(ports: DeskPorts) {
       providerMessageId: claim.providerMessageId,
       at: nowIso(),
     });
+    // Approved or ignored since routing read it: reply as its new state says.
+    const replyAsSettled = async (): Promise<RoutedReply> => {
+      const settled = await store.getHeldConversation(heldConversationId);
+      if (settled?.state === "approved" || settled?.state === "ignored") {
+        return replyToHeldConversation(settled, body, false, claim);
+      }
+      return { status: "rejected", reason: "unknown_held", ticketId: null };
+    };
     let outboundId: string;
     let uncertain = false;
+    let confirm = true;
     switch (authorization.status) {
       case "authorized":
         outboundId = authorization.outboundId;
         break;
       case "resumed":
         outboundId = authorization.outboundId;
-        if (authorization.outcome === "revoked" || authorization.outcome === "not_sent") {
-          return notSent("not_sent");
+        switch (authorization.outcome) {
+          case "revoked":
+          case "not_sent": {
+            // Nothing reached the client. Settled since: reply as its state says.
+            const now = await store.getHeldConversation(heldConversationId);
+            if (now?.state === "approved" || now?.state === "ignored") {
+              return replyToHeldConversation(now, body, false, claim);
+            }
+            return notSent("not_sent");
+          }
+          case "authorized":
+            // Another delivery of this reply may still be about to send it:
+            // that request settles it. Fail so Twilio retries later.
+            if (withinReservation(authorization.authorizedAt)) throw new HeldAnswerInProgressError();
+            break;
+          case "sending":
+            if (withinReservation(authorization.sendingAt ?? authorization.authorizedAt)) {
+              throw new HeldAnswerInProgressError();
+            }
+            // An earlier attempt died mid-send: it may have arrived.
+            uncertain = true;
+            confirm = false;
+            break;
+          case "sent":
+            confirm = false;
+            break;
         }
         break;
-      case "settled": {
-        // Approved or ignored since routing read it: reply as its new state says.
-        const settled = await store.getHeldConversation(heldConversationId);
-        if (settled?.state === "approved" || settled?.state === "ignored") {
-          return replyToHeldConversation(settled, body, false, claim);
-        }
-        return { status: "rejected", reason: "unknown_held", ticketId: null };
-      }
+      case "settled":
+        return replyAsSettled();
       case "opted_out":
       case "texting_off":
         return notSent(authorization.status);
@@ -1524,21 +1633,24 @@ export function createTicketDesk(ports: DeskPorts) {
         return notSent("number_changed");
     }
 
-    const resumedOutcome = authorization.status === "resumed" ? authorization.outcome : "authorized";
-    if (resumedOutcome === "sending") {
-      // An earlier attempt died mid-send: it may have arrived.
-      uncertain = true;
-    } else if (resumedOutcome === "authorized") {
+    if (confirm) {
       const confirmation = await store.confirmClientText({
         outboundId,
         organizationId: conversation.organizationId,
       });
-      if (confirmation.status !== "confirmed") {
-        return notSent(
-          confirmation.status === "opted_out" || confirmation.status === "texting_off"
-            ? confirmation.status
-            : "number_changed",
-        );
+      switch (confirmation.status) {
+        case "confirmed":
+          break;
+        case "already_started":
+          // Another delivery of this reply confirmed it first: theirs to settle.
+          throw new HeldAnswerInProgressError();
+        case "revoked":
+          return replyAsSettled();
+        case "opted_out":
+        case "texting_off":
+          return notSent(confirmation.status);
+        default:
+          return notSent("number_changed");
       }
       let providerMessageId: string | null = null;
       try {
@@ -1563,18 +1675,31 @@ export function createTicketDesk(ports: DeskPorts) {
       }
     }
 
-    const recorded = await store.answerHeldConversation({
+    const state = await store.answerHeldConversation({
       claim,
       heldConversationId,
       body,
       outboundId,
       at: nowIso(),
     });
-    if (!recorded) return { status: "duplicate" };
+    if (!state) return { status: "duplicate" };
     if (uncertain) await noticeToKyle(formatHeldAnswerUncertainNotice(conversation));
     // No read after the commit: a failed read would turn this into an error
     // after the answer went out.
-    return { status: "answered", conversation: { ...conversation, state: "answered" }, uncertain };
+    return { status: "answered", conversation: { ...conversation, state }, uncertain };
+  }
+
+  /**
+   * A retried Relay reply whose answer send was already authorized: finish
+   * that answer on its own conversation, whatever Kyle's latest alert is
+   * now. The send's row says how far it got, so nothing is sent twice.
+   */
+  async function resumeHeldAnswer(heldConversationId: string, claim: RelayReplyClaim): Promise<RoutedReply> {
+    const conversation = await store.getHeldConversation(heldConversationId);
+    if (!conversation) return { status: "rejected", reason: "unknown_held", ticketId: null };
+    const route = parseRelayReply(claim.body);
+    const body = route.kind === "held" || route.kind === "latest" ? route.body : claim.body.trim();
+    return answerHeldConversation(conversation, body, claim);
   }
 
   type ApproveHeldResult =
@@ -1598,9 +1723,9 @@ export function createTicketDesk(ports: DeskPorts) {
    * its messages, Kyle's words (posted as his public reply), the approval's
    * log row and its follow-up commit together (`approveHeldConversation`),
    * so it happens once and an interrupted request leaves nothing. The
-   * client then gets Kyle's words, or `TEXT_ACKNOWLEDGEMENT` when he wrote
-   * none, through the guarded client-text path with its email fallback,
-   * at most once. Triage, Kyle's numbered alert (only with a Relay `claim`:
+   * client then gets Kyle's words through the guarded client-text path
+   * with its email fallback, or `TEXT_ACKNOWLEDGEMENT` when he wrote none,
+   * by SMS only (never emailed), at most once. Triage, Kyle's numbered alert (only with a Relay `claim`:
    * an admin approval, `claim` null, owes none) and the Notion task run in
    * the follow-up, after the response. `settledBy`: the approving admin,
    * for the admin record (null by SMS).
@@ -2071,7 +2196,14 @@ export function createTicketDesk(ports: DeskPorts) {
         body: input.body,
         receivedAt: nowIso(),
       };
-      const routed = await routeRelayReply(claim);
+      // Not logged, but an answer to a held conversation was already
+      // authorized for this reply: an earlier attempt died after (or
+      // during) its send. Resume against that conversation, never routing
+      // again: a newer alert could send Kyle's words to another client.
+      const earlierAnswer = await store.findHeldAnswerSend(input.providerMessageId);
+      const routed = earlierAnswer
+        ? await resumeHeldAnswer(earlierAnswer.heldConversationId, claim)
+        : await routeRelayReply(claim);
 
       if (routed.status === "duplicate") return routed;
 

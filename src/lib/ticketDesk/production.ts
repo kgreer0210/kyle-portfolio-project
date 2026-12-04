@@ -341,6 +341,24 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return ((data ?? []) as Array<Record<string, unknown>>).map(toHeldText);
     },
 
+    async listHeldTextsForTicket(ticketId) {
+      const { data, error } = await supabase
+        .from("held_conversations")
+        .select("id")
+        .eq("ticket_id", ticketId)
+        .maybeSingle();
+      if (error) throw safeOperationError("listHeldTextsForTicket", error);
+      if (!data) return [];
+      const texts = await supabase
+        .from("held_texts")
+        .select("id, held_conversation_id, from_number, body, received_at")
+        .eq("held_conversation_id", data.id as string)
+        .order("received_at", { ascending: true })
+        .order("created_at", { ascending: true });
+      if (texts.error) throw safeOperationError("listHeldTextsForTicket", texts.error);
+      return ((texts.data ?? []) as Array<Record<string, unknown>>).map(toHeldText);
+    },
+
     async approveHeldConversation({ heldConversationId, claim, settledBy, titles, reply, at }) {
       const { data, error } = await supabase.rpc("desk_approve_held_conversation", {
         p_held_conversation_id: heldConversationId,
@@ -478,6 +496,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         case "not_client_number":
         case "texting_off":
         case "opted_out":
+        case "already_started":
+        case "revoked":
           return { status: row.out_status };
       }
       throw new SafeOperationError("confirm client text");
@@ -508,6 +528,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           out_to_number: string | null;
           out_outbound_id: string | null;
           out_outcome: string | null;
+          out_authorized_at: string | null;
+          out_sending_at: string | null;
         }>
       )[0];
       switch (row?.out_status) {
@@ -515,8 +537,14 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           if (!row.out_to_number || !row.out_outbound_id) break;
           return { status: "authorized", to: row.out_to_number, outboundId: row.out_outbound_id };
         case "resumed":
-          if (!row.out_outbound_id || !isOutboundOutcome(row.out_outcome)) break;
-          return { status: "resumed", outboundId: row.out_outbound_id, outcome: row.out_outcome };
+          if (!row.out_outbound_id || !isOutboundOutcome(row.out_outcome) || !row.out_authorized_at) break;
+          return {
+            status: "resumed",
+            outboundId: row.out_outbound_id,
+            outcome: row.out_outcome,
+            authorizedAt: row.out_authorized_at,
+            sendingAt: row.out_sending_at ?? null,
+          };
         case "settled":
         case "wrong_client":
         case "no_number":
@@ -539,7 +567,29 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_at: at,
       });
       if (error) throw safeOperationError("answer held conversation", error);
-      return data === true;
+      switch (data) {
+        case "duplicate":
+          return null;
+        case "held":
+        case "approved":
+        case "answered":
+        case "ignored":
+          return data;
+        default:
+          throw new SafeOperationError("answer held conversation");
+      }
+    },
+
+    async findHeldAnswerSend(providerMessageId) {
+      const { data, error } = await supabase
+        .from("outbound_client_texts")
+        .select("held_conversation_id")
+        .eq("relay_provider_message_id", providerMessageId)
+        .eq("kind", "answer")
+        .maybeSingle();
+      if (error) throw safeOperationError("findHeldAnswerSend", error);
+      const heldConversationId = (data?.held_conversation_id as string | null | undefined) ?? null;
+      return heldConversationId ? { heldConversationId } : null;
     },
 
     async ignoreHeldConversation({ heldConversationId, claim, settledBy, at }) {

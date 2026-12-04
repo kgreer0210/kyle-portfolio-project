@@ -559,7 +559,16 @@ describe("Supabase ticket store: held-text answers", () => {
 
   it("maps a retry to the earlier send and its outcome", async () => {
     const { store } = storeWith({
-      data: [{ out_status: "resumed", out_to_number: null, out_outbound_id: "o-1", out_outcome: "sending" }],
+      data: [
+        {
+          out_status: "resumed",
+          out_to_number: null,
+          out_outbound_id: "o-1",
+          out_outcome: "sending",
+          out_authorized_at: "2026-12-02T15:00:00+00:00",
+          out_sending_at: "2026-12-02T15:00:01+00:00",
+        },
+      ],
       error: null,
     });
 
@@ -567,6 +576,8 @@ describe("Supabase ticket store: held-text answers", () => {
       status: "resumed",
       outboundId: "o-1",
       outcome: "sending",
+      authorizedAt: "2026-12-02T15:00:00+00:00",
+      sendingAt: "2026-12-02T15:00:01+00:00",
     });
   });
 
@@ -589,7 +600,55 @@ describe("Supabase ticket store: held-text answers", () => {
     await expect(store.authorizeHeldAnswer(input)).rejects.toThrow();
   });
 
-  it("records the answer with its reply in one RPC; false when already logged", async () => {
+  it("lists the held texts of the conversation approved into a Ticket", async () => {
+    const results = [
+      { data: { id: heldConversationRow.id }, error: null },
+      {
+        data: [
+          {
+            id: "ht-1",
+            held_conversation_id: heldConversationRow.id,
+            from_number: "+14785550188",
+            body: "first",
+            received_at: "2026-12-02T15:00:00+00:00",
+          },
+        ],
+        error: null,
+      },
+    ];
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain(results.shift()!)),
+    } as unknown as StoreClient);
+    expect((await store.listHeldTextsForTicket(ticketRow.id)).map((text) => text.body)).toEqual(["first"]);
+    const none = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, error: null })),
+    } as unknown as StoreClient);
+    expect(await none.listHeldTextsForTicket(ticketRow.id)).toEqual([]);
+  });
+
+  it("finds an earlier answer send by Kyle's reply", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const found = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: { held_conversation_id: heldConversationRow.id }, error: null }, record)),
+    } as unknown as StoreClient);
+    expect(await found.findHeldAnswerSend("SMkylesynthetic1")).toEqual({
+      heldConversationId: heldConversationRow.id,
+    });
+    expect(record).toContainEqual(["eq", ["relay_provider_message_id", "SMkylesynthetic1"]]);
+    const missing = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: null, error: null })),
+    } as unknown as StoreClient);
+    expect(await missing.findHeldAnswerSend("SMkylesynthetic1")).toBeNull();
+  });
+
+  it.each(["already_started", "revoked"] as const)("maps a confirmation of %s", async (status) => {
+    const { store } = storeWith({ data: [{ out_status: status, out_to_number: null }], error: null });
+    expect(await store.confirmClientText({ outboundId: "o-1", organizationId: ticketRow.organization_id })).toEqual({
+      status,
+    });
+  });
+
+  it("records the answer with its reply in one RPC; null when already logged", async () => {
     const answer = {
       claim: { providerMessageId: "SMkylesynthetic1", body: "#H7 Yes", receivedAt: claim.receivedAt },
       heldConversationId: heldConversationRow.id,
@@ -597,8 +656,8 @@ describe("Supabase ticket store: held-text answers", () => {
       outboundId: "o-1",
       at: claim.receivedAt,
     };
-    const recorded = storeWith({ data: true, error: null });
-    expect(await recorded.store.answerHeldConversation(answer)).toBe(true);
+    const recorded = storeWith({ data: "answered", error: null });
+    expect(await recorded.store.answerHeldConversation(answer)).toBe("answered");
     expect(recorded.rpc).toHaveBeenCalledWith("desk_answer_held_conversation", {
       p_provider_message_id: "SMkylesynthetic1",
       p_reply_text: "#H7 Yes",
@@ -608,6 +667,7 @@ describe("Supabase ticket store: held-text answers", () => {
       p_outbound_id: "o-1",
       p_at: claim.receivedAt,
     });
-    expect(await storeWith({ data: false, error: null }).store.answerHeldConversation(answer)).toBe(false);
+    expect(await storeWith({ data: "held", error: null }).store.answerHeldConversation(answer)).toBe("held");
+    expect(await storeWith({ data: "duplicate", error: null }).store.answerHeldConversation(answer)).toBeNull();
   });
 });

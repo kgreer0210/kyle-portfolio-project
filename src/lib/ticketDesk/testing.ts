@@ -120,6 +120,11 @@ export interface InMemoryTicketStore extends TicketStore {
     kind: "reply" | "done" | "answer";
     providerMessageId: string | null;
     outcome: OutboundClientTextOutcome;
+    authorizedAt: string;
+    /** When the re-check confirmed it (the store clock's time). */
+    sendingAt: string | null;
+    /** For an answer: the newest held text when it was authorized. */
+    latestHeldTextId: string | null;
   }>;
   /** Kyle's SMS answers to held conversations (admin-only), oldest first. */
   readonly heldAnswers: HeldAnswer[];
@@ -180,7 +185,8 @@ const followUpSendKeys = {
   kyle_alert: ["kyleAlertAttempted", "kyleAlerted"],
 } as const;
 
-export function createInMemoryTicketStore(): InMemoryTicketStore {
+/** `clock` stands in for the database's now() (when a send is confirmed). */
+export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
   const contactPhones: FakeContactPhone[] = [];
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
@@ -647,6 +653,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return heldTextsOf(heldConversationId);
     },
 
+    async listHeldTextsForTicket(ticketId) {
+      const conversation = heldConversations.find((entry) => entry.ticketId === ticketId);
+      return conversation ? heldTextsOf(conversation.id) : [];
+    },
+
     async approveHeldConversation({ heldConversationId, claim, settledBy, titles, reply, at }) {
       // One transaction, like desk_approve_held_conversation: all or nothing.
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
@@ -789,7 +800,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return latestTextNumber(ticketId);
     },
 
-    async authorizeClientText({ ticketId, organizationId, kind }) {
+    async authorizeClientText({ ticketId, organizationId, kind, at }) {
       // One transaction under the number's lock, like
       // desk_authorize_client_text: nothing can change between the checks.
       const ticket = tickets.get(ticketId);
@@ -812,6 +823,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         kind,
         providerMessageId: null,
         outcome: "authorized",
+        authorizedAt: at,
+        sendingAt: null,
+        latestHeldTextId: null,
       });
       return { status: "authorized", to, outboundId };
     },
@@ -820,16 +834,18 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       // Like desk_confirm_client_text: the same checks, under the number's
       // lock, right before the send; the row becomes the reservation.
       const entry = outboundTexts.find((text) => text.id === outboundId);
-      if (!entry || entry.organizationId !== organizationId || entry.outcome !== "authorized") {
-        return { status: "wrong_client" };
-      }
+      if (!entry || entry.organizationId !== organizationId) return { status: "wrong_client" };
+      if (entry.outcome !== "authorized") return { status: "already_started" };
       const phone = contactPhones.find((candidate) => candidate.phoneE164 === entry.to);
+      const conversation = heldConversations.find((held) => held.id === entry.heldConversationId);
       const subjectOrganization = entry.ticketId
         ? tickets.get(entry.ticketId)?.organizationId
-        : heldConversations.find((held) => held.id === entry.heldConversationId)?.organizationId;
+        : conversation?.organizationId;
       const status =
         subjectOrganization !== organizationId
           ? "wrong_client"
+          : entry.kind === "answer" && conversation?.state !== "held" && conversation?.state !== "answered"
+            ? "revoked"
           : !phone || phone.organizationId !== organizationId
             ? "not_client_number"
             : phone.textingEnabled === false
@@ -838,6 +854,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
                 ? "opted_out"
                 : "confirmed";
       entry.outcome = status === "confirmed" ? "sending" : "revoked";
+      entry.sendingAt = status === "confirmed" ? clock.now().toISOString() : null;
       return status === "confirmed" ? { status, to: entry.to } : { status };
     },
 
@@ -846,11 +863,21 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
     },
 
-    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId }) {
+    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId, at }) {
       // One transaction under the number's lock, like
       // desk_authorize_held_answer.
       const earlier = outboundTexts.find((text) => text.relayProviderMessageId === providerMessageId);
-      if (earlier) return { status: "resumed", outboundId: earlier.id, outcome: earlier.outcome };
+      if (earlier) {
+        // This reply's send is about one conversation only.
+        if (earlier.heldConversationId !== heldConversationId) return { status: "wrong_client" };
+        return {
+          status: "resumed",
+          outboundId: earlier.id,
+          outcome: earlier.outcome,
+          authorizedAt: earlier.authorizedAt,
+          sendingAt: earlier.sendingAt,
+        };
+      }
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
       if (!conversation || conversation.organizationId !== organizationId) return { status: "wrong_client" };
       if (conversation.state !== "held" && conversation.state !== "answered") return { status: "settled" };
@@ -876,12 +903,16 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         kind: "answer",
         providerMessageId: null,
         outcome: "authorized",
+        authorizedAt: at,
+        sendingAt: null,
+        latestHeldTextId: latest.id,
       });
       return { status: "authorized", to, outboundId };
     },
 
-    async answerHeldConversation({ claim, heldConversationId, body, at }) {
-      // One transaction, like desk_answer_held_conversation.
+    async answerHeldConversation({ claim, heldConversationId, body, outboundId, at }) {
+      // One transaction under the client's intake lock, like
+      // desk_answer_held_conversation.
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
       if (!conversation) throw new Error(`No held conversation ${heldConversationId}`);
       const row = claimRelayInTransaction(claim, {
@@ -891,11 +922,22 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         messageId: null,
         heldConversationId,
       });
-      if (!row) return false;
+      if (!row) return null;
       heldAnswerSeq += 1;
       heldAnswers.push({ id: `held-answer-${heldAnswerSeq}`, heldConversationId, body, answeredAt: at });
-      if (conversation.state === "held") conversation.state = "answered";
-      return true;
+      // A client text that arrived after the answer was authorized keeps it
+      // held: Kyle still decides.
+      const seenId = outboundTexts.find((text) => text.id === outboundId)?.latestHeldTextId ?? null;
+      const texts = heldTextsOf(heldConversationId);
+      const seenIndex = texts.findIndex((text) => text.id === seenId);
+      const newer = seenIndex >= 0 && seenIndex < texts.length - 1;
+      if (conversation.state === "held" && !newer) conversation.state = "answered";
+      return conversation.state;
+    },
+
+    async findHeldAnswerSend(providerMessageId) {
+      const send = outboundTexts.find((text) => text.relayProviderMessageId === providerMessageId);
+      return send?.heldConversationId ? { heldConversationId: send.heldConversationId } : null;
     },
 
     async ignoreHeldConversation({ heldConversationId, claim, settledBy }) {
@@ -1653,13 +1695,14 @@ export function created<T extends { status: string }>(result: T): Extract<T, { s
 }
 
 export function createTestDesk(config: Partial<DeskConfig> = {}) {
+  const clock = fixedClock();
   const ports = {
-    store: createInMemoryTicketStore(),
+    store: createInMemoryTicketStore(clock),
     mailer: createRecordingMailer(),
     sms: createRecordingSmsGateway(),
     notion: createFakeNotionTasks(),
     triage: createFakeTriage(),
-    clock: fixedClock(),
+    clock,
     config: { adminEmails: [testAdminEmail], kylePersonalPhone: testKylePhone, ...config },
   };
   return { ...ports, desk: createTicketDesk(ports) };

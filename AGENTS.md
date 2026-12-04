@@ -401,7 +401,9 @@ retries" below assumes this override. It then calls the desk's
   like `tickets.number`: a trigger and `held_conversations_number_seq`
   assign it on insert, a trigger rejects any change, and nobody has UPDATE
   on the column (a column added later needs its own
-  `grant update (col) ... to service_role`).
+  `grant update (col) ... to service_role`). A held-text alert is sent after
+  intake commits, so a crash in between can lose the alert, like joins and
+  Unmatched texts; the admin held-text tab is the backstop.
 - Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
   number, instead of a client email. The number must still be saved to the
@@ -563,38 +565,63 @@ Kyle's text back to the Business number is a Relay reply:
   after `#ok` as his public message, marks the conversation `approved` with
   the Ticket, and records an `approval` follow-up. `#ok H7` always opens its
   own Ticket, never joining another active one. The client then gets
-  Kyle's words, or `TEXT_ACKNOWLEDGEMENT` for a bare `#ok`, through the
-  guarded client-text path with its email fallback (`deliverFollowUpReply`,
-  at most once). After the response the follow-up runs triage, then the
+  Kyle's words through the guarded client-text path with its email
+  fallback, or `TEXT_ACKNOWLEDGEMENT` for a bare `#ok` (or the admin's
+  Approve) by SMS only (`sendText`, never emailed: no Ticket message holds
+  it), each at most once (`deliverFollowUpReply`). Triage reads every held
+  text of the conversation (the Ticket's description holds only the
+  oldest; the rest are its client messages), without changing the Ticket. After the response the follow-up runs triage, then the
   numbered new-Ticket alert with flags (`[#12 Acme] … ⚠ urgent`), then the
   Notion task. A retried MessageSid or a second `#ok` on an approved
   conversation opens nothing (it resumes an unfinished follow-up). `#ok` on
   an answered conversation is rejected (`held_answered`): Kyle already
-  answered it without a Ticket. `#ok` on an ignored one is `held_ignored`.
+  answered it without a Ticket. `#ok` on an ignored one is `held_ignored`
+  ("Not approved: …").
 - Answering: a plain reply whose latest alert is a held-text alert, or
   `#H7 words`, texts Kyle's words to the client from the Business number
   (`answerHeldConversation`). No Ticket is made and the conversation becomes
-  `answered`; no words is `empty`. The send is guarded like a Ticket text:
+  `answered` (unless the client texted again after the answer was
+  authorized: then it stays `held`, so Kyle can still `#ok` it); no words is
+  `empty`. The send is guarded like a Ticket text:
   `desk_authorize_held_answer` (the number that last texted in the
   conversation is still the client's, texting on, not opted out; recorded
   in `outbound_client_texts` as kind `answer` with the conversation, keyed
   by the reply's MessageSid in `relay_provider_message_id`), then
-  `desk_confirm_client_text` right before the Twilio call. Only then is the
-  answer recorded: `desk_answer_held_conversation` writes the reply's
+  `desk_confirm_client_text` right before the Twilio call (it also needs
+  the conversation still `held` or `answered`: an approve or ignore that
+  landed after the authorization makes it `revoked`, nothing is sent, and
+  the reply follows the new state). Only then is the
+  answer recorded: `desk_answer_held_conversation` takes the client's
+  intake lock and writes the reply's
   `relay_replies` row (outcome `answered`), the answer in `held_answers`
   (admin read, service role writes; linked to its send) and the state
-  `answered` (`answered_at` keeps the first answer) in one transaction.
+  `answered` (`answered_at` keeps the first answer) in one transaction; a
+  held text newer than the one recorded at authorization
+  (`latest_held_text_id`) leaves it `held`.
   Opted out, texting off, a moved or removed number, or a Twilio refusal:
-  nothing is sent, the conversation stays `held`, the reply is logged
+  nothing is sent, the conversation stays as it was (`held` or
+  `answered`), the reply is logged
   `rejected` (`held_not_sendable`) and Kyle gets a notice
-  (`formatHeldAnswerNotSentNotice`: the client, the reason and `#ok H7`).
+  (`formatHeldAnswerNotSentNotice`: the client and the reason; for a held
+  conversation also `#ok H7`, for an answered one that it stays answered).
   There is no email fallback. An unknown outcome
   (`providerOutcomeUncertain`) counts as answered, is never resent, and Kyle
   is told it may not have arrived (`formatHeldAnswerUncertainNotice`). A
-  retry after the log row is a duplicate; a retry after an attempt that
-  died before it resumes the earlier send by its MessageSid (`resumed`:
-  confirm it if only authorized, record it if sent, treat `sending` as
-  uncertain, reject if revoked or not sent), so it never sends twice.
+  retry after the log row is a duplicate. A retry with no log row whose
+  MessageSid already has an answer send (`findHeldAnswerSend`) resumes it on
+  the send's own conversation without routing, so a newer alert never
+  redirects Kyle's words (`desk_authorize_held_answer` refuses a send that
+  names another conversation). It resumes by how far the send got
+  (`resumed`, with its `authorized_at` and `sending_at`): record it if sent;
+  reject (or follow a new approved or ignored state) if revoked or not
+  sent. An `authorized` or `sending` attempt younger than the 60-second
+  send reservation may be a duplicate delivery still running, so, as with
+  follow-ups, a request that finds another one already started a send
+  doesn't settle it: it logs and texts nothing and throws, so Twilio
+  retries later. A stale `authorized` one is confirmed (a confirm that
+  finds the row already moved returns `already_started` and throws the
+  same way); only a stale `sending` counts as uncertain. It never sends
+  twice.
 - Ignoring: IGNORE whose latest alert is a held-text alert, or `#H7
   IGNORE`, marks a `held` conversation `ignored` and texts nobody (outcome
   `ignored`). `desk_ignore_held_conversation` (the store's
@@ -677,7 +704,7 @@ Email replies and the admin Ticket page remain as backup reply paths.
   text goes through `sendText` (or the guarded gateway inside
   `createTicketDesk`); never call the raw SMS gateway from new desk code.
   The exceptions are a text to a Ticket's client (Kyle's reply, the Done
-  notice, the approval acknowledgement), sent by `textReplyToClient`, and
+  notice), sent by `textReplyToClient`, and
   Kyle's answer to a held text (`answerHeldConversation`, authorized by
   `desk_authorize_held_answer` instead, never emailed): each is authorized
   first by `desk_authorize_client_text`, which under the per-number advisory lock
@@ -938,7 +965,7 @@ post to `POST /api/admin/held-texts/[id]/approve` and `/ignore`, which only
 authenticate an admin, validate the id and call the desk's `approveHeldText`
 / `ignoreHeldText`. Approve runs the same approval as `#ok` with no Relay
 claim and no words (`settledBy` the admin): no reply row, the bare
-`TEXT_ACKNOWLEDGEMENT`, and an `approval` follow-up (triage, then the Notion
+`TEXT_ACKNOWLEDGEMENT` (SMS only), and an `approval` follow-up (triage, then the Notion
 task) with no numbered alert. Ignore marks it `ignored` and records who
 settled it. An already settled conversation answers 409 with its state
 (`already_approved` also returns its Ticket and resumes an unfinished

@@ -1435,7 +1435,7 @@ begin
   assert (select outcome = 'sending' and sending_at is not null from public.outbound_client_texts where id = v_id),
     'confirm: the row is the sending reservation';
   select * into r from public.desk_confirm_client_text(v_id, v_initech);
-  assert r.out_status = 'wrong_client', 'confirm: only once';
+  assert r.out_status = 'already_started', 'confirm: only once';
   insert into outbound_check values ('sending', v_id);
 
   -- Texting turned off since the authorization: revoked.
@@ -2005,7 +2005,7 @@ begin
   -- The answer, its log row and the state, in one call.
   assert public.desk_answer_held_conversation(
     'SMkans1', '#H1 Yes, 9 to 1.', '2026-12-03 10:01Z', v_conversation, 'Yes, 9 to 1.', v_outbound,
-    '2026-12-03 10:01Z'), 'answer: recorded';
+    '2026-12-03 10:01Z') = 'answered', 'answer: recorded';
   assert (select state from public.held_conversations where id = v_conversation) = 'answered',
     'answer: the conversation is answered';
   assert (select outcome from public.relay_replies where provider_message_id = 'SMkans1') = 'answered',
@@ -2018,9 +2018,9 @@ begin
     'answer: linked to its send';
 
   -- A retried MessageSid writes nothing.
-  assert not public.desk_answer_held_conversation(
+  assert public.desk_answer_held_conversation(
     'SMkans1', '#H1 Yes, 9 to 1.', '2026-12-03 10:01Z', v_conversation, 'Yes, 9 to 1.', v_outbound,
-    '2026-12-03 10:01Z'), 'answer: a retry is a duplicate';
+    '2026-12-03 10:01Z') = 'duplicate', 'answer: a retry is a duplicate';
   assert (select count(*) from public.held_answers where held_conversation_id = v_conversation) = 1,
     'answer: one answer per reply';
 
@@ -2029,7 +2029,7 @@ begin
   assert r.out_status = 'authorized', 'answer auth: an answered conversation can be answered again';
   assert public.desk_answer_held_conversation(
     'SMkans3', 'And closed Sundays.', '2026-12-03 11:00Z', v_conversation, 'And closed Sundays.',
-    r.out_outbound_id, '2026-12-03 11:00Z'), 'answer: a second answer';
+    r.out_outbound_id, '2026-12-03 11:00Z') = 'answered', 'answer: a second answer';
   select answered_at into v_answered_at from public.held_conversations where id = v_conversation;
   assert v_answered_at = '2026-12-03 10:01Z', 'answer: answered_at keeps the first answer';
   assert (select count(*) from public.held_answers where held_conversation_id = v_conversation) = 2,
@@ -2460,6 +2460,109 @@ begin
     'public.desk_ignore_held_conversation(uuid, text, text, timestamptz, uuid, timestamptz)', 'execute'),
     'service_role ignores held texts';
 end $$;
+
+-- 30. Held-answer council fixes. A retried answer stays on its own
+--     conversation; a duplicate delivery sees the send already started; an
+--     approve or ignore before the re-check stops the send; a client text
+--     arriving mid-answer leaves the conversation held.
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c008', 'Penetrode', 'penetrode'),
+  ('00000000-0000-0000-0000-00000000c009', 'Pied Piper', 'pied-piper');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c008', 'Bill', '+14785550801'),
+  ('00000000-0000-0000-0000-00000000c009', 'Gavin', '+14785550901');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c008'::uuid;
+  v_other_org uuid := '00000000-0000-0000-0000-00000000c009'::uuid;
+  v_conversation uuid;
+  v_other uuid;
+  r record;
+  v_outbound uuid;
+begin
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SMcouncil1', '+14785550801', '2026-12-04 09:00Z', v_org, 'TPS reports?', '2026-12-01 09:00Z');
+  select (out_conversation ->> 'id')::uuid into v_other from public.desk_hold_client_text(
+    'SMcouncil2', '+14785550901', '2026-12-04 09:01Z', v_other_org, 'Nucleus?', '2026-12-01 09:01Z');
+
+  -- 30a. The send remembers when it was authorized; a retry naming another
+  --      conversation is refused and changes nothing.
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkcouncil1', '2026-12-04 10:00Z');
+  assert r.out_status = 'authorized', 'council auth: authorized, got ' || r.out_status;
+  v_outbound := r.out_outbound_id;
+  select * into r from public.desk_authorize_held_answer(v_other, v_other_org, 'SMkcouncil1', '2026-12-04 10:00Z');
+  assert r.out_status = 'wrong_client', 'council auth: another conversation is refused, got ' || r.out_status;
+  assert (select held_conversation_id from public.outbound_client_texts where id = v_outbound) = v_conversation,
+    'council auth: the send keeps its conversation';
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkcouncil1', '2026-12-04 10:00Z');
+  assert r.out_status = 'resumed' and r.out_authorized_at = '2026-12-04 10:00Z' and r.out_sending_at is null,
+    'council auth: a retry sees when it was authorized';
+
+  -- 30b. A second confirmation finds the send already started, not the wrong client.
+  select * into r from public.desk_confirm_client_text(v_outbound, v_org);
+  assert r.out_status = 'confirmed', 'council confirm: confirmed';
+  select * into r from public.desk_confirm_client_text(v_outbound, v_org);
+  assert r.out_status = 'already_started', 'council confirm: a second confirm, got ' || r.out_status;
+  assert (select outcome from public.outbound_client_texts where id = v_outbound) = 'sending',
+    'council confirm: the send is left as it was';
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkcouncil1', '2026-12-04 10:00Z');
+  assert r.out_status = 'resumed' and r.out_outcome = 'sending' and r.out_sending_at is not null,
+    'council auth: a retry sees when the send started';
+
+  -- 30d. A client text that arrives after the authorization keeps the
+  --      conversation held; the answer and its log row are still kept.
+  perform public.desk_hold_client_text(
+    'SMcouncil3', '+14785550801', '2026-12-04 10:00:30Z', v_org, 'one more thing', '2026-12-01 10:00Z');
+  assert public.desk_answer_held_conversation(
+    'SMkcouncil1', 'Yes.', '2026-12-04 10:01Z', v_conversation, 'Yes.', v_outbound, '2026-12-04 10:01Z') = 'held',
+    'council answer: a newer text keeps it held';
+  assert (select state from public.held_conversations where id = v_conversation) = 'held',
+    'council answer: still held';
+  assert (select count(*) from public.held_answers where held_conversation_id = v_conversation) = 1,
+    'council answer: the answer is kept';
+  assert (select outcome from public.relay_replies where provider_message_id = 'SMkcouncil1') = 'answered',
+    'council answer: the reply is logged';
+
+  -- Without a newer text, the next answer marks it answered.
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkcouncil2', '2026-12-04 11:00Z');
+  assert public.desk_answer_held_conversation(
+    'SMkcouncil2', 'Done.', '2026-12-04 11:00Z', v_conversation, 'Done.', r.out_outbound_id, '2026-12-04 11:00Z')
+    = 'answered', 'council answer: answered once nothing newer arrived';
+end $$;
+reset role;
+
+-- 30c. An approve or ignore that lands between the authorization and the
+--      re-check stops the send.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c009'::uuid;
+  v_conversation uuid := (select id from public.held_conversations where organization_id = '00000000-0000-0000-0000-00000000c009');
+  v_state text;
+  r record;
+  v_outbound uuid;
+begin
+  foreach v_state in array array['approved', 'ignored'] loop
+    select * into r from public.desk_authorize_held_answer(
+      v_conversation, v_org, 'SMkcouncilrace' || v_state, '2026-12-04 12:00Z');
+    assert r.out_status = 'authorized', format('council race %s: authorized, got %s', v_state, r.out_status);
+    v_outbound := r.out_outbound_id;
+    -- Settled meanwhile (as the approve or ignore would leave it).
+    update public.held_conversations
+    set state = v_state, approved_at = coalesce(approved_at, now()), ignored_at = coalesce(ignored_at, now())
+    where id = v_conversation;
+    select * into r from public.desk_confirm_client_text(v_outbound, v_org);
+    assert r.out_status = 'revoked', format('council race %s: revoked, got %s', v_state, r.out_status);
+    assert (select outcome from public.outbound_client_texts where id = v_outbound) = 'revoked',
+      format('council race %s: the send is revoked', v_state);
+    update public.held_conversations set state = 'held' where id = v_conversation;
+  end loop;
+end $$;
+reset role;
 
 \o
 select 'ticket_desk database tests passed';

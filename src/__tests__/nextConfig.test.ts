@@ -22,3 +22,11 @@ describe("next.config redirects", () => {
     }
   });
 });
+
+describe("next.config file tracing", () => {
+  it("bundles the triage knowledge files for the admin's held-text Approve, which triages the new Ticket", () => {
+    const includes = (nextConfig as { outputFileTracingIncludes?: Record<string, string[]> })
+      .outputFileTracingIncludes;
+    expect(includes?.["/api/admin/held-texts/*/approve"]).toEqual(["./src/data/knowledge/**/*.md"]);
+  });
+});

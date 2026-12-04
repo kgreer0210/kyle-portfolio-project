@@ -1,4 +1,5 @@
 import type { TicketChannel, TicketPriority, TicketStatus } from "@/types/crm";
+import type { HeldConversationState } from "@/lib/ticketDesk/ports";
 
 /** How long a client's text keeps joining their latest Ticket. */
 export const TEXT_JOIN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
@@ -224,14 +225,19 @@ const heldAnswerRefusalPhrases: Record<HeldAnswerRefusal, string> = {
 
 /**
  * Texted to Kyle (a notice, not an alert) when his answer to a held text
- * wasn't sent: it names the client, why, and how to approve instead.
+ * wasn't sent: it names the client and why. A held conversation is still
+ * waiting, so it says how to approve instead; an answered one stays
+ * answered.
  */
 export function formatHeldAnswerNotSentNotice(
-  conversation: { number: number; organizationName: string },
+  conversation: { number: number; organizationName: string; state: HeldConversationState },
   reason: HeldAnswerRefusal,
 ): string {
   const label = heldLabel(conversation.number);
-  return `Not sent: I couldn't text your answer to ${conversation.organizationName} because ${heldAnswerRefusalPhrases[reason]}. ${label} is still waiting. Reply #ok ${label} to make it a ticket.`;
+  const notSent = `Not sent: I couldn't text your answer to ${conversation.organizationName} because ${heldAnswerRefusalPhrases[reason]}.`;
+  return conversation.state === "answered"
+    ? `${notSent} ${label} stays answered.`
+    : `${notSent} ${label} is still waiting. Reply #ok ${label} to make it a ticket.`;
 }
 
 /**
