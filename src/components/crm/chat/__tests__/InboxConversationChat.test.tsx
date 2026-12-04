@@ -232,6 +232,45 @@ describe("InboxConversationChat", () => {
     expect(screen.queryByRole("button", { name: "No reply needed" })).not.toBeInTheDocument();
   });
 
+  it("converts an earlier group still in no Ticket, once on a double tap", async () => {
+    const EARLIER = "1e2d3c4b-5a69-4788-9a0b-c1d2e3f40516";
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockReturnValue(new Promise<Response>((resolve) => (answer = resolve)));
+    renderChat({
+      group: null,
+      earlierGroups: [{ id: EARLIER, textCount: 2, pending: false, defaultTitle: "old question about hosting" }],
+    });
+
+    expect(screen.getByText("Earlier texts in no Ticket (1)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Convert to Ticket: old question about hosting" }));
+    expect(screen.getByLabelText("Ticket title")).toHaveValue("old question about hosting");
+    const convert = screen.getByRole("button", { name: "Convert" });
+    fireEvent.click(convert);
+    fireEvent.click(convert);
+    answer(new Response(JSON.stringify({ ticketId: TICKET, ticketNumber: 14 }), { status: 201 }));
+
+    await screen.findByRole("link", { name: "Open #14" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(`/api/admin/inbox/${ORG}/convert`);
+    expect(JSON.parse(init.body)).toEqual({ pendingGroupId: EARLIER, title: "old question about hosting" });
+  });
+
+  it("adds an earlier group to a Ticket, apart from the latest group", async () => {
+    const EARLIER = "1e2d3c4b-5a69-4788-9a0b-c1d2e3f40516";
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ ticketId: TICKET, reopened: false }), { status: 200 }));
+    renderChat({
+      earlierGroups: [{ id: EARLIER, textCount: 1, pending: false, defaultTitle: "old question about hosting" }],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add to Ticket: old question about hosting" }));
+    fireEvent.change(screen.getByLabelText("Ticket"), { target: { value: TICKET } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+    await screen.findByRole("link", { name: "Open #12" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ pendingGroupId: EARLIER, ticketId: TICKET });
+  });
+
   it("shows why a convert failed and keeps the dialog open", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: "Those texts no longer exist." }), { status: 404 }));
     renderChat();

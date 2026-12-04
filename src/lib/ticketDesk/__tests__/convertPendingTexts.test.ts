@@ -75,7 +75,7 @@ describe("ticket desk: Convert to Ticket", () => {
     clock.set("2026-12-02T11:30:00.000Z");
     await desk.assignUnmatchedText({
       unmatchedTextId: unknown.unmatchedText.id,
-      organization: { id: "org-1", name: "Acme" },
+      organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
       contactName: "Bob",
     });
 

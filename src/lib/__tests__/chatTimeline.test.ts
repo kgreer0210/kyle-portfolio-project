@@ -40,6 +40,7 @@ describe("inboxChatTimeline", () => {
     replyNumber: "+14785550101",
     pendingGroupId: "group-1",
     openGroup: null,
+    earlierGroups: [],
     texts: [
       {
         id: "cm-1",
@@ -167,6 +168,7 @@ describe("inboxChatTimeline: a Ticket reply sent by email instead", () => {
         replyNumber: null,
         pendingGroupId: null,
         openGroup: null,
+        earlierGroups: [],
         texts: [
           {
             id: "cm-7",

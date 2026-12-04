@@ -15,6 +15,8 @@ export interface InboxConversationChatProps {
   items: ChatTimelineItem[];
   /** The client's latest texts in no Ticket (pending, answered or archived), if any. */
   group: InboxTextGroup | null;
+  /** Older groups still in no Ticket, newest first: each can be converted or added later. */
+  earlierGroups?: InboxTextGroup[];
   /** This client's Tickets, for Add to Ticket. */
   tickets: InboxTicketOption[];
   /** The send button's label, made on the server ("Text (478) …-1234"). */
@@ -70,6 +72,7 @@ export default function InboxConversationChat({
   organizationName,
   items,
   group,
+  earlierGroups = [],
   tickets,
   sendLabel,
   disabledReason,
@@ -79,6 +82,8 @@ export default function InboxConversationChat({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel>("none");
+  // The group the open panel acts on: the latest, or an earlier one.
+  const [target, setTarget] = useState<InboxTextGroup | null>(null);
   const [title, setTitle] = useState(group?.defaultTitle ?? "");
   const [ticketId, setTicketId] = useState("");
   const [done, setDone] = useState<Done | null>(null);
@@ -118,11 +123,17 @@ export default function InboxConversationChat({
     }
   }
 
-  function open(next: Panel) {
+  function open(next: Panel, forGroup: InboxTextGroup | null = group) {
     setActionError(null);
     setPanel(next);
-    if (next === "convert") setTitle(group?.defaultTitle ?? "");
+    setTarget(next === "none" ? null : forGroup);
+    if (next === "convert") setTitle(forGroup?.defaultTitle ?? "");
     if (next === "attach") setTicketId("");
+  }
+
+  /** Toggle a panel for one group: a second tap on the same button closes it. */
+  function toggle(next: Exclude<Panel, "none">, forGroup: InboxTextGroup) {
+    open(panel === next && target?.id === forGroup.id ? "none" : next, forGroup);
   }
 
   const dismiss = () =>
@@ -135,8 +146,8 @@ export default function InboxConversationChat({
 
   const convert = () =>
     act(async () => {
-      if (!group) return;
-      const result = await post(`${base}/convert`, { pendingGroupId: group.id, title: title.trim() });
+      if (!target) return;
+      const result = await post(`${base}/convert`, { pendingGroupId: target.id, title: title.trim() });
       if (!result.ok) {
         setActionError(result.error);
         return;
@@ -147,14 +158,14 @@ export default function InboxConversationChat({
         ticketNumber: number,
         message: number ? `Converted to Ticket #${number}.` : "These texts are in a Ticket already.",
       });
-      setPanel("none");
+      open("none");
       router.refresh();
     });
 
   const attach = () =>
     act(async () => {
-      if (!group || !ticketId) return;
-      const result = await post(`${base}/attach`, { pendingGroupId: group.id, ticketId });
+      if (!target || !ticketId) return;
+      const result = await post(`${base}/attach`, { pendingGroupId: target.id, ticketId });
       if (!result.ok) {
         setActionError(result.error);
         return;
@@ -167,7 +178,7 @@ export default function InboxConversationChat({
           result.data.reopened ? ", and reopened it" : ""
         }.`,
       });
-      setPanel("none");
+      open("none");
       router.refresh();
     });
 
@@ -183,55 +194,8 @@ export default function InboxConversationChat({
     </p>
   ) : null;
 
-  let actionBar: React.ReactNode = null;
-  if (group && group.textCount > 0) {
-    const label = group.pending
-      ? group.textCount === 1
-        ? "1 pending text"
-        : `${group.textCount} pending texts`
-      : group.textCount === 1
-        ? "1 text in no Ticket"
-        : `${group.textCount} texts in no Ticket`;
-    actionBar = (
-      <div
-        className={`flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border px-3 py-2 ${
-          group.pending ? "border-amber-300/40 bg-amber-300/10" : "border-penn-blue bg-oxford-blue/60"
-        }`}
-      >
-        <span className={`text-sm font-medium ${group.pending ? "text-amber-100" : "text-text-secondary"}`}>
-          {label}
-        </span>
-        <div className="ml-auto flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => open(panel === "convert" ? "none" : "convert")}
-            aria-expanded={panel === "convert"}
-            disabled={busy}
-            className={`${barButton} border-amber-300/50 text-amber-50 hover:bg-amber-300/15`}
-          >
-            Convert to Ticket
-          </button>
-          <button
-            type="button"
-            onClick={() => open(panel === "attach" ? "none" : "attach")}
-            aria-expanded={panel === "attach"}
-            disabled={busy}
-            className={`${barButton} border-penn-blue text-white hover:bg-penn-blue/40`}
-          >
-            Add to Ticket
-          </button>
-          {group.pending ? (
-            <button
-              type="button"
-              onClick={() => void dismiss()}
-              disabled={busy}
-              className={`${barButton} border-penn-blue text-text-secondary hover:bg-penn-blue/40`}
-            >
-              No reply needed
-            </button>
-          ) : null}
-        </div>
-
+  const panelForms = (
+    <>
         {panel === "convert" ? (
           <form
             role="dialog"
@@ -330,10 +294,106 @@ export default function InboxConversationChat({
           </form>
         ) : null}
 
+    </>
+  );
+
+  let actionBar: React.ReactNode = null;
+  if (group && group.textCount > 0) {
+    const label = group.pending
+      ? group.textCount === 1
+        ? "1 pending text"
+        : `${group.textCount} pending texts`
+      : group.textCount === 1
+        ? "1 text in no Ticket"
+        : `${group.textCount} texts in no Ticket`;
+    actionBar = (
+      <div
+        className={`flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border px-3 py-2 ${
+          group.pending ? "border-amber-300/40 bg-amber-300/10" : "border-penn-blue bg-oxford-blue/60"
+        }`}
+      >
+        <span className={`text-sm font-medium ${group.pending ? "text-amber-100" : "text-text-secondary"}`}>
+          {label}
+        </span>
+        <div className="ml-auto flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => toggle("convert", group)}
+            aria-expanded={panel === "convert" && target?.id === group.id}
+            disabled={busy}
+            className={`${barButton} border-amber-300/50 text-amber-50 hover:bg-amber-300/15`}
+          >
+            Convert to Ticket
+          </button>
+          <button
+            type="button"
+            onClick={() => toggle("attach", group)}
+            aria-expanded={panel === "attach" && target?.id === group.id}
+            disabled={busy}
+            className={`${barButton} border-penn-blue text-white hover:bg-penn-blue/40`}
+          >
+            Add to Ticket
+          </button>
+          {group.pending ? (
+            <button
+              type="button"
+              onClick={() => void dismiss()}
+              disabled={busy}
+              className={`${barButton} border-penn-blue text-text-secondary hover:bg-penn-blue/40`}
+            >
+              No reply needed
+            </button>
+          ) : null}
+        </div>
+
+        {target?.id === group.id ? panelForms : null}
+
         {panel === "none" ? errorLine : null}
       </div>
     );
   }
+
+  // Older groups still in no Ticket (spec #184: converted or added later).
+  const earlierBar =
+    earlierGroups.length > 0 ? (
+      <details className="rounded-lg border border-penn-blue bg-oxford-blue/60 px-3 py-2">
+        <summary className="cursor-pointer text-sm font-medium text-text-secondary">
+          {`Earlier texts in no Ticket (${earlierGroups.length})`}
+        </summary>
+        <ul className="mt-2 flex flex-col gap-2">
+          {earlierGroups.map((earlier) => (
+            <li key={earlier.id} className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <span className="chat-bubble-body min-w-0 flex-1 text-sm text-text-primary">
+                {`“${earlier.defaultTitle}” · ${earlier.textCount === 1 ? "1 text" : `${earlier.textCount} texts`}`}
+              </span>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => toggle("convert", earlier)}
+                  aria-expanded={panel === "convert" && target?.id === earlier.id}
+                  aria-label={`Convert to Ticket: ${earlier.defaultTitle}`}
+                  disabled={busy}
+                  className={`${barButton} border-amber-300/50 text-amber-50 hover:bg-amber-300/15`}
+                >
+                  Convert
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggle("attach", earlier)}
+                  aria-expanded={panel === "attach" && target?.id === earlier.id}
+                  aria-label={`Add to Ticket: ${earlier.defaultTitle}`}
+                  disabled={busy}
+                  className={`${barButton} border-penn-blue text-white hover:bg-penn-blue/40`}
+                >
+                  Add to Ticket
+                </button>
+              </div>
+              {target?.id === earlier.id ? panelForms : null}
+            </li>
+          ))}
+        </ul>
+      </details>
+    ) : null;
 
   const doneBar = done ? (
     <div
@@ -366,7 +426,7 @@ export default function InboxConversationChat({
         </div>
       }
       actionBar={
-        retryError || doneBar || actionBar ? (
+        retryError || doneBar || actionBar || earlierBar ? (
           <div className="flex flex-col gap-2">
             {retryError ? (
               <p role="alert" className="text-sm text-red-300">
@@ -375,6 +435,7 @@ export default function InboxConversationChat({
             ) : null}
             {doneBar}
             {actionBar}
+            {earlierBar}
           </div>
         ) : null
       }

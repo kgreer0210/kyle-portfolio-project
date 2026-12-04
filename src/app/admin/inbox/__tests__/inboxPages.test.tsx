@@ -17,17 +17,30 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: () => {} }),
 }));
 
-/** A Supabase read: every filter returns itself; awaiting it answers the table's rows. */
+/**
+ * A Supabase read: every filter returns itself; awaiting it answers the
+ * table's rows, cut by `limit` and `range` as PostgREST would.
+ */
 function query(table: string) {
   const builder: Record<string, unknown> = {};
-  for (const method of ["select", "order", "limit"]) builder[method] = () => builder;
+  let window: [number, number] | null = null;
+  for (const method of ["select", "order", "in", "is", "not"]) builder[method] = () => builder;
+  builder.limit = (count: number) => {
+    window = [0, count - 1];
+    return builder;
+  };
+  builder.range = (from: number, to: number) => {
+    window = [from, to];
+    return builder;
+  };
   builder.eq = (column: string, value: unknown) => {
     tables.filters.push([table, column, value]);
     return builder;
   };
   const answer = () => {
-    const data = tables.rows[table] ?? [];
-    return { data, error: null, count: Array.isArray(data) ? data.length : 0 };
+    const all = tables.rows[table] ?? [];
+    const data = Array.isArray(all) && window ? all.slice(window[0], window[1] + 1) : all;
+    return { data, error: null, count: Array.isArray(all) ? all.length : 0 };
   };
   builder.maybeSingle = async () => {
     const data = tables.rows[table];
@@ -77,6 +90,22 @@ describe("/admin/inbox", () => {
     expect(links[0].textContent).not.toMatch(/pending/i);
     expect(links[1].textContent).toContain("Acme");
     expect(links[1].textContent).toContain("2 pending");
+  });
+
+  it("lists every client, past the first page, with full pending counts", async () => {
+    tables.rows.text_conversations = Array.from({ length: 1001 }, (_, index) => ({
+      organization_id: `org-${index}`,
+      last_message_at: "2026-12-04T10:00:00Z",
+      organizations: { name: `Client ${index}` },
+    }));
+    tables.rows.text_conversation_messages = Array.from({ length: 1001 }, () => ({ organization_id: "org-1000" }));
+
+    const page = html(await InboxPage());
+
+    const links = [...page.querySelectorAll("a[href^='/admin/inbox/']")];
+    expect(links).toHaveLength(1001);
+    expect(links.at(-1)?.textContent).toContain("Client 1000");
+    expect(links.at(-1)?.textContent).toContain("1001 pending");
   });
 
   it("says so when nobody has texted", async () => {
@@ -186,6 +215,43 @@ describe("/admin/inbox/[organizationId]", () => {
     expect(page.textContent).toContain("Add to Ticket");
     expect(page.textContent).not.toContain("No reply needed");
     expect(tables.filters).toContainEqual(["tickets", "organization_id", "org-1"]);
+  });
+
+  it("counts a pending group beyond the texts shown", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = Array.from({ length: 201 }, (_, index) => ({
+      ...texts[0],
+      id: `cm-${201 - index}`,
+      created_at: new Date(Date.UTC(2026, 11, 4, 10, 0, 201 - index)).toISOString(),
+    }));
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
+
+    const page = html(await ConversationPage({ params }));
+
+    expect(page.querySelectorAll("[data-chat-item]")).toHaveLength(200);
+    expect(page.textContent).toContain("201 pending texts");
+  });
+
+  it("offers Convert and Add for an earlier group still in no Ticket", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = [
+      { ...texts[0], pending_state: "converted", ticket_id: "ticket-13", tickets: { number: 13 } },
+      {
+        ...texts[0],
+        id: "cm-0",
+        body: "old question about hosting",
+        created_at: "2026-12-01T10:00:00Z",
+        pending_state: "archived",
+        pending_group_id: "group-0",
+      },
+    ];
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
+
+    const page = html(await ConversationPage({ params }));
+
+    expect(page.textContent).toContain("Earlier texts in no Ticket");
+    expect(page.textContent).toContain("old question about hosting");
+    expect(page.textContent).not.toContain("No reply needed");
   });
 
   it("has no Convert or Add once the latest texts are in a Ticket", async () => {

@@ -44,9 +44,9 @@ export interface InboxText {
 }
 
 /**
- * The client's latest pending group while any of it is in no Ticket: what
- * Convert to Ticket and Add to Ticket act on. Answered and archived texts
- * still count, so they can be converted later.
+ * A group of the client's texts with some still in no Ticket: what Convert
+ * to Ticket and Add to Ticket act on. Answered and archived texts still
+ * count, so they can be converted later.
  */
 export interface InboxTextGroup {
   id: string;
@@ -78,25 +78,84 @@ export interface InboxConversation {
   replyNumber: string | null;
   /** The client's current pending group (No reply needed archives it), if any. */
   pendingGroupId: string | null;
-  /** The latest group still in no Ticket, for Convert and Add to Ticket. */
+  /** The client's latest group, while any of it is in no Ticket: the action bar's. */
   openGroup: InboxTextGroup | null;
+  /** Older groups with texts still in no Ticket, newest first: each can be converted or added later. */
+  earlierGroups: InboxTextGroup[];
 }
 
 /** States a text in no Ticket can be in, and still be converted or added. */
 const OPEN_STATES: ReadonlyArray<PendingTextState> = ["pending", "answered", "archived"];
 
-function openGroupOf(texts: InboxText[]): InboxTextGroup | null {
-  const isOpen = (text: InboxText) =>
-    text.direction === "in" && !text.ticket && text.pendingState !== null && OPEN_STATES.includes(text.pendingState);
-  const latest = texts.findLast((text) => text.pendingGroupId !== null);
-  if (!latest?.pendingGroupId) return null;
-  const open = texts.filter((text) => text.pendingGroupId === latest.pendingGroupId && isOpen(text));
-  if (open.length === 0) return null;
+/** PostgREST's default most rows per response; larger reads go page by page. */
+const PAGE_SIZE = 1000;
+
+/**
+ * Every row a read matches, page by page (`range`), so nothing is cut at
+ * the project's row limit. `read` must order by a unique key.
+ */
+async function readAll<T>(
+  read: (from: number, to: number) => PromiseLike<{ data: unknown; error: unknown }>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await read(from, from + PAGE_SIZE - 1);
+    if (error) throw error;
+    const page = (data ?? []) as T[];
+    rows.push(...page);
+    if (page.length < PAGE_SIZE) return rows;
+  }
+}
+
+type OpenTextRow = {
+  id: string;
+  direction: "in" | "out";
+  body: string;
+  created_at: string;
+  pending_state: PendingTextState | null;
+  pending_group_id: string | null;
+  ticket_id: string | null;
+};
+
+/**
+ * The client's groups with texts in no Ticket, read apart from the shown
+ * window so a long group's count and first text are whole. The latest
+ * group (the group of the latest grouped text shown) is the action bar's;
+ * the rest are earlier groups, newest first.
+ */
+function textGroupsOf(
+  rows: OpenTextRow[],
+  latestGroupId: string | null,
+): { openGroup: InboxTextGroup | null; earlierGroups: InboxTextGroup[] } {
+  const open = rows
+    .filter(
+      (row) =>
+        row.direction === "in" &&
+        row.ticket_id === null &&
+        row.pending_group_id !== null &&
+        row.pending_state !== null &&
+        OPEN_STATES.includes(row.pending_state),
+    )
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+  const groups = new Map<string, { group: InboxTextGroup; lastAt: string }>();
+  for (const row of open) {
+    const id = row.pending_group_id!;
+    const entry = groups.get(id);
+    if (entry) {
+      entry.group.textCount += 1;
+      entry.group.pending ||= row.pending_state === "pending";
+      entry.lastAt = row.created_at;
+    } else {
+      groups.set(id, {
+        group: { id, textCount: 1, pending: row.pending_state === "pending", defaultTitle: textTicketTitle(row.body) },
+        lastAt: row.created_at,
+      });
+    }
+  }
+  const newestFirst = [...groups.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt)).map((entry) => entry.group);
   return {
-    id: latest.pendingGroupId,
-    textCount: open.length,
-    pending: open.some((text) => text.pendingState === "pending"),
-    defaultTitle: textTicketTitle(open[0].body),
+    openGroup: newestFirst.find((group) => group.id === latestGroupId) ?? null,
+    earlierGroups: newestFirst.filter((group) => group.id !== latestGroupId),
   };
 }
 
@@ -133,30 +192,36 @@ function one<T>(value: T | T[] | null | undefined): T | null {
   return value ?? null;
 }
 
-/** Clients who have texted, latest text first, with their pending counts. */
+/** Every client who has texted, latest text first, with their pending counts. */
 export async function listInboxClients(supabase: AdminReader): Promise<InboxClient[]> {
   const [conversations, pending] = await Promise.all([
-    supabase
-      .from("text_conversations")
-      .select("organization_id, last_message_at, organizations(name)")
-      .order("last_message_at", { ascending: false })
-      .limit(200),
-    supabase.from("text_conversation_messages").select("organization_id").eq("pending_state", "pending"),
-  ]);
-  if (conversations.error) throw conversations.error;
-  if (pending.error) throw pending.error;
-
-  const counts = new Map<string, number>();
-  for (const row of (pending.data ?? []) as Array<{ organization_id: string }>) {
-    counts.set(row.organization_id, (counts.get(row.organization_id) ?? 0) + 1);
-  }
-  return (
-    (conversations.data ?? []) as Array<{
+    readAll<{
       organization_id: string;
       last_message_at: string;
       organizations: { name: string } | Array<{ name: string }> | null;
-    }>
-  ).map((row) => ({
+    }>((from, to) =>
+      supabase
+        .from("text_conversations")
+        .select("organization_id, last_message_at, organizations(name)")
+        .order("last_message_at", { ascending: false })
+        .order("organization_id")
+        .range(from, to),
+    ),
+    readAll<{ organization_id: string }>((from, to) =>
+      supabase
+        .from("text_conversation_messages")
+        .select("organization_id")
+        .eq("pending_state", "pending")
+        .order("id")
+        .range(from, to),
+    ),
+  ]);
+
+  const counts = new Map<string, number>();
+  for (const row of pending) {
+    counts.set(row.organization_id, (counts.get(row.organization_id) ?? 0) + 1);
+  }
+  return conversations.map((row) => ({
     organizationId: row.organization_id,
     organizationName: one(row.organizations)?.name ?? "Unknown client",
     lastMessageAt: row.last_message_at,
@@ -172,7 +237,7 @@ export async function loadInboxConversation(
   supabase: AdminReader,
   organizationId: string,
 ): Promise<InboxConversation | null> {
-  const [organization, texts, phones] = await Promise.all([
+  const [organization, texts, phones, openTexts] = await Promise.all([
     supabase.from("organizations").select("id, name").eq("id", organizationId).maybeSingle(),
     supabase
       .from("text_conversation_messages")
@@ -186,6 +251,19 @@ export async function loadInboxConversation(
       .from("contact_phone_numbers")
       .select("phone_e164, contact_name")
       .eq("organization_id", organizationId),
+    // Texts in no Ticket, whole, apart from the shown window: group counts and titles.
+    readAll<OpenTextRow>((from, to) =>
+      supabase
+        .from("text_conversation_messages")
+        .select("id, direction, body, created_at, pending_state, pending_group_id, ticket_id")
+        .eq("organization_id", organizationId)
+        .eq("direction", "in")
+        .is("ticket_id", null)
+        .in("pending_state", OPEN_STATES)
+        .order("created_at")
+        .order("id")
+        .range(from, to),
+    ),
   ]);
   if (organization.error) throw organization.error;
   if (texts.error) throw texts.error;
@@ -244,7 +322,7 @@ export async function loadInboxConversation(
     texts: oldestFirst,
     replyNumber,
     pendingGroupId: oldestFirst.findLast((text) => text.pendingState === "pending")?.pendingGroupId ?? null,
-    openGroup: openGroupOf(oldestFirst),
+    ...textGroupsOf(openTexts, oldestFirst.findLast((text) => text.pendingGroupId !== null)?.pendingGroupId ?? null),
   };
 }
 

@@ -14,9 +14,9 @@ interface ConversationPageProps {
 /**
  * One client's text conversation, as a full-screen chat: every
  * Business-number text to and from them, newest at the bottom. Kyle replies
- * by text from here (no Ticket), converts the latest texts to a Ticket or
- * adds them to one of the client's Tickets, and clears pending texts with
- * No reply needed. Admin-only (RLS).
+ * by text from here (no Ticket), converts the latest texts (or an earlier
+ * group still in no Ticket) to a Ticket or adds them to one of the client's
+ * Tickets, and clears pending texts with No reply needed. Admin-only (RLS).
  */
 export default async function ConversationPage({ params }: ConversationPageProps) {
   const { organizationId } = await params;
@@ -34,6 +34,7 @@ export default async function ConversationPage({ params }: ConversationPageProps
         organizationName={conversation.organizationName}
         items={inboxChatTimeline(conversation, new Date())}
         group={conversation.openGroup}
+        earlierGroups={conversation.earlierGroups}
         tickets={tickets}
         sendLabel={conversation.replyNumber ? textDestinationLabel(conversation.replyNumber) : "Text client"}
         disabledReason={
