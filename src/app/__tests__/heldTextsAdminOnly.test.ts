@@ -26,7 +26,7 @@ function sourceFiles(dir: string): string[] {
 describe("Held texts are admin-only", () => {
   const sql = allMigrations();
 
-  for (const table of ["held_conversations", "held_texts"]) {
+  for (const table of ["held_conversations", "held_texts", "held_answers"]) {
     it(`${table} has row level security, with no grants beyond an admin read`, () => {
       expect(sql).toContain(`alter table public.${table} enable row level security;`);
       expect(sql).toContain(`revoke all on table public.${table} from anon, authenticated;`);
@@ -48,7 +48,7 @@ describe("Held texts are admin-only", () => {
   it("is never read by portal or client code", () => {
     const offenders = ["src/app/portal", "src/app/api/crm", "src/components"]
       .flatMap((dir) => sourceFiles(join(root, dir)))
-      .filter((file) => /held_conversations|held_texts|HeldConversation|HeldText/.test(readFileSync(file, "utf8")))
+      .filter((file) => /held_conversations|held_texts|held_answers|HeldConversation|HeldText|HeldAnswer/.test(readFileSync(file, "utf8")))
       .map((file) => relative(root, file));
     expect(offenders).toEqual([]);
   });

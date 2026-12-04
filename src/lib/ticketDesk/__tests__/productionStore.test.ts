@@ -400,3 +400,84 @@ describe("Supabase ticket store: Relay alerts", () => {
     expect(record).toContainEqual(["eq", ["pending", true]]);
   });
 });
+
+describe("Supabase ticket store: held-text answers", () => {
+  const input = {
+    heldConversationId: heldConversationRow.id,
+    organizationId: ticketRow.organization_id,
+    providerMessageId: "SMkylesynthetic1",
+    at: claim.receivedAt,
+  };
+
+  it("authorizes an answer in one RPC keyed by Kyle's reply, and no table read", async () => {
+    const { store, rpc, from } = storeWith({
+      data: [{ out_status: "authorized", out_to_number: "+14785550188", out_outbound_id: "o-1", out_outcome: "authorized" }],
+      error: null,
+    });
+
+    const result = await store.authorizeHeldAnswer(input);
+
+    expect(result).toEqual({ status: "authorized", to: "+14785550188", outboundId: "o-1" });
+    expect(rpc).toHaveBeenCalledWith("desk_authorize_held_answer", {
+      p_held_conversation_id: heldConversationRow.id,
+      p_organization_id: ticketRow.organization_id,
+      p_provider_message_id: "SMkylesynthetic1",
+      p_at: claim.receivedAt,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("maps a retry to the earlier send and its outcome", async () => {
+    const { store } = storeWith({
+      data: [{ out_status: "resumed", out_to_number: null, out_outbound_id: "o-1", out_outcome: "sending" }],
+      error: null,
+    });
+
+    expect(await store.authorizeHeldAnswer(input)).toEqual({
+      status: "resumed",
+      outboundId: "o-1",
+      outcome: "sending",
+    });
+  });
+
+  it.each(["settled", "wrong_client", "no_number", "not_client_number", "texting_off", "opted_out"] as const)(
+    "maps %s",
+    async (status) => {
+      const { store } = storeWith({
+        data: [{ out_status: status, out_to_number: null, out_outbound_id: null, out_outcome: null }],
+        error: null,
+      });
+      expect(await store.authorizeHeldAnswer(input)).toEqual({ status });
+    },
+  );
+
+  it("throws on an unexpected answer", async () => {
+    const { store } = storeWith({
+      data: [{ out_status: "resumed", out_to_number: null, out_outbound_id: "o-1", out_outcome: "weird" }],
+      error: null,
+    });
+    await expect(store.authorizeHeldAnswer(input)).rejects.toThrow();
+  });
+
+  it("records the answer with its reply in one RPC; false when already logged", async () => {
+    const answer = {
+      claim: { providerMessageId: "SMkylesynthetic1", body: "#H7 Yes", receivedAt: claim.receivedAt },
+      heldConversationId: heldConversationRow.id,
+      body: "Yes",
+      outboundId: "o-1",
+      at: claim.receivedAt,
+    };
+    const recorded = storeWith({ data: true, error: null });
+    expect(await recorded.store.answerHeldConversation(answer)).toBe(true);
+    expect(recorded.rpc).toHaveBeenCalledWith("desk_answer_held_conversation", {
+      p_provider_message_id: "SMkylesynthetic1",
+      p_reply_text: "#H7 Yes",
+      p_received_at: claim.receivedAt,
+      p_held_conversation_id: heldConversationRow.id,
+      p_body: "Yes",
+      p_outbound_id: "o-1",
+      p_at: claim.receivedAt,
+    });
+    expect(await storeWith({ data: false, error: null }).store.answerHeldConversation(answer)).toBe(false);
+  });
+});

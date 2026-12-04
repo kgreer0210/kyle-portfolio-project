@@ -151,6 +151,35 @@ export interface HeldText {
   receivedAt: string;
 }
 
+/**
+ * Kyle's SMS answer to a held conversation (`held_answers`). Admin-only:
+ * the admin shows it with the conversation; no Ticket is made.
+ */
+export interface HeldAnswer {
+  id: string;
+  heldConversationId: string;
+  body: string;
+  answeredAt: string;
+}
+
+/** What became of a text the desk authorized to a client (`outbound_client_texts.outcome`). */
+export type OutboundClientTextOutcome = "authorized" | "sending" | "revoked" | "sent" | "not_sent";
+
+/** `TicketStore.authorizeHeldAnswer`'s outcome. */
+export type HeldAnswerAuthorization =
+  | { status: "authorized"; to: string; outboundId: string }
+  /**
+   * This same Relay reply (its MessageSid) already has an authorized send:
+   * an earlier attempt died before its log row. `outcome` says how far it
+   * got, so the retry never sends twice.
+   */
+  | { status: "resumed"; outboundId: string; outcome: OutboundClientTextOutcome }
+  /** The conversation is approved or ignored: there's nothing to answer. */
+  | { status: "settled" }
+  | {
+      status: "wrong_client" | "no_number" | "not_client_number" | "texting_off" | "opted_out";
+    };
+
 /** `TicketStore.holdClientText`'s outcome. */
 export type HoldClientTextResult =
   | {
@@ -310,6 +339,41 @@ export interface TicketStore {
   confirmClientText(input: { outboundId: string; organizationId: string }): Promise<ClientTextConfirmation>;
   /** Record what became of an authorized text (Twilio's SID, or null: not sent). */
   recordClientTextResult(outboundId: string, providerMessageId: string | null): Promise<void>;
+  /**
+   * Authorize Kyle's SMS answer to a held conversation, in one transaction
+   * (`desk_authorize_held_answer`), with the same checks as
+   * `authorizeClientText`: the number that last texted in the conversation
+   * must still be saved to `organizationId` with texting on and not opted
+   * out. The send is recorded in `outbound_client_texts` keyed by the Relay
+   * reply's MessageSid, so a retry of the same reply gets `resumed` with
+   * the earlier send's outcome instead of a second send. `settled` when the
+   * conversation is approved or ignored. Confirm it with `confirmClientText`.
+   */
+  authorizeHeldAnswer(input: {
+    heldConversationId: string;
+    organizationId: string;
+    providerMessageId: string;
+    at: string;
+  }): Promise<HeldAnswerAuthorization>;
+  /**
+   * Record Kyle's SMS answer, in one transaction with its Relay reply log
+   * row (its claim, outcome `answered`, the conversation): the answer
+   * (`held_answers`, with its send) and the conversation marked `answered`
+   * (if it is still `held` or `answered`). Call it only once the send was
+   * confirmed, or its outcome is unknown. Returns false, writing nothing,
+   * when the reply is already logged.
+   */
+  answerHeldConversation(input: {
+    claim: RelayReplyClaim;
+    heldConversationId: string;
+    body: string;
+    outboundId: string;
+    at: string;
+  }): Promise<boolean>;
+  /** A held conversation by ID. Admin-only data. */
+  getHeldConversation(id: string): Promise<HeldConversation | null>;
+  /** A held conversation by its `H` number (`#H7`, `#ok H7`). */
+  findHeldConversationByNumber(number: number): Promise<HeldConversation | null>;
 
   /**
    * Whether the number is opted out now (`sms_is_opted_out`): its latest
@@ -432,7 +496,12 @@ export interface TicketStore {
    * being sent, but Twilio's answer was never recorded) count; an alert
    * known not to have gone can't be answered.
    */
-  findLatestRelayAlert(query: { since: string; ticketId?: string }): Promise<RelayAlert | null>;
+  findLatestRelayAlert(query: {
+    since: string;
+    ticketId?: string;
+    /** Only held-text alerts about this conversation (`#H7`, `#ok H7`). */
+    heldConversationId?: string;
+  }): Promise<RelayAlert | null>;
   /**
    * Whether any Relay alert sent at or after `since` is still pending (its
    * send was started but Twilio's answer was never recorded), about any
@@ -726,10 +795,18 @@ export type RelayReplyRejection =
    */
   | "unconfirmed_alert"
   /**
-   * `#ok`, `#H7 …`, or any reply to a held-text alert, until Kyle can
-   * settle held texts by text (spec #176, tickets 2–4): nothing is done.
+   * A held-text command not built yet (spec #176): `#ok`, IGNORE or
+   * `#H7 IGNORE`, or a reply to a settled conversation. Nothing is done.
    */
-  | "held_not_supported";
+  | "held_not_supported"
+  /** `#H7` or `#ok H7` naming no held conversation. */
+  | "unknown_held"
+  /**
+   * Kyle's answer to a held text couldn't be texted (opted out, texting
+   * off, the number moved or removed, or Twilio refused): nothing was sent
+   * and the conversation stays held.
+   */
+  | "held_not_sendable";
 
 /** The Relay reply log's record of what happened to a reply. */
 export interface RelayReplyOutcome {

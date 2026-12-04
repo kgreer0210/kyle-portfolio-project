@@ -17,8 +17,10 @@ import type {
   DeskEmail,
   DeskMessage,
   DeskTicket,
+  HeldAnswer,
   HeldConversation,
   HeldText,
+  OutboundClientTextOutcome,
   InboundTextClaim,
   Mailer,
   NewMessage,
@@ -101,16 +103,26 @@ export interface InMemoryTicketStore extends TicketStore {
    * throw, as when the database committed but its response was lost.
    */
   loseNextCommitResponse: boolean;
-  /** Every text the desk authorized to a client (`outbound_client_texts`). */
+  /**
+   * Every text the desk authorized to a client (`outbound_client_texts`):
+   * about a Ticket, or Kyle's answer to a held conversation (keyed by his
+   * Relay reply's MessageSid).
+   */
   readonly outboundTexts: Array<{
     id: string;
-    ticketId: string;
+    ticketId: string | null;
+    heldConversationId: string | null;
+    relayProviderMessageId: string | null;
     organizationId: string;
     to: string;
-    kind: "reply" | "done";
+    kind: "reply" | "done" | "answer";
     providerMessageId: string | null;
-    outcome: "authorized" | "sending" | "revoked" | "sent" | "not_sent";
+    outcome: OutboundClientTextOutcome;
   }>;
+  /** Kyle's SMS answers to held conversations (admin-only), oldest first. */
+  readonly heldAnswers: HeldAnswer[];
+  /** A held conversation's answers, oldest first. */
+  heldAnswersFor(heldConversationId: string): HeldAnswer[];
   /** Each new Ticket's follow-up (`ticket_follow_ups`), by Ticket ID. */
   readonly followUps: Map<string, TicketFollowUp & { claimed: boolean; done: boolean }>;
   /** Let every live follow-up claim's lease run out (a crashed request). */
@@ -186,9 +198,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const unmatchedTexts: UnmatchedText[] = [];
   const heldConversations: HeldConversation[] = [];
   const heldTexts: HeldText[] = [];
+  const heldAnswers: HeldAnswer[] = [];
   // Stands in for held_conversations_number_seq: only the store assigns it.
   let heldNumberSeq = 0;
   let heldTextSeq = 0;
+  let heldAnswerSeq = 0;
   const outboundTexts: InMemoryTicketStore["outboundTexts"] = [];
   const followUps: InMemoryTicketStore["followUps"] = new Map();
   let ticketSeq = 0;
@@ -386,6 +400,13 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     unmatchedTexts,
     heldConversations,
     heldTexts,
+    heldAnswers,
+
+    heldAnswersFor(heldConversationId) {
+      return heldAnswers
+        .filter((entry) => entry.heldConversationId === heldConversationId)
+        .map((entry) => ({ ...entry }));
+    },
 
     heldTextsFor(heldConversationId) {
       return heldTexts
@@ -668,6 +689,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       outboundTexts.push({
         id: outboundId,
         ticketId,
+        heldConversationId: null,
+        relayProviderMessageId: null,
         organizationId,
         to,
         kind,
@@ -685,8 +708,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         return { status: "wrong_client" };
       }
       const phone = contactPhones.find((candidate) => candidate.phoneE164 === entry.to);
+      const subjectOrganization = entry.ticketId
+        ? tickets.get(entry.ticketId)?.organizationId
+        : heldConversations.find((held) => held.id === entry.heldConversationId)?.organizationId;
       const status =
-        tickets.get(entry.ticketId)?.organizationId !== organizationId
+        subjectOrganization !== organizationId
           ? "wrong_client"
           : !phone || phone.organizationId !== organizationId
             ? "not_client_number"
@@ -702,6 +728,68 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     async recordClientTextResult(outboundId, providerMessageId) {
       const entry = outboundTexts.find((text) => text.id === outboundId);
       if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
+    },
+
+    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId }) {
+      // One transaction under the number's lock, like
+      // desk_authorize_held_answer.
+      const earlier = outboundTexts.find((text) => text.relayProviderMessageId === providerMessageId);
+      if (earlier) return { status: "resumed", outboundId: earlier.id, outcome: earlier.outcome };
+      const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
+      if (!conversation || conversation.organizationId !== organizationId) return { status: "wrong_client" };
+      if (conversation.state !== "held" && conversation.state !== "answered") return { status: "settled" };
+      let latest: HeldText | null = null;
+      for (const text of heldTexts) {
+        if (text.heldConversationId !== heldConversationId) continue;
+        if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
+      }
+      if (!latest) return { status: "no_number" };
+      const to = latest.fromNumber;
+      const phone = contactPhones.find((entry) => entry.phoneE164 === to);
+      if (!phone || phone.organizationId !== organizationId) return { status: "not_client_number" };
+      if (phone.textingEnabled === false) return { status: "texting_off" };
+      if (optedOutNow(to)) return { status: "opted_out" };
+      const outboundId = `outbound-${outboundTexts.length + 1}`;
+      outboundTexts.push({
+        id: outboundId,
+        ticketId: null,
+        heldConversationId,
+        relayProviderMessageId: providerMessageId,
+        organizationId,
+        to,
+        kind: "answer",
+        providerMessageId: null,
+        outcome: "authorized",
+      });
+      return { status: "authorized", to, outboundId };
+    },
+
+    async answerHeldConversation({ claim, heldConversationId, body, at }) {
+      // One transaction, like desk_answer_held_conversation.
+      const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
+      if (!conversation) throw new Error(`No held conversation ${heldConversationId}`);
+      const row = claimRelayInTransaction(claim, {
+        outcome: "answered",
+        reason: null,
+        ticketId: null,
+        messageId: null,
+        heldConversationId,
+      });
+      if (!row) return false;
+      heldAnswerSeq += 1;
+      heldAnswers.push({ id: `held-answer-${heldAnswerSeq}`, heldConversationId, body, answeredAt: at });
+      if (conversation.state === "held") conversation.state = "answered";
+      return true;
+    },
+
+    async getHeldConversation(id) {
+      const conversation = heldConversations.find((entry) => entry.id === id);
+      return conversation ? { ...conversation } : null;
+    },
+
+    async findHeldConversationByNumber(number) {
+      const conversation = heldConversations.find((entry) => entry.number === number);
+      return conversation ? { ...conversation } : null;
     },
 
     async findRelayReply(providerMessageId) {
@@ -924,7 +1012,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       relayAlerts.splice(relayAlerts.indexOf(row), 1);
     },
 
-    async findLatestRelayAlert({ since, ticketId }) {
+    async findLatestRelayAlert({ since, ticketId, heldConversationId }) {
       // Latest sent wins; among equal times, the one recorded last.
       let latest: RelayAlert | null = null;
       for (const alert of relayAlerts) {
@@ -932,6 +1020,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         if (alert.providerMessageId === null && !pendingAlerts.has(alert)) continue;
         if (alert.sentAt < since) continue;
         if (ticketId !== undefined && alert.ticketId !== ticketId) continue;
+        if (heldConversationId !== undefined && alert.heldConversationId !== heldConversationId) continue;
         if (!latest || alert.sentAt >= latest.sentAt) latest = alert;
       }
       if (!latest) return null;

@@ -535,14 +535,43 @@ Kyle's text back to the Business number is a Relay reply:
   Unmatched text or a held conversation). `parseRelayReply` recognises
   `#ok`, `#ok H7 …` (kind `approve`, `heldNumber` null for a bare `#ok`)
   and `#H7 …` (kind `held`, with `ignore` for `#H7 IGNORE`),
-  case-insensitively. Until settling held texts by text is built (spec
-  #176), every `#ok` and `#H7` reply, and any plain or IGNORE reply whose
-  latest alert is a held-text alert, is rejected (`held_not_supported`,
-  logged with the conversation) and nothing reaches the client; `#new` on
-  a held-text alert is `nothing_to_split`. The schema already accepts the
-  outcomes `approved` and `answered`, the reasons `held_ignored`,
-  `held_not_sendable`, `not_held_alert` and `unknown_held`, and the
-  follow-up kind `approval`.
+  case-insensitively. `#new` on a held-text alert is `nothing_to_split`.
+- Answering a held text (#179): a plain reply whose latest alert is a
+  held-text alert in state `held`, or `#H7 words`, texts Kyle's words to the
+  client from the Business number (`answerHeldConversation` in the desk).
+  No Ticket is made and the conversation becomes `answered`. A plain reply
+  keeps the pending-alert guard (`unconfirmed_alert`); `#H7` skips it but
+  needs a held-text alert about H7 from the last 7 days (`no_recent_alert`;
+  an unknown number is `unknown_held`; no words is `empty`). The send is
+  guarded like a Ticket text: `desk_authorize_held_answer` (the number that
+  last texted in the conversation is still the client's, texting on, not
+  opted out; recorded in `outbound_client_texts` as kind `answer` with the
+  conversation and keyed by the reply's MessageSid,
+  `relay_provider_message_id`), then `desk_confirm_client_text` right
+  before the Twilio call. Only then is the answer recorded:
+  `desk_answer_held_conversation` writes the reply's `relay_replies` row
+  (outcome `answered`, the conversation), the answer in `held_answers`
+  (admin read, service role writes; linked to its send) and the state
+  `answered` (`answered_at` keeps the first answer) in one transaction.
+  Opted out, texting off, a moved or removed number, or a Twilio refusal:
+  nothing is sent, the conversation stays `held`, the reply is logged
+  `rejected` (`held_not_sendable`) and Kyle gets a notice
+  (`formatHeldAnswerNotSentNotice`: the client, the reason and
+  `#ok H7`). There is no email fallback. An unknown outcome
+  (`providerOutcomeUncertain`) counts as answered, is never resent, and
+  Kyle is told it may not have arrived (`formatHeldAnswerUncertainNotice`).
+  A retry of the same reply after its log row is a duplicate; a retry after
+  an attempt that died before it resumes the earlier send by its MessageSid
+  (`resumed`: confirm it if it was only authorized, record it if sent,
+  treat `sending` as uncertain, reject if revoked or not sent), so it
+  never sends twice. `desk_authorize_held_answer` also accepts an
+  `answered` conversation (answering again) and returns `settled` for an
+  approved or ignored one.
+- Not built yet (spec #176): `#ok` (approval), IGNORE and `#H7 IGNORE`,
+  and replies to an approved, answered or ignored conversation are
+  rejected (`held_not_supported`, logged with the conversation). The schema
+  already accepts the outcome `approved`, the reasons `held_ignored` and
+  `not_held_alert`, and the follow-up kind `approval`.
 
 ### Unmatched texts
 
@@ -600,7 +629,9 @@ Email replies and the admin Ticket page remain as backup reply paths.
   text goes through `sendText` (or the guarded gateway inside
   `createTicketDesk`); never call the raw SMS gateway from new desk code.
   The one exception is a text to a Ticket's client (Kyle's reply, the Done
-  notice), sent by `textReplyToClient`: it is authorized first by
+  notice), sent by `textReplyToClient`, and Kyle's answer to a held text
+  (`answerHeldConversation`, authorized by `desk_authorize_held_answer`,
+  never emailed): it is authorized first by
   `desk_authorize_client_text`, which under the per-number advisory lock
   and the number's row lock checks the number is still that client's,
   texting is on and it isn't opted out, and records the send in
@@ -649,6 +680,7 @@ keyword replies, the Advanced Opt-Out settings.
 | New-Ticket acknowledgement | `TEXT_ACKNOWLEDGEMENT` | the desk, on approving a held text (spec #176); never at intake |
 | Done notice on a Text Ticket | `doneText(number)` | the desk |
 | Kyle's replies on a Text Ticket | his own words | the desk |
+| Kyle's answer to a held text | his own words | the desk (no email fallback) |
 | STOP confirmation | `TEXT_STOP_REPLY` | Twilio Advanced Opt-Out |
 | START confirmation | `TEXT_START_REPLY` | Twilio Advanced Opt-Out |
 | HELP reply | `TEXT_HELP_REPLY` | Twilio Advanced Opt-Out |

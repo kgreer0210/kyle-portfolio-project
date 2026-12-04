@@ -28,6 +28,7 @@ import type {
   HeldConversation,
   HeldConversationState,
   HeldText,
+  OutboundClientTextOutcome,
   TicketFollowUpSend,
   TicketNotionTask,
   TicketPatch,
@@ -91,6 +92,20 @@ function toHeldConversation(row: Record<string, unknown>): HeldConversation {
     ticketId: (row.ticket_id as string | null) ?? null,
     heldAt: row.held_at as string,
   };
+}
+
+const HELD_CONVERSATION_COLUMNS = "id, number, organization_id, state, ticket_id, held_at, organizations(name)";
+
+const OUTBOUND_OUTCOMES: readonly OutboundClientTextOutcome[] = [
+  "authorized",
+  "sending",
+  "revoked",
+  "sent",
+  "not_sent",
+];
+
+function isOutboundOutcome(value: string | null): value is OutboundClientTextOutcome {
+  return OUTBOUND_OUTCOMES.includes(value as OutboundClientTextOutcome);
 }
 
 function toHeldText(row: Record<string, unknown>): HeldText {
@@ -426,6 +441,74 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("record client text result", error);
     },
 
+    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId, at }) {
+      const { data, error } = await supabase.rpc("desk_authorize_held_answer", {
+        p_held_conversation_id: heldConversationId,
+        p_organization_id: organizationId,
+        p_provider_message_id: providerMessageId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("authorize held answer", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_to_number: string | null;
+          out_outbound_id: string | null;
+          out_outcome: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "authorized":
+          if (!row.out_to_number || !row.out_outbound_id) break;
+          return { status: "authorized", to: row.out_to_number, outboundId: row.out_outbound_id };
+        case "resumed":
+          if (!row.out_outbound_id || !isOutboundOutcome(row.out_outcome)) break;
+          return { status: "resumed", outboundId: row.out_outbound_id, outcome: row.out_outcome };
+        case "settled":
+        case "wrong_client":
+        case "no_number":
+        case "not_client_number":
+        case "texting_off":
+        case "opted_out":
+          return { status: row.out_status };
+      }
+      throw new SafeOperationError("authorize held answer");
+    },
+
+    async answerHeldConversation({ claim, heldConversationId, body, outboundId, at }) {
+      const { data, error } = await supabase.rpc("desk_answer_held_conversation", {
+        p_provider_message_id: claim.providerMessageId,
+        p_reply_text: claim.body,
+        p_received_at: claim.receivedAt,
+        p_held_conversation_id: heldConversationId,
+        p_body: body,
+        p_outbound_id: outboundId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("answer held conversation", error);
+      return data === true;
+    },
+
+    async getHeldConversation(id) {
+      const { data, error } = await supabase
+        .from("held_conversations")
+        .select(HELD_CONVERSATION_COLUMNS)
+        .eq("id", id)
+        .maybeSingle();
+      if (error) throw safeOperationError("getHeldConversation", error);
+      return data ? toHeldConversation(data as Record<string, unknown>) : null;
+    },
+
+    async findHeldConversationByNumber(number) {
+      const { data, error } = await supabase
+        .from("held_conversations")
+        .select(HELD_CONVERSATION_COLUMNS)
+        .eq("number", number)
+        .maybeSingle();
+      if (error) throw safeOperationError("findHeldConversationByNumber", error);
+      return data ? toHeldConversation(data as Record<string, unknown>) : null;
+    },
+
     async findRelayReply(providerMessageId) {
       const { data, error } = await supabase
         .from("relay_replies")
@@ -679,7 +762,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("discardRelayAlert", error);
     },
 
-    async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
+    async findLatestRelayAlert({ since, ticketId, heldConversationId }): Promise<RelayAlert | null> {
       // Alerts Twilio accepted (a provider SID) or still pending (outcome
       // never recorded) can be answered; one known not to have gone can't.
       let query = supabase
@@ -690,6 +773,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .or("provider_message_id.not.is.null,pending.is.true")
         .gte("sent_at", since);
       if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
+      if (heldConversationId !== undefined) query = query.eq("held_conversation_id", heldConversationId);
       const { data, error } = await query
         .order("sent_at", { ascending: false })
         .order("created_at", { ascending: false })

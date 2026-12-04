@@ -21,6 +21,7 @@ import type {
   TextContact,
   ClientTextConfirmation,
   FollowUpTriage,
+  HeldAnswerAuthorization,
   HeldConversation,
   NotionTaskCreateClaim,
   RelayAlert,
@@ -30,12 +31,16 @@ import type {
   UnmatchedText,
   UnmatchedTextOutcome,
 } from "@/lib/ticketDesk/ports";
+import type { HeldAnswerRefusal } from "@/lib/ticketDesk/rules";
 import {
   carrierKeyword,
   type CarrierKeyword,
   formatHeldAlert,
+  formatHeldAnswerNotSentNotice,
+  formatHeldAnswerUncertainNotice,
   formatRelayAlert,
   formatUnmatchedAlert,
+  heldLabel,
   isIgnoreReply,
   messagesClient,
   newTicketAlertText,
@@ -273,6 +278,12 @@ export type RelayReplyResult =
     }
   /** IGNORE answering an "[unknown]" alert: the Unmatched text is dismissed. */
   | { status: "ignored"; unmatchedTextId: string }
+  /**
+   * Kyle's words were texted to a held conversation's client (a plain
+   * reply to its alert, or `#H7 …`): no Ticket, the conversation is
+   * answered. `uncertain` when the send's outcome is unknown (Kyle was told).
+   */
+  | { status: "answered"; conversation: HeldConversation; uncertain: boolean }
   | { status: "rejected"; reason: RelayReplyRejection }
   /** STOP, START or HELP from Kyle's phone: handled as a keyword, never relayed. */
   | { status: "carrier_keyword"; keyword: CarrierKeyword }
@@ -296,6 +307,8 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
     "Not sent: your latest alert may not have gone through, so this reply could answer the wrong ticket. Start it with the ticket number, like #12.",
   held_not_supported:
     "Not sent: held texts can't be settled by text yet, so nothing went to the client and no ticket was made.",
+  unknown_held: "Not sent: there's no held text with that H number.",
+  held_not_sendable: "Not sent: I couldn't text your answer, so nothing went to the client. It's still waiting.",
 };
 
 /**
@@ -1267,6 +1280,8 @@ export function createTicketDesk(ports: DeskPorts) {
         heldConversationId?: string;
         /** Its log row is already written (an IGNORE's transaction). */
         logged?: boolean;
+        /** Texted to Kyle instead of the reason's standard notice. */
+        notice?: string;
       }
     | { status: "duplicate" }
     | Exclude<
@@ -1383,15 +1398,140 @@ export function createTicketDesk(ports: DeskPorts) {
     };
   }
 
+  /**
+   * Text Kyle's answer to a held conversation's client (a plain reply to
+   * its alert, or `#H7 …`; also for answering again once it is answered).
+   * No Ticket is made and there is no email fallback. The send is guarded
+   * like a Ticket text: `authorizeHeldAnswer` (the number that last texted
+   * in the conversation is still the client's, texting on, not opted out),
+   * then `confirmClientText` right before the gateway call. Only once the
+   * send is confirmed, or its outcome is unknown, is the answer recorded
+   * with the reply's log row (`answerHeldConversation`), marking the
+   * conversation answered. Otherwise nothing is sent, the conversation
+   * stays as it was, and the reply is rejected (`held_not_sendable`) with a
+   * notice naming the client, the reason and `#ok H7`. An unknown outcome
+   * is never resent: it counts as answered and Kyle is told to check. The
+   * authorization is keyed by the reply's MessageSid, so a retry after an
+   * earlier attempt died picks up where it stopped instead of sending again.
+   */
+  async function answerHeldConversation(
+    conversation: HeldConversation,
+    body: string,
+    claim: RelayReplyClaim,
+  ): Promise<RoutedReply> {
+    const heldConversationId = conversation.id;
+    if (!body) return { status: "rejected", reason: "empty", ticketId: null, heldConversationId };
+    const notSent = (refusal: HeldAnswerRefusal): RoutedReply => ({
+      status: "rejected",
+      reason: "held_not_sendable",
+      ticketId: null,
+      heldConversationId,
+      notice: formatHeldAnswerNotSentNotice(conversation, refusal),
+    });
+
+    const authorization: HeldAnswerAuthorization = await store.authorizeHeldAnswer({
+      heldConversationId,
+      organizationId: conversation.organizationId,
+      providerMessageId: claim.providerMessageId,
+      at: nowIso(),
+    });
+    let outboundId: string;
+    let uncertain = false;
+    switch (authorization.status) {
+      case "authorized":
+        outboundId = authorization.outboundId;
+        break;
+      case "resumed":
+        outboundId = authorization.outboundId;
+        if (authorization.outcome === "revoked" || authorization.outcome === "not_sent") {
+          return notSent("not_sent");
+        }
+        break;
+      case "settled":
+        // Approved or ignored since routing read it (#180 settles those).
+        return { status: "rejected", reason: "held_not_supported", ticketId: null, heldConversationId };
+      case "opted_out":
+      case "texting_off":
+        return notSent(authorization.status);
+      default:
+        return notSent("number_changed");
+    }
+
+    const resumedOutcome = authorization.status === "resumed" ? authorization.outcome : "authorized";
+    if (resumedOutcome === "sending") {
+      // An earlier attempt died mid-send: it may have arrived.
+      uncertain = true;
+    } else if (resumedOutcome === "authorized") {
+      const confirmation = await store.confirmClientText({
+        outboundId,
+        organizationId: conversation.organizationId,
+      });
+      if (confirmation.status !== "confirmed") {
+        return notSent(
+          confirmation.status === "opted_out" || confirmation.status === "texting_off"
+            ? confirmation.status
+            : "number_changed",
+        );
+      }
+      let providerMessageId: string | null = null;
+      try {
+        // The raw gateway: the re-check above checked the opt-out and
+        // texting switch under the number's lock.
+        ({ providerMessageId } = await ports.sms.send({ to: confirmation.to, body }));
+      } catch (error) {
+        if (providerOutcomeUncertain(error)) {
+          // It may be on the client's phone: the row stays `sending`, and
+          // it is never sent again.
+          logFailure(`answer to ${heldLabel(conversation.number)} outcome unknown`)(error);
+          uncertain = true;
+        } else {
+          logFailure(`answer to ${heldLabel(conversation.number)} refused`)(error);
+        }
+      }
+      if (!uncertain) {
+        await store
+          .recordClientTextResult(outboundId, providerMessageId)
+          .catch(logFailure("client text result record failed"));
+        if (!providerMessageId) return notSent("not_sent");
+      }
+    }
+
+    const recorded = await store.answerHeldConversation({
+      claim,
+      heldConversationId,
+      body,
+      outboundId,
+      at: nowIso(),
+    });
+    if (!recorded) return { status: "duplicate" };
+    if (uncertain) await noticeToKyle(formatHeldAnswerUncertainNotice(conversation));
+    // No read after the commit: a failed read would turn this into an error
+    // after the answer went out.
+    return { status: "answered", conversation: { ...conversation, state: "answered" }, uncertain };
+  }
+
   /** Route one of Kyle's texts to a Ticket and deliver it (ADR-0002). */
   async function routeRelayReply(claim: RelayReplyClaim): Promise<RoutedReply> {
     const text = claim.body;
     const route = parseRelayReply(text);
     const since = new Date(clock.now().getTime() - RELAY_REPLY_WINDOW_MS).toISOString();
 
-    // Settling a held conversation by text (#ok, #H7) isn't built yet:
-    // reject rather than guess (spec #176, tickets 2–4).
-    if (route.kind === "approve" || route.kind === "held") {
+    // `#H7 …` names its held conversation, so it skips the pending-alert
+    // guard, but needs an alert about that conversation in the window.
+    if (route.kind === "held") {
+      const conversation = await store.findHeldConversationByNumber(route.heldNumber);
+      if (!conversation) return { status: "rejected", reason: "unknown_held", ticketId: null };
+      const heldConversationId = conversation.id;
+      const alert = await store.findLatestRelayAlert({ since, heldConversationId });
+      if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null, heldConversationId };
+      if (!route.ignore && conversation.state === "held") {
+        return answerHeldConversation(conversation, route.body, claim);
+      }
+      // IGNORE and settled conversations: spec #176, ticket 4.
+      return { status: "rejected", reason: "held_not_supported", ticketId: null, heldConversationId };
+    }
+    // Approving by text (#ok): spec #176, ticket 2.
+    if (route.kind === "approve") {
       return { status: "rejected", reason: "held_not_supported", ticketId: null };
     }
 
@@ -1411,14 +1551,17 @@ export function createTicketDesk(ports: DeskPorts) {
       const alert = await store.findLatestRelayAlert({ since });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
       if (alert.heldConversationId) {
-        // A held text has no Ticket: nothing to split, and replies can't
-        // settle it by text yet.
-        return {
-          status: "rejected",
-          reason: route.kind === "new" ? "nothing_to_split" : "held_not_supported",
-          ticketId: null,
-          heldConversationId: alert.heldConversationId,
-        };
+        const heldConversationId = alert.heldConversationId;
+        // A held text has no Ticket: nothing to split.
+        if (route.kind === "new") {
+          return { status: "rejected", reason: "nothing_to_split", ticketId: null, heldConversationId };
+        }
+        const conversation = await store.getHeldConversation(heldConversationId);
+        if (conversation?.state === "held" && !isIgnoreReply(route.body)) {
+          return answerHeldConversation(conversation, route.body, claim);
+        }
+        // IGNORE and settled conversations: spec #176, ticket 4.
+        return { status: "rejected", reason: "held_not_supported", ticketId: null, heldConversationId };
       }
       let ticketId = alert.ticketId;
       if (ticketId === null) {
@@ -1685,7 +1828,7 @@ export function createTicketDesk(ports: DeskPorts) {
           }));
         if (!recorded) return { status: "duplicate" };
         console.warn(`[ticket-desk] Relay reply rejected: ${routed.reason}`);
-        await noticeToKyle(relayRejectionNotices[routed.reason]);
+        await noticeToKyle(routed.notice ?? relayRejectionNotices[routed.reason]);
         return { status: "rejected", reason: routed.reason };
       }
 

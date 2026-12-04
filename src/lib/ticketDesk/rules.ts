@@ -212,6 +212,39 @@ export function formatHeldAlert(
   return `[held ${heldLabel(conversation.number)} ${conversation.organizationName}] ${relayExcerpt(text)}\n#ok to make a ticket, IGNORE to dismiss, or reply to answer`;
 }
 
+/** Why Kyle's answer to a held text couldn't be texted to the client. */
+export type HeldAnswerRefusal = "opted_out" | "texting_off" | "number_changed" | "not_sent";
+
+const heldAnswerRefusalPhrases: Record<HeldAnswerRefusal, string> = {
+  opted_out: "they texted STOP",
+  texting_off: "texting is off for their number",
+  number_changed: "their number was removed or moved to another client",
+  not_sent: "the text didn't go through",
+};
+
+/**
+ * Texted to Kyle (a notice, not an alert) when his answer to a held text
+ * wasn't sent: it names the client, why, and how to approve instead.
+ */
+export function formatHeldAnswerNotSentNotice(
+  conversation: { number: number; organizationName: string },
+  reason: HeldAnswerRefusal,
+): string {
+  const label = heldLabel(conversation.number);
+  return `Not sent: I couldn't text your answer to ${conversation.organizationName} because ${heldAnswerRefusalPhrases[reason]}. ${label} is still waiting. Reply #ok ${label} to make it a ticket.`;
+}
+
+/**
+ * Texted to Kyle when his answer's send timed out or its outcome is
+ * otherwise unknown: it may have arrived, so it is never sent again.
+ */
+export function formatHeldAnswerUncertainNotice(conversation: {
+  number: number;
+  organizationName: string;
+}): string {
+  return `Check ${heldLabel(conversation.number)}: your answer to ${conversation.organizationName} may not have arrived. I won't send it again, so text them yourself if they don't reply.`;
+}
+
 /** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */
 export function isIgnoreReply(text: string): boolean {
   return /^ignore[.!]?$/i.test(text.trim());

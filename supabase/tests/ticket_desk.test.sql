@@ -1942,5 +1942,200 @@ begin
 end $$;
 select dblink_disconnect('racer6') \g /dev/null
 
+-- 27. Answering a held text by SMS (#179). The answer is authorized like a
+--     Ticket text, for the number that last texted in the conversation, and
+--     keyed by Kyle's reply so a retry never sends twice; the answer, its
+--     log row and the state commit together.
+reset role;
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c007', 'Vandelay', 'vandelay');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c007', 'Peter', '+14785550701'),
+  ('00000000-0000-0000-0000-00000000c007', 'Milton', '+14785550702');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
+  v_conversation uuid;
+  r record;
+  v_outbound uuid;
+  v_answered_at timestamptz;
+begin
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SManswer1', '+14785550701', '2026-12-03 09:00Z', v_org, 'open Saturday?', '2026-11-30 09:00Z');
+  perform public.desk_hold_client_text(
+    'SManswer2', '+14785550702', '2026-12-03 09:05Z', v_org, 'and Sunday?', '2026-11-30 09:05Z');
+
+  -- The wrong client, or an unknown conversation, is refused.
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, '00000000-0000-0000-0000-00000000c005', 'SMkans0', '2026-12-03 10:00Z');
+  assert r.out_status = 'wrong_client', 'answer auth: another client is refused, got ' || r.out_status;
+  select * into r from public.desk_authorize_held_answer(
+    gen_random_uuid(), v_org, 'SMkans0', '2026-12-03 10:00Z');
+  assert r.out_status = 'wrong_client', 'answer auth: an unknown conversation is refused';
+
+  -- Authorized for the number that texted last.
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans1', '2026-12-03 10:00Z');
+  assert r.out_status = 'authorized', 'answer auth: authorized, got ' || r.out_status;
+  assert r.out_to_number = '+14785550702', 'answer auth: to the number that texted last';
+  v_outbound := r.out_outbound_id;
+  assert (select kind from public.outbound_client_texts where id = v_outbound) = 'answer',
+    'answer auth: recorded as an answer';
+  assert (select held_conversation_id from public.outbound_client_texts where id = v_outbound) = v_conversation,
+    'answer auth: linked to its conversation';
+
+  -- The same reply again: the earlier send, nothing new.
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans1', '2026-12-03 10:00Z');
+  assert r.out_status = 'resumed' and r.out_outbound_id = v_outbound and r.out_outcome = 'authorized',
+    'answer auth: a retry resumes the earlier send';
+  assert (select count(*) from public.outbound_client_texts where relay_provider_message_id = 'SMkans1') = 1,
+    'answer auth: one send per reply';
+
+  -- The re-check right before the send works on an answer.
+  select * into r from public.desk_confirm_client_text(v_outbound, '00000000-0000-0000-0000-00000000c005');
+  assert r.out_status = 'wrong_client', 'answer confirm: another client is refused';
+  select * into r from public.desk_confirm_client_text(v_outbound, v_org);
+  assert r.out_status = 'confirmed' and r.out_to_number = '+14785550702', 'answer confirm: confirmed';
+  assert (select outcome from public.outbound_client_texts where id = v_outbound) = 'sending',
+    'answer confirm: the reservation';
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans1', '2026-12-03 10:01Z');
+  assert r.out_status = 'resumed' and r.out_outcome = 'sending', 'answer auth: a retry sees it was being sent';
+
+  -- The answer, its log row and the state, in one call.
+  assert public.desk_answer_held_conversation(
+    'SMkans1', '#H1 Yes, 9 to 1.', '2026-12-03 10:01Z', v_conversation, 'Yes, 9 to 1.', v_outbound,
+    '2026-12-03 10:01Z'), 'answer: recorded';
+  assert (select state from public.held_conversations where id = v_conversation) = 'answered',
+    'answer: the conversation is answered';
+  assert (select outcome from public.relay_replies where provider_message_id = 'SMkans1') = 'answered',
+    'answer: the reply is logged answered';
+  assert (select held_conversation_id from public.relay_replies where provider_message_id = 'SMkans1') = v_conversation,
+    'answer: the log row names the conversation';
+  assert (select body from public.held_answers where held_conversation_id = v_conversation) = 'Yes, 9 to 1.',
+    'answer: the answer is kept with the conversation';
+  assert (select outbound_client_text_id from public.held_answers where held_conversation_id = v_conversation) = v_outbound,
+    'answer: linked to its send';
+
+  -- A retried MessageSid writes nothing.
+  assert not public.desk_answer_held_conversation(
+    'SMkans1', '#H1 Yes, 9 to 1.', '2026-12-03 10:01Z', v_conversation, 'Yes, 9 to 1.', v_outbound,
+    '2026-12-03 10:01Z'), 'answer: a retry is a duplicate';
+  assert (select count(*) from public.held_answers where held_conversation_id = v_conversation) = 1,
+    'answer: one answer per reply';
+
+  -- An answered conversation can be answered again; it keeps its first time.
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans3', '2026-12-03 11:00Z');
+  assert r.out_status = 'authorized', 'answer auth: an answered conversation can be answered again';
+  assert public.desk_answer_held_conversation(
+    'SMkans3', 'And closed Sundays.', '2026-12-03 11:00Z', v_conversation, 'And closed Sundays.',
+    r.out_outbound_id, '2026-12-03 11:00Z'), 'answer: a second answer';
+  select answered_at into v_answered_at from public.held_conversations where id = v_conversation;
+  assert v_answered_at = '2026-12-03 10:01Z', 'answer: answered_at keeps the first answer';
+  assert (select count(*) from public.held_answers where held_conversation_id = v_conversation) = 2,
+    'answer: both answers are kept';
+end $$;
+reset role;
+
+-- Not sendable: texting off, opted out, removed; and a settled conversation.
+update public.contact_phone_numbers set texting_enabled = false where phone_e164 = '+14785550702';
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
+  v_conversation uuid := (select id from public.held_conversations
+                          where organization_id = '00000000-0000-0000-0000-00000000c007');
+  r record;
+begin
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans4', '2026-12-03 12:00Z');
+  assert r.out_status = 'texting_off', 'answer auth: texting off, got ' || r.out_status;
+  assert not exists (select 1 from public.outbound_client_texts where relay_provider_message_id = 'SMkans4'),
+    'answer auth: nothing recorded when refused';
+end $$;
+reset role;
+update public.contact_phone_numbers set texting_enabled = true where phone_e164 = '+14785550702';
+insert into public.sms_consents (phone_e164, consent, method, keyword, occurred_at)
+values ('+14785550702', false, 'sms_keyword', 'STOP', '2026-12-03 12:00Z');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
+  v_conversation uuid := (select id from public.held_conversations
+                          where organization_id = '00000000-0000-0000-0000-00000000c007');
+  r record;
+begin
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans5', '2026-12-03 12:01Z');
+  assert r.out_status = 'opted_out', 'answer auth: opted out, got ' || r.out_status;
+end $$;
+reset role;
+delete from public.contact_phone_numbers where phone_e164 = '+14785550702';
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
+  v_conversation uuid := (select id from public.held_conversations
+                          where organization_id = '00000000-0000-0000-0000-00000000c007');
+  r record;
+begin
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans6', '2026-12-03 12:02Z');
+  assert r.out_status = 'not_client_number', 'answer auth: a removed number, got ' || r.out_status;
+end $$;
+reset role;
+update public.held_conversations set state = 'ignored', ignored_at = '2026-12-03 13:00Z'
+where organization_id = '00000000-0000-0000-0000-00000000c007';
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
+  v_conversation uuid := (select id from public.held_conversations
+                          where organization_id = '00000000-0000-0000-0000-00000000c007');
+  r record;
+begin
+  select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkans7', '2026-12-03 13:01Z');
+  assert r.out_status = 'settled', 'answer auth: an ignored conversation is settled, got ' || r.out_status;
+  -- An answer send always names its conversation and Kyle's reply.
+  begin
+    insert into public.outbound_client_texts (organization_id, to_number, kind, authorized_at, held_conversation_id)
+    values (v_org, '+14785550701', 'answer', now(), v_conversation);
+    assert false, 'outbound: an answer without its reply must be refused';
+  exception when check_violation then null;
+  end;
+end $$;
+reset role;
+
+-- 27b. Held answers are admin-only; the functions are service-role only.
+set role authenticated;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000a1","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000a1';
+do $$
+begin
+  assert (select count(*) from public.held_answers) = 2, 'held answers RLS: an admin reads them';
+end $$;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000b1","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000b1';
+do $$
+begin
+  assert (select count(*) from public.held_answers) = 0, 'held answers RLS: a client reads none';
+end $$;
+reset role;
+do $$
+begin
+  assert not has_table_privilege('authenticated', 'public.held_answers', 'insert'),
+    'authenticated cannot insert held answers';
+  assert not has_table_privilege('anon', 'public.held_answers', 'select'), 'anon cannot read held answers';
+  assert not has_function_privilege('authenticated',
+    'public.desk_authorize_held_answer(uuid, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot authorize answers';
+  assert not has_function_privilege('anon',
+    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz)', 'execute'),
+    'anon cannot record answers';
+  assert not has_function_privilege('authenticated',
+    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz)', 'execute'),
+    'authenticated cannot record answers';
+  assert has_function_privilege('service_role',
+    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz)', 'execute'),
+    'service_role records answers';
+end $$;
+
 \o
 select 'ticket_desk database tests passed';

@@ -310,7 +310,7 @@ describe("ticket desk: two texts arriving together", () => {
   });
 });
 
-describe("ticket desk: Relay replies about held texts, before Kyle can settle them by text", () => {
+describe("ticket desk: Relay replies about held texts not yet settled by text (#ok, IGNORE)", () => {
   let replySid = 0;
   function kyleText(body: string) {
     replySid += 1;
@@ -325,7 +325,7 @@ describe("ticket desk: Relay replies about held texts, before Kyle can settle th
     return { ...world, conversation: held.conversation };
   }
 
-  for (const reply of ["#ok", "#OK yes, on it tomorrow", "#ok H{n}", "#H{n} we're open till 5", "#H{n} IGNORE", "sounds good", "IGNORE"]) {
+  for (const reply of ["#ok", "#OK yes, on it tomorrow", "#ok H{n}", "#H{n} IGNORE", "IGNORE"]) {
     it(`rejects "${reply}" with a clear reason and changes nothing`, async () => {
       const world = await heldWorld();
       const body = reply.replace("{n}", String(world.conversation.number));
@@ -356,7 +356,7 @@ describe("ticket desk: Relay replies about held texts, before Kyle can settle th
   it("links a rejected reply to the held conversation its alert was about", async () => {
     const world = await heldWorld();
 
-    await world.desk.receiveRelayReply(kyleText("sounds good"));
+    await world.desk.receiveRelayReply(kyleText("IGNORE"));
 
     expect(world.store.relayReplies[0]).toMatchObject({ heldConversationId: world.conversation.id });
   });
