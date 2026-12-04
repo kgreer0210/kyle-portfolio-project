@@ -46,6 +46,39 @@ function convert(world: ReturnType<typeof setup>, overrides: { title?: string | 
 }
 
 describe("ticket desk: Convert to Ticket", () => {
+  it("orders an assigned Unmatched text by when it was received, for the reply and the opener", async () => {
+    const world = setup();
+    const { desk, store, sms, clock } = world;
+    const strangerPhone = "+14785550999";
+    clock.set("2026-12-02T10:00:00.000Z");
+    const unknown = await desk.receiveClientText(text("this is Bob from Acme, the form is down", strangerPhone));
+    if (unknown.status !== "unmatched") throw new Error(unknown.status);
+    clock.set("2026-12-02T11:00:00.000Z");
+    await desk.receiveClientText(text("any news?"));
+    clock.set("2026-12-02T11:30:00.000Z");
+    await desk.assignUnmatchedText({
+      unmatchedTextId: unknown.unmatchedText.id,
+      organization: { id: "org-1", name: "Acme" },
+      contactName: "Bob",
+    });
+
+    // The reply goes to whoever texted last: Jane, at 11:00.
+    const replied = await desk.replyInConversation({
+      organizationId: "org-1",
+      author: kyle,
+      body: "On it",
+      requestId: "00000000-0000-4000-8000-0000000000aa",
+    });
+    expect(replied).toMatchObject({ status: "sent", to: janePhone });
+    expect(clientTexts(sms.sent).at(-1)?.to).toBe(janePhone);
+
+    // The Ticket opens with the group's first text: Bob's, at 10:00.
+    const result = await convert(world);
+    if (result.status !== "converted") throw new Error(result.status);
+    expect(result.ticket.description).toBe("this is Bob from Acme, the form is down");
+    expect(store.messagesFor(result.ticket.id).map((message) => message.body)).toEqual(["any news?"]);
+  });
+
   it("opens one Text Ticket holding every text in the group, then triages it and makes its Notion task", async () => {
     const world = setup();
     const { desk, store, sms, notion, mailer } = world;

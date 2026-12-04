@@ -261,7 +261,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       retryOfId: null,
       ...input,
     };
-    conversationMessages.push(message);
+    // Kept in received order (the database's `order by created_at, id`): an
+    // assigned Unmatched text keeps its received time, so it can land
+    // before texts saved earlier.
+    const after = conversationMessages.findLastIndex((entry) => entry.createdAt <= message.createdAt);
+    conversationMessages.splice(after + 1, 0, message);
     return message;
   }
 
