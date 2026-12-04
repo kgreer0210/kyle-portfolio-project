@@ -1,9 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WELCOME_TEXT } from "@/lib/ticketDesk/desk";
 import { createTestDesk, testKylePhone, triageResult } from "@/lib/ticketDesk/testing";
 
 const janePhone = "+14785550101";
-const strangerPhone = "+14785550999";
 const acme = { id: "org-1", name: "Acme", billingType: "monthly_plan" as const };
 
 function setup() {
@@ -109,49 +107,6 @@ describe("ticket desk: a `#new` whose request fails after the commit", () => {
     // The dead request's follow-up, if it ever ran, sends nothing again.
     await first.followUp();
     expect(splitAlerts(world)).toHaveLength(1);
-  });
-});
-
-describe("ticket desk: an Unmatched assignment whose request fails after the commit", () => {
-  it("is finished by assigning again: triage, the Notion task and the welcome text, each once", async () => {
-    const world = setup();
-    const recorded = await clientText(world, "hi, this is Bob, the site is down", "SMbob", strangerPhone);
-    if (recorded.status !== "unmatched") throw new Error(recorded.status);
-    vi.spyOn(console, "error").mockImplementation(() => {});
-
-    world.store.loseNextCommitResponse = true;
-    await expect(
-      world.desk.assignUnmatchedText({ unmatchedTextId: recorded.unmatchedText.id, organization: acme, contactName: "Bob" }),
-    ).rejects.toThrow();
-    const ticket = [...world.store.tickets.values()].at(-1)!;
-    expect(world.notion.taskFor(ticket.id)).toBeNull();
-    expect(textsTo(world, strangerPhone, WELCOME_TEXT)).toHaveLength(0);
-
-    // Kyle clicks Assign again: it was assigned, and the follow-up resumes.
-    const again = await world.desk.assignUnmatchedText({
-      unmatchedTextId: recorded.unmatchedText.id,
-      organization: acme,
-      contactName: "Bob",
-    });
-    expect(again).toMatchObject({ status: "already_resolved", outcome: "assigned" });
-    if (again.status !== "already_resolved" || !again.followUp) throw new Error("expected a resumed follow-up");
-    await again.followUp();
-
-    expect(world.store.tickets.get(ticket.id)?.aiTriagedAt).not.toBeNull();
-    expect(world.notion.taskFor(ticket.id)).not.toBeNull();
-    expect(textsTo(world, strangerPhone, WELCOME_TEXT)).toHaveLength(1);
-
-    // Nothing is sent or created twice on a further retry.
-    world.store.expireFollowUpClaims();
-    const third = await world.desk.assignUnmatchedText({
-      unmatchedTextId: recorded.unmatchedText.id,
-      organization: acme,
-      contactName: "Bob",
-    });
-    expect(third).toEqual({ status: "already_resolved", outcome: "assigned" });
-    expect(textsTo(world, strangerPhone, WELCOME_TEXT)).toHaveLength(1);
-    expect(world.notion.tasks.size).toBe(1);
-    expect(world.triage.requests).toHaveLength(1);
   });
 });
 
@@ -321,34 +276,6 @@ describe("ticket desk: a follow-up send is marked only after it succeeded", () =
     expect(splitAlerts(world)).toHaveLength(1);
     expect(world.mailer.sentOf("reply")).toHaveLength(1);
     expect(world.store.followUps.get(first.ticket.id)).toMatchObject({ kyleAlerted: true, done: true });
-  });
-
-  it("keeps an assignment's follow-up open when the welcome text fails, and welcomes once on resume", async () => {
-    const world = setup();
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.spyOn(console, "info").mockImplementation(() => {});
-    const unmatched = await world.desk.receiveClientText({
-      from: strangerPhone,
-      body: "Hi, it's Sam at Acme",
-      providerMessageId: "SMstranger-w",
-      mediaCount: 0,
-    });
-    if (unmatched.status !== "unmatched") throw new Error(unmatched.status);
-    world.sms.failing = true;
-    const assigned = await world.desk.assignUnmatchedText({
-      unmatchedTextId: unmatched.unmatchedText.id,
-      organization: acme,
-      contactName: "Sam",
-    });
-    if (assigned.status !== "assigned") throw new Error(assigned.status);
-    await assigned.followUp();
-    expect(world.store.followUps.get(assigned.ticket.id)?.done).toBe(false);
-
-    world.sms.failing = false;
-    world.store.expireFollowUpClaims();
-    await world.desk.resumeUnfinishedFollowUps();
-    expect(textsTo(world, strangerPhone, WELCOME_TEXT)).toHaveLength(1);
-    expect(world.store.followUps.get(assigned.ticket.id)?.done).toBe(true);
   });
 
   it("saves triage's flags before marking the Ticket triaged, so a failed save never loses them", async () => {

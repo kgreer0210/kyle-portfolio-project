@@ -325,15 +325,21 @@ export interface AssignUnmatchedTextInput {
 export type AssignUnmatchedTextResult =
   | {
       status: "assigned";
-      ticket: DeskTicket;
-      /** Triage, the Notion task and the welcome text; run it after the response. */
+      /** The client whose conversation now holds the texts as Pending texts. */
+      organizationId: string;
+      /** How many held texts moved. */
+      moved: number;
+      /** The welcome text, if the number was newly saved; run it after the response. */
       followUp: () => Promise<void>;
     }
   | { status: "not_found" }
   | {
       status: "already_resolved";
       outcome: Exclude<UnmatchedTextOutcome, "pending">;
-      /** Resumes an earlier assignment's unfinished follow-up; run it after the response. */
+      /**
+       * Resumes what an earlier assignment still owes (its welcome text, or
+       * an older Ticket-opening assignment's follow-up); run it after the response.
+       */
       followUp?: () => Promise<void>;
     }
   /** The number is saved to another client already. */
@@ -1503,16 +1509,43 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * An Unmatched text that is no longer pending. If it was assigned and
-   * that assignment's follow-up is unfinished (its request died after the
-   * commit), the result carries a follow-up that resumes it.
+   * The welcome text an assignment owes its number, after the response.
+   * Sent once per number (`welcomeContactNumber` claims it), so running it
+   * again after a lost response or a repeat sends nothing twice. Never throws.
+   */
+  function welcomeAfterAssignment(phoneE164: string) {
+    return async () => {
+      try {
+        const welcome = await desk.welcomeContactNumber(phoneE164);
+        if (welcome.status === "not_sent" && welcome.failed) {
+          console.error("[ticket-desk] welcome text after an assignment failed; assign again to retry");
+        }
+      } catch (error) {
+        logFailure("welcome text failed")(error);
+      }
+    };
+  }
+
+  /**
+   * An Unmatched text that is no longer pending. If it was assigned, the
+   * result carries what that assignment may still owe: the welcome text
+   * (its request may have died after the commit), while the number is
+   * still saved to that client; or, for an assignment from before the
+   * Inbox that opened a Ticket, its unfinished follow-up.
    */
   async function resolvedAlready(
     unmatched: UnmatchedText,
   ): Promise<Extract<AssignUnmatchedTextResult, { status: "already_resolved" }>> {
     const outcome = unmatched.outcome as Exclude<UnmatchedTextOutcome, "pending">;
-    const followUp =
-      outcome === "assigned" && unmatched.ticketId ? await resumeFollowUp(unmatched.ticketId) : null;
+    let followUp: (() => Promise<void>) | null = null;
+    if (outcome === "assigned" && unmatched.ticketId) {
+      followUp = await resumeFollowUp(unmatched.ticketId);
+    } else if (outcome === "assigned" && unmatched.organizationId) {
+      const contact = await store.findContactByPhone(unmatched.fromNumber);
+      if (contact?.organizationId === unmatched.organizationId) {
+        followUp = welcomeAfterAssignment(unmatched.fromNumber);
+      }
+    }
     return followUp ? { status: "already_resolved", outcome, followUp } : { status: "already_resolved", outcome };
   }
 
@@ -1732,49 +1765,36 @@ export function createTicketDesk(ports: DeskPorts) {
 
     /**
      * Kyle assigned an Unmatched text to a client: the number is saved to a
-     * contact (so the next text matches automatically) and a Text Ticket
-     * opens from it. Other pending texts from the same number join that
-     * Ticket. No acknowledgement or Relay alert: Kyle acted himself.
+     * contact (so the next text matches automatically) and every held text
+     * from it moves into the client's conversation as a Pending text. No
+     * Ticket, triage or Notion task until Kyle converts, and no alert: Kyle
+     * acted himself. A newly saved number gets the welcome text after the
+     * response.
      */
     async assignUnmatchedText(input: AssignUnmatchedTextInput): Promise<AssignUnmatchedTextResult> {
       const unmatched = await store.getUnmatchedText(input.unmatchedTextId);
       if (!unmatched) return { status: "not_found" };
       if (unmatched.outcome !== "pending") return resolvedAlready(unmatched);
 
-      // Every pending text from the number joins; the oldest opens the Ticket.
-      const pending = await store.listPendingUnmatchedTexts(unmatched.fromNumber);
-      const titles: Record<string, string> = {};
-      for (const text of [unmatched, ...pending]) titles[text.id] = textTicketTitle(text.body);
-
-      // One transaction: the number, the Ticket, the texts and their links.
+      // One transaction: the number, the moved texts and their links.
       const assigned = await store.assignUnmatchedTexts({
         unmatchedTextId: unmatched.id,
         organizationId: input.organization.id,
         contactName: input.contactName,
-        titles,
         at: nowIso(),
       });
       if (assigned.status === "already_resolved") {
-        // Assigned by someone else a moment ago: resume its follow-up if owed.
+        // Assigned by someone else a moment ago: resume what it owes.
         const current = await store.getUnmatchedText(unmatched.id);
-        return current && current.outcome !== "pending"
-          ? resolvedAlready(current)
-          : assigned;
+        return current && current.outcome !== "pending" ? resolvedAlready(current) : assigned;
       }
       if (assigned.status !== "assigned") return assigned;
 
-      // The assignment returns its new Ticket: no read after the commit. Its
-      // follow-up (triage, the Notion task, the welcome text if the number
-      // was newly saved) is claimed here; if this request dies before
-      // finishing it, assigning again resumes it.
-      const { ticket } = assigned;
-      const followUp = await store.claimTicketFollowUp(ticket.id);
       return {
         status: "assigned",
-        ticket,
-        followUp: followUp
-          ? () => finishFollowUp(ticket, followUp, input.organization.billingType)
-          : async () => {},
+        organizationId: input.organization.id,
+        moved: assigned.moved,
+        followUp: assigned.savedContact ? welcomeAfterAssignment(unmatched.fromNumber) : async () => {},
       };
     },
 

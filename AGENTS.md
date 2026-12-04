@@ -524,15 +524,22 @@ to the sender.
   in `relay_alerts` with `unmatched_text_id` instead of `ticket_id`.
 - Kyle assigns it to a client from `/admin/tickets/unmatched`
   (`POST /api/admin/unmatched-texts/[id]/assign`, with the contact name).
-  One transaction (`desk_assign_unmatched_texts`) saves the number to
-  `contact_phone_numbers` (refused if another client has it), opens a Text
-  Ticket from the oldest pending text from that number (the rest join it),
-  and links the inbound texts so replies go back by SMS; a failure leaves
-  nothing, and a repeat finds it already assigned. Assignments are
+  One transaction (`desk_assign_unmatched_texts_to_conversation`) saves the
+  number to `contact_phone_numbers` (refused if another client has it) and
+  moves every pending Unmatched text from that number, oldest first, into
+  the client's text conversation as Pending texts (in the client's current
+  pending group, under the client's intake lock) with their inbound texts
+  linked; a failure leaves nothing, and a repeat finds it already assigned.
+  No Ticket, triage or Notion task until Kyle converts them. Assignments are
   serialized per sender number (an advisory lock taken before any row
-  lock), so two assignments of texts from one number can't deadlock. After the response the
-  desk runs triage, the Notion task and the welcome text. No acknowledgement or Relay alert: Kyle acted himself. The
-  next text from that number matches the client automatically.
+  lock), so two assignments of texts from one number can't deadlock. After
+  the response the desk sends the welcome text if the number was newly
+  saved (once per number); assigning again re-sends one that failed. No
+  alert: Kyle acted himself. The page then shows the result with a link to
+  the client's conversation. The next text from that number matches the
+  client automatically. (`desk_assign_unmatched_texts`, which opened a
+  Ticket, stays in the database unused; a repeat of such an older
+  assignment still resumes its follow-up.)
 - A text that arrives while Kyle assigns its number can't be left behind:
   the desk looks the number up first, so `desk_record_unmatched_text`
   takes the same per-number lock as the assignment and checks
