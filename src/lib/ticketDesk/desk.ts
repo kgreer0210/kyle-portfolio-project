@@ -1415,11 +1415,18 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * The welcome text an assignment owes its number, after the response.
    * Sent once per number (`welcomeContactNumber` claims it), so running it
-   * again after a lost response or a repeat sends nothing twice. Never throws.
+   * again after a lost response or a repeat sends nothing twice. The number
+   * must still be saved to that client when it runs (Client setup may have
+   * removed or moved it since). Never throws.
    */
-  function welcomeAfterAssignment(phoneE164: string) {
+  function welcomeAfterAssignment(phoneE164: string, organizationId: string) {
     return async () => {
       try {
+        const contact = await store.findContactByPhone(phoneE164);
+        if (contact?.organizationId !== organizationId) {
+          console.info("[ticket-desk] welcome text skipped: the number is no longer saved to that client");
+          return;
+        }
         const welcome = await desk.welcomeContactNumber(phoneE164);
         if (welcome.status === "not_sent" && welcome.failed) {
           console.error("[ticket-desk] welcome text after an assignment failed; assign again to retry");
@@ -1447,7 +1454,7 @@ export function createTicketDesk(ports: DeskPorts) {
     } else if (outcome === "assigned" && unmatched.organizationId) {
       const contact = await store.findContactByPhone(unmatched.fromNumber);
       if (contact?.organizationId === unmatched.organizationId) {
-        followUp = welcomeAfterAssignment(unmatched.fromNumber);
+        followUp = welcomeAfterAssignment(unmatched.fromNumber, unmatched.organizationId);
       }
     }
     return followUp ? { status: "already_resolved", outcome, followUp } : { status: "already_resolved", outcome };
@@ -1661,7 +1668,9 @@ export function createTicketDesk(ports: DeskPorts) {
         status: "assigned",
         organizationId: input.organization.id,
         moved: assigned.moved,
-        followUp: assigned.savedContact ? welcomeAfterAssignment(unmatched.fromNumber) : async () => {},
+        followUp: assigned.savedContact
+          ? welcomeAfterAssignment(unmatched.fromNumber, input.organization.id)
+          : async () => {},
       };
     },
 

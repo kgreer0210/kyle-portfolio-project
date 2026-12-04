@@ -357,6 +357,22 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.store.contactPhones.filter((p) => p.phoneE164 === strangerPhone)).toHaveLength(1);
   });
 
+  it("doesn't welcome a number Client setup removed before the welcome ran", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "hello");
+    const result = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    if (result.status !== "assigned") throw new Error(result.status);
+
+    world.store.removeContactPhone(strangerPhone);
+    await result.followUp();
+
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toEqual([]);
+  });
+
   it("welcomes the number when Kyle assigns again after the response was lost", async () => {
     const world = setup();
     const unmatched = await receiveUnmatched(world, "hello");
