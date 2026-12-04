@@ -207,7 +207,7 @@ describe("ticket desk: replies to a settled held conversation", () => {
     const world = await heldWorld();
     const authorize = world.store.authorizeHeldAnswer.bind(world.store);
     world.store.authorizeHeldAnswer = async (input) => {
-      await world.desk.ignoreHeldConversation({ heldConversationId: input.heldConversationId, settledBy: "admin-1" });
+      await world.desk.ignoreHeldText({ heldConversationId: input.heldConversationId, settledBy: "admin-1" });
       return authorize(input);
     };
 
@@ -299,7 +299,7 @@ describe("ticket desk: ignoring a held text from the admin", () => {
   it("marks a held conversation ignored, records the admin, and texts no one", async () => {
     const world = await heldWorld();
 
-    const result = await world.desk.ignoreHeldConversation({
+    const result = await world.desk.ignoreHeldText({
       heldConversationId: world.conversation.id,
       settledBy: "admin-1",
     });
@@ -313,7 +313,7 @@ describe("ticket desk: ignoring a held text from the admin", () => {
 
   it("then rejects Kyle's SMS reply about it", async () => {
     const world = await heldWorld();
-    await world.desk.ignoreHeldConversation({ heldConversationId: world.conversation.id, settledBy: "admin-1" });
+    await world.desk.ignoreHeldText({ heldConversationId: world.conversation.id, settledBy: "admin-1" });
 
     const result = await world.desk.receiveRelayReply(kyleText("Thanks!"));
 
@@ -324,7 +324,7 @@ describe("ticket desk: ignoring a held text from the admin", () => {
     const world = await heldWorld();
     await world.desk.receiveRelayReply(kyleText("IGNORE"));
 
-    const result = await world.desk.ignoreHeldConversation({
+    const result = await world.desk.ignoreHeldText({
       heldConversationId: world.conversation.id,
       settledBy: "admin-1",
     });
@@ -337,7 +337,7 @@ describe("ticket desk: ignoring a held text from the admin", () => {
     const world = await heldWorld();
     await world.desk.receiveRelayReply(kyleText("You're welcome!"));
 
-    const result = await world.desk.ignoreHeldConversation({
+    const result = await world.desk.ignoreHeldText({
       heldConversationId: world.conversation.id,
       settledBy: "admin-1",
     });
@@ -350,7 +350,7 @@ describe("ticket desk: ignoring a held text from the admin", () => {
     const world = setup();
 
     expect(
-      await world.desk.ignoreHeldConversation({ heldConversationId: "missing", settledBy: "admin-1" }),
+      await world.desk.ignoreHeldText({ heldConversationId: "missing", settledBy: "admin-1" }),
     ).toEqual({ status: "not_found" });
   });
 });

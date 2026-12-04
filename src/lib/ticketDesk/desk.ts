@@ -383,17 +383,41 @@ export type IgnoreUnmatchedTextResult =
   | { status: "not_found" }
   | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> };
 
-export type IgnoreHeldConversationResult =
+export type IgnoreHeldTextResult =
   | { status: "ignored" }
   | { status: "not_found" }
   | { status: "already_settled"; state: "approved" | "answered" };
 
 /** Input to the admin's Ignore on a held conversation (#181). */
-export interface IgnoreHeldConversationInput {
+export interface IgnoreHeldTextInput {
   heldConversationId: string;
   /** The admin's profile ID, for the admin record. */
   settledBy: string;
 }
+
+/** Input to the admin's Approve on a held conversation (#181). */
+export interface ApproveHeldTextInput {
+  heldConversationId: string;
+  /** The approving admin: the record's settler and the acknowledgement's sender. */
+  admin: DeskAuthor;
+}
+
+export type ApproveHeldTextResult =
+  | {
+      status: "approved";
+      ticket: DeskTicket;
+      /** Triage, then the Notion task (no Relay alert); run it after the response. */
+      followUp: () => Promise<void>;
+    }
+  | {
+      /** Approved already (by SMS or the admin): no second Ticket. */
+      status: "already_approved";
+      ticket: DeskTicket;
+      /** Resumes the approval's unfinished follow-up; run it after the response. */
+      followUp: (() => Promise<void>) | null;
+    }
+  | { status: "already_settled"; state: "answered" | "ignored" }
+  | { status: "not_found" };
 
 /** What one Notion sync run did (no Ticket content). */
 export interface NotionSyncResult {
@@ -2205,12 +2229,43 @@ export function createTicketDesk(ports: DeskPorts) {
     },
 
     /**
+     * Kyle approved a held conversation from the admin (#181): one Text
+     * Ticket opens from all its texts, like `#ok`, and the client gets the
+     * bare `TEXT_ACKNOWLEDGEMENT`. Triage and the Notion task run in the
+     * `approval` follow-up after the response, with no numbered Relay alert:
+     * Kyle acted himself. Approving again opens no second Ticket; an
+     * answered or ignored conversation is left as it is.
+     */
+    async approveHeldText(input: ApproveHeldTextInput): Promise<ApproveHeldTextResult> {
+      const approved = await approveHeldConversation({
+        heldConversationId: input.heldConversationId,
+        author: input.admin,
+        words: "",
+        claim: null,
+        settledBy: input.admin.id,
+      });
+      switch (approved.status) {
+        case "approved":
+          return { status: "approved", ticket: approved.ticket, followUp: approved.followUp };
+        case "already_approved":
+          return approved;
+        case "answered":
+        case "ignored":
+          return { status: "already_settled", state: approved.status };
+        case "not_found":
+        // A duplicate needs a Relay claim; an admin approval has none.
+        case "duplicate":
+          return { status: "not_found" };
+      }
+    },
+
+    /**
      * Kyle ignored a held conversation from the admin (#181): nothing is
      * sent to anyone, and there is no Relay reply to log. Ignoring one
      * already ignored is harmless; an approved or answered one is left as
      * it is.
      */
-    async ignoreHeldConversation(input: IgnoreHeldConversationInput): Promise<IgnoreHeldConversationResult> {
+    async ignoreHeldText(input: IgnoreHeldTextInput): Promise<IgnoreHeldTextResult> {
       const ignored = await store.ignoreHeldConversation({
         heldConversationId: input.heldConversationId,
         claim: null,

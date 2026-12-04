@@ -74,18 +74,27 @@ export default async function AdminTicketsPage({
     query = query.ilike("title", `%${escapeIlikePattern(q)}%`);
   }
 
-  const [{ data, count }, { data: organizationsData }, { count: unmatchedCount, error: unmatchedError }] =
-    await Promise.all([
-      query,
-      supabase.from("organizations").select("id, name").order("name"),
-      supabase
-        .from("unmatched_texts")
-        .select("id", { count: "exact", head: true })
-        .eq("outcome", "pending"),
-    ]);
+  const [
+    { data, count },
+    { data: organizationsData },
+    { count: unmatchedCount, error: unmatchedError },
+    { count: heldCount, error: heldError },
+  ] = await Promise.all([
+    query,
+    supabase.from("organizations").select("id, name").order("name"),
+    supabase
+      .from("unmatched_texts")
+      .select("id", { count: "exact", head: true })
+      .eq("outcome", "pending"),
+    supabase
+      .from("held_conversations")
+      .select("id", { count: "exact", head: true })
+      .eq("state", "held"),
+  ]);
 
-  // A failed count must not read as "no Unmatched texts waiting".
+  // A failed count must not read as "nothing waiting".
   if (unmatchedError) throw safeOperationError("count unmatched texts", unmatchedError);
+  if (heldError) throw safeOperationError("count held texts", heldError);
 
   const tickets = (data || []) as Array<{
     id: string;
@@ -140,6 +149,12 @@ export default async function AdminTicketsPage({
               className="rounded-full border border-penn-blue px-5 py-3 font-medium text-text-secondary transition hover:border-blue-ncs hover:text-white"
             >
               Unmatched texts{unmatchedCount ? ` (${unmatchedCount})` : ""}
+            </Link>
+            <Link
+              href="/admin/tickets/held"
+              className="rounded-full border border-penn-blue px-5 py-3 font-medium text-text-secondary transition hover:border-blue-ncs hover:text-white"
+            >
+              Held texts{heldCount ? ` (${heldCount})` : ""}
             </Link>
             <Link
               href="/admin/tickets/new"

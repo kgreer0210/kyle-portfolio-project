@@ -269,7 +269,7 @@ validate input, and call a desk entry point (`createPortalTicket`,
 `receiveClientText`, `receiveRelayReply`, `createLoggedTicket`,
 `recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
 `sendText`, `welcomeContactNumber`, `resendWelcomeText`, `assignUnmatchedText`,
-`ignoreUnmatchedText`). Do not add state or
+`ignoreUnmatchedText`, `approveHeldText`, `ignoreHeldText`). Do not add state or
 email rules to a route. The desk depends only on its ports (`ports.ts`: Ticket
 store, SMS gateway, mailer, Notion tasks, triage, clock). Production adapters
 are in `production.ts` (the SMS gateway is Twilio, `src/lib/twilio.ts`, and
@@ -591,9 +591,27 @@ Kyle's text back to the Business number is a Relay reply:
   `#ok` or the daily sweep finishes it; nothing settled is resent). A
   retried MessageSid or a second `#ok` opens nothing. `#ok` on an
   ignored or answered conversation is rejected (`held_ignored`,
-  `held_answered`). The desk's `approveHeldConversation` takes a null
-  Relay claim for an admin approval (`settledBy` the admin): no reply
-  row, and the follow-up owes no numbered alert.
+  `held_answered`). The admin's Approve calls the desk's
+  `approveHeldText({ heldConversationId, admin })`, which runs the same
+  approval with a null Relay claim and no words (`settledBy` the admin):
+  no reply row, the bare `TEXT_ACKNOWLEDGEMENT`, and an `approval`
+  follow-up (triage, then the Notion task) that owes no numbered alert.
+- The admin held-text tab (#181), `/admin/tickets/held`, linked beside
+  Unmatched texts on the Tickets page with the count still `held`, is the
+  backstop for anything Kyle missed on his phone or that is past the 7-day
+  SMS window. It is server-rendered from the admin's own RLS session
+  (`listHeldConversations` in `src/lib/heldTextsAdmin.ts`): open
+  conversations first, then the latest 50 approved, answered and ignored
+  ones for the record, each with the client, its `H` number, the texts and
+  their times, Kyle's answers (`held_answers`) and the state. Approve and
+  Ignore (`HeldTextActions`, open conversations only) post to
+  `POST /api/admin/held-texts/[id]/approve` and `/ignore`, which only
+  authenticate an admin, validate the id and call `approveHeldText` /
+  `ignoreHeldText`. An already settled conversation answers 409 with its
+  state (`already_approved` also returns its Ticket and resumes an
+  unfinished follow-up); ignoring an ignored one is harmless. The page
+  uses no browser API beyond `fetch` and the router, so it is Safari-safe
+  (`src/app/admin/tickets/held/__tests__/HeldTextActions.test.tsx`).
 - Ignoring a held text (#180): IGNORE whose latest alert is a held-text
   alert (with the pending-alert guard), or `#H7 IGNORE` (skips the guard,
   needs a held-text alert about H7 from the last 7 days), marks the
@@ -604,7 +622,7 @@ Kyle's text back to the Business number is a Relay reply:
   reply's log row and the state in one transaction. Ignoring an ignored
   conversation is harmless; an approved or answered one is left as it is
   (rejected `held_settled`, with a notice naming H7). The admin's Ignore
-  calls the desk's `ignoreHeldConversation({ heldConversationId,
+  calls the desk's `ignoreHeldText({ heldConversationId,
   settledBy })` (same function, no Relay claim, no log row; records who
   settled it). IGNORE on an "[unknown]" alert is unchanged.
 - Replies to a settled held conversation (plain, on its alert, or `#H7
@@ -921,6 +939,9 @@ its persistent sidebar and compact header, and links Overview, Tickets,
 Clients, and Settings. Client profiles use `WorkspaceTabs`, which supports
 keyboard navigation and retains mounted form state when changing tabs. New
 clients are created contact-only at `/admin/clients/new`.
+The Tickets page links the texts waiting on Kyle beside the queue: Unmatched
+texts (`/admin/tickets/unmatched`) and Held texts (`/admin/tickets/held`),
+each with its waiting count.
 The admin layout alone links the installable web-app manifest
 (`/admin.webmanifest`, defined in `src/lib/adminManifest.ts`; icons in
 `public/icons/`). Its Web Share Target is a POST to `/api/share-target`,
