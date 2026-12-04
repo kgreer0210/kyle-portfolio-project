@@ -117,17 +117,33 @@ export default function ChatView({
   }, [lastId]);
 
   // Full height: the CSS (.chat-view-height) subtracts --chat-top, the
-  // space above the view plus `bottomGap`, measured here.
+  // space above the view plus `bottomGap`, measured here. Where the browser
+  // has a visual viewport (iOS Safari's on-screen keyboard shrinks it but
+  // not the layout viewport, so vh/svh/dvh all stay too tall), the height
+  // follows its visible bottom instead (offsetTop + height), so the reply
+  // box stays above the keyboard. Without it the CSS chain alone applies.
   useEffect(() => {
     const section = sectionRef.current;
     if (!fullHeight || !section) return;
+    const viewport = typeof window.visualViewport === "object" ? window.visualViewport : null;
     const measure = () => {
       const top = Math.max(0, section.getBoundingClientRect().top + window.scrollY);
       section.style.setProperty("--chat-top", `calc(${Math.round(top)}px + ${bottomGap})`);
+      if (viewport) {
+        const visibleBottom = Math.round(viewport.offsetTop + viewport.height);
+        section.style.height = `calc(${visibleBottom}px - var(--chat-top, 0px))`;
+      }
     };
     measure();
     window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
+    viewport?.addEventListener("resize", measure);
+    viewport?.addEventListener("scroll", measure);
+    return () => {
+      window.removeEventListener("resize", measure);
+      viewport?.removeEventListener("resize", measure);
+      viewport?.removeEventListener("scroll", measure);
+      section.style.removeProperty("height");
+    };
   }, [fullHeight, bottomGap]);
 
   return (

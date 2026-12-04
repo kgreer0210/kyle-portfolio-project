@@ -417,19 +417,37 @@ are no live updates. Every action is a route under
   number to the number that last texted, with no Ticket. The number must
   still be saved to the client with texting on and not opted out; there is
   no email fallback, so anything else is "Not sent" with its reason
-  (`no_number`, `opted_out`, `texting_off`, `failed`). Each draft carries a
-  `requestId`, so a double-submit sends once. A sent reply (or one whose
-  send timed out and may have gone out) marks the client's Pending texts
-  answered: those pending when it was claimed (`answers_pending_ids`), so
-  a text assigned from Unmatched while it sends stays pending. A send
-  stopped before Twilio (a failed opt-out lookup) is "Not sent".
+  (`no_number`, `opted_out`, `texting_off`, `failed`). The reply carries
+  the number its send button showed (`expectedTo`): if another number
+  texted since the page loaded, nothing is sent and the route answers 409
+  (`number_changed`); the page refreshes to name the new number and keeps
+  the draft. Each draft carries a `requestId`, so a double-submit sends
+  once: a repeat answers ok only once the first has Twilio's MessageSid;
+  while it is still going out (unfinished, claimed under a minute ago) it
+  answers 409 `in_flight`, and with no MessageSid otherwise (it timed out,
+  or its request died) 409 `unknown`, never ok. The same `requestId` with
+  another body or from another client is a 409 `conflict`. Right before
+  the Twilio call the claim is re-checked under the number's lock
+  (`desk_confirm_conversation_text`, as Ticket replies are, see "Texting
+  opt-out") and becomes a short reservation (`sending_at`) that Client
+  setup respects; a number removed, moved, set to texting off or opted
+  out between the claim and the send is "Not sent" with its reason. A
+  sent reply (or one whose send timed out and may have gone out) marks
+  the client's Pending texts answered: those pending when it was claimed
+  (`answers_pending_ids`), so a text assigned from Unmatched while it
+  sends stays pending. A send stopped before Twilio (a failed re-check) is
+  "Not sent". A text Twilio took is reported sent even if recording it
+  fails (the record is tried twice); the row then has no MessageSid and
+  reads "Status unknown". Outbound texts record the configured Business
+  number as `from_number`.
 - `dismiss` → `dismissPendingTexts`: No reply needed archives the client's
   current Pending group silently. Safe to repeat.
 - `convert` → `convertPendingTexts`: Convert to Ticket opens a Text Ticket
   (editable title, `textTicketTitle` by default) from the group's texts
   that are in no Ticket (pending, answered or archived), in one
   transaction (`desk_convert_pending_texts`, under the client's intake
-  lock). No client message and no alert. Triage and the Notion task run
+  lock). The Ticket opens at the first text's received time (its opener),
+  with the convert as its last activity. No client message and no alert. Triage and the Notion task run
   after the response as a `convert` follow-up (below).
 - `attach` → `attachPendingTexts`: Add to Ticket moves the same texts into
   one of that client's Tickets (`desk_attach_pending_texts`). A
@@ -439,13 +457,18 @@ are no live updates. Every action is a route under
 - `retry` → `retryText`: Try again on an outbound text Twilio reported
   failed or undelivered sends it as a new outbound text (`retry_of_id`;
   same body, number and Ticket) and leaves the failed one as it was. Each
-  failed text is retried once (a double-submit gets the first retry); no
-  email fallback. A retried Ticket reply doesn't mark Pending texts
-  answered.
+  failed text is retried once (a double-submit gets the first retry, as
+  `in_flight` or `unknown` like a quick reply's repeat until it has a
+  MessageSid); no email fallback. It is re-checked and reserved before the
+  send like a quick reply. A retried quick reply answers what the original
+  answered (its `answers_pending_ids`), not texts that came in since; a
+  retried Ticket reply doesn't mark Pending texts answered.
 
 The action bar (Convert to Ticket, Add to Ticket, and while pending No
-reply needed) acts on the client's latest Pending group while any of its
-texts is in no Ticket. Older groups with texts still in no Ticket are
+reply needed) acts on the client's current Pending group (the group of
+its latest still-pending text, found among all its texts, not only the
+200 shown) or, when nothing is pending, its latest group shown, while any
+of its texts is in no Ticket. Older groups with texts still in no Ticket are
 listed under "Earlier texts in no Ticket", each with its own Convert and
 Add to Ticket. Group counts and titles are read whole, apart from the
 200 texts shown. Convert and Add to Ticket never move a text that is
@@ -457,9 +480,14 @@ message's Twilio `StatusCallback` to
 (`src/app/api/twilio/status/route.ts`) verifies the signature against
 exactly that URL, then calls `recordTextDelivery`, which applies the status
 forward only by `MessageSid` (queued/accepted/sending < sent <
-failed/undelivered < delivered) and ignores SIDs and statuses it doesn't
-know. Bubbles show Sending, Sent, Delivered, or Not delivered (red) with
-the reason and Try again (`textChatDelivery`). Welcome texts, Done notices,
+failed/undelivered < delivered; Twilio's `canceled` counts as failed) and
+ignores statuses it doesn't know. Twilio can post before the desk has
+saved the SID: such a status is kept, forward only, in
+`text_delivery_early_statuses` (service role only) and applied when the SID
+is saved; the callback and the save serialize on the advisory lock
+`'text_delivery:' || SID`. Bubbles show Sending, Sent, Delivered, Not
+delivered (red) with the reason and Try again, or Status unknown for an
+outbound text with no status (`textChatDelivery`). Welcome texts, Done notices,
 Relay alerts and the auto-answer set no callback.
 
 Follow-ups (`ticket_follow_ups`): the steps a new Ticket still owes after
@@ -497,10 +525,11 @@ Relay alerts only; he replies from the admin. Alerts go out for:
   (`formatClientTextAlert`). A text that joins a Logged ticket still
   alerts, or nobody would see it.
 - A new Portal Ticket and a client's portal or email reply, on any Channel
-  except Logged: `[#12 Acme] …` (`formatRelayAlert`). A new Ticket's alert
-  is sent after triage and carries its triage flags (`⚠ likely out of
-  scope`, `⚠ urgent`, `⚠ major work`, `⚠ missing info`); later alerts
-  don't.
+  except Logged: `[#12 Acme] …` with an excerpt of about 80 characters
+  and the admin Ticket link on the last line (`formatRelayAlert`). A new
+  Ticket's alert is sent after triage and carries its triage flags (`⚠
+  likely out of scope`, `⚠ urgent`, `⚠ major work`, `⚠ missing info`) on
+  the line before the link; later alerts don't.
 - An Unmatched text: `[unknown] +14785550999` and a link to the Unmatched
   list, with no excerpt (`formatUnmatchedAlert`).
 
@@ -589,7 +618,11 @@ logged with `unmatched_text_id`.
   (`texting_enabled = false`, status `texting_off`): replies, Done notices, the welcome text, and any future text. Every desk
   text goes through `sendText` (or the guarded gateway inside
   `createTicketDesk`); never call the raw SMS gateway from new desk code.
-  The one exception is a text to a Ticket's client (Kyle's reply, the Done
+  The exceptions re-check under the number's lock instead: an Inbox quick
+  reply or Try again (`sendClaimedText`: `desk_confirm_conversation_text`
+  re-checks the claim and reserves it with
+  `text_conversation_messages.sending_at`, cleared when the claim is
+  finished), and a text to a Ticket's client (Kyle's reply, the Done
   notice), sent by `textReplyToClient`: it is authorized first by
   `desk_authorize_client_text`, which under the per-number advisory lock
   and the number's row lock checks the number is still that client's,
@@ -604,9 +637,9 @@ logged with `unmatched_text_id`.
   per-number lock for every number it saves or removes (sorted, before the
   per-client lock), and `desk_record_text_keyword` takes it too, so a
   move, removal, texting-off or STOP lands wholly before or after each
-  check. While a reservation is live (until the result is recorded, at
-  most 60 seconds), `replace_contact_phones` refuses with 55006 to remove
-  that number or turn its texting off; the admin routes answer 409 and the
+  check. While a reservation is live (either kind, until the result is
+  recorded, at most 60 seconds), `replace_contact_phones` refuses with
+  55006 to remove that number or turn its texting off; the admin routes answer 409 and the
   admin saves again in a moment (`TEXT_IN_FLIGHT_MESSAGE`). Accepted
   risk: a STOP is never refused, so a STOP landing between the re-check
   and the Twilio call (well under a second) doesn't stop that text; Twilio
@@ -839,13 +872,14 @@ migrations or touch production data.
    the current deploy's daily cron resumes those under 7 days old; check
    older ones' Tickets by hand. Open `assignment` rows are fine: the new
    sweep still resumes them (and `convert` rows can't exist yet).
-2. Apply the six add-only migrations, in order:
+2. Apply the seven add-only migrations, in order:
    `20261204120000_inbox_text_conversations.sql`,
    `20261204140000_inbox_quick_replies.sql`,
    `20261204150000_unmatched_assignment_pending.sql`,
    `20261204160000_inbox_convert_and_attach.sql`,
    `20261204170000_text_delivery_status.sql`,
-   `20261204190000_inbox_review_fixes.sql`. The new code calls their
+   `20261204190000_inbox_review_fixes.sql`,
+   `20261204200000_council_round1_fixes.sql`. The new code calls their
    functions on every client text, so without them every client text
    fails with a 500. Run `supabase migration list` first (see
    `--include-all` above).

@@ -896,7 +896,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       const reply = conversationMessages[index];
       reservations.delete(reply.id);
       if (outcome === "not_sent") {
-        if (reply.providerMessageId) return;
+        if (reply.providerMessageId || finishedClaims.has(reply.id)) return;
         conversationMessages.splice(index, 1);
         for (const [requestId, id] of replyRequests) if (id === reply.id) replyRequests.delete(requestId);
         return;

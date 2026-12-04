@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import ChatView from "../ChatView";
 import ChatComposer from "../ChatComposer";
 import type { ChatDelivery, ChatTimelineItem } from "../types";
@@ -279,6 +279,37 @@ describe("ChatView in admin mode", () => {
     const section = screen.getByRole("log").closest("section")!;
     expect(section).toHaveClass("chat-view-height");
     expect(section.style.getPropertyValue("--chat-top")).toBe("calc(0px + 1.5rem)");
+    // No visual viewport API: the CSS vh/svh/dvh chain alone sizes it.
+    expect(section.style.height).toBe("");
+  });
+
+  it("follows the visible viewport when the keyboard opens over a fixed layout viewport (iOS)", () => {
+    const viewport = Object.assign(new EventTarget(), { height: 700, offsetTop: 0 });
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: viewport });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
+    try {
+      const { unmount } = render(<ChatView mode="admin" items={timeline} bottomGap="1.5rem" />);
+      const section = screen.getByRole("log").closest("section")!;
+      expect(section.style.height).toBe("calc(700px - var(--chat-top, 0px))");
+
+      // The keyboard opens: the visual viewport shrinks, the layout viewport doesn't.
+      act(() => {
+        viewport.height = 380;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+      expect(window.innerHeight).toBe(800);
+      expect(section.style.height).toBe("calc(380px - var(--chat-top, 0px))");
+
+      // Safari scrolls the visual viewport to the focused box.
+      act(() => {
+        viewport.offsetTop = 120;
+        viewport.dispatchEvent(new Event("scroll"));
+      });
+      expect(section.style.height).toBe("calc(500px - var(--chat-top, 0px))");
+      unmount();
+    } finally {
+      Reflect.deleteProperty(window, "visualViewport");
+    }
   });
 });
 

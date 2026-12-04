@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const router = vi.hoisted(() => ({ refresh: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
@@ -256,6 +256,35 @@ describe("TicketChat Details", () => {
     screen.getByPlaceholderText("Write a reply").focus();
     fireEvent.keyDown(document.activeElement!, { key: "Tab" });
     expect(close).toHaveFocus();
+  });
+
+  it("closes the sheet when the screen widens past the xl breakpoint, releasing the scroll lock", () => {
+    const listeners: Array<(event: { matches: boolean }) => void> = [];
+    const query = {
+      matches: false,
+      media: "(min-width: 80rem)",
+      addEventListener: (_type: string, listener: (event: { matches: boolean }) => void) => listeners.push(listener),
+      removeEventListener: () => {},
+    };
+    const matchMedia = vi.fn(() => query);
+    Object.defineProperty(window, "matchMedia", { configurable: true, value: matchMedia });
+    try {
+      renderChat();
+      fireEvent.click(screen.getByRole("button", { name: "Details" }));
+      expect(screen.getByRole("dialog", { name: "Ticket details" })).toBeInTheDocument();
+      expect(document.body.style.overflow).toBe("hidden");
+
+      act(() => {
+        query.matches = true;
+        for (const listener of listeners) listener({ matches: true });
+      });
+
+      expect(matchMedia).toHaveBeenCalledWith("(min-width: 80rem)");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(document.body.style.overflow).not.toBe("hidden");
+    } finally {
+      Reflect.deleteProperty(window, "matchMedia");
+    }
   });
 
   it("hides the Details button on wide screens, where details stay in the right column", () => {

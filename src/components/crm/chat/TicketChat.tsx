@@ -79,6 +79,20 @@ export default function TicketChat({
     return () => document.removeEventListener("keydown", onKey);
   }, [detailsOpen]);
 
+  // At xl the sheet is the static right column: crossing the breakpoint
+  // while it is open closes it, so the scroll lock and the focus trap don't
+  // outlive the sheet. (80rem is Tailwind's xl, as in globals.css; the
+  // Details button is hidden at xl, so the sheet only opens below it.)
+  useEffect(() => {
+    if (!detailsOpen || typeof window.matchMedia !== "function") return;
+    const wide = window.matchMedia("(min-width: 80rem)");
+    const onChange = (event: { matches: boolean }) => {
+      if (event.matches) setDetailsOpen(false);
+    };
+    wide.addEventListener("change", onChange);
+    return () => wide.removeEventListener("change", onChange);
+  }, [detailsOpen]);
+
   /** `aria-modal` doesn't hold focus: Tab wraps inside the open sheet. */
   function keepFocusInDetails(event: KeyboardEvent) {
     const sheet = detailsSheet.current;

@@ -899,13 +899,15 @@ export function createTicketDesk(ports: DeskPorts) {
       await finishClaim(claim, "not_sent", null, what);
       return { status: "not_sent", reason: "failed" };
     }
+    if (confirmation.status === "not_found") {
+      // The claim is gone or already finished: nothing of ours to take back.
+      console.info(`[ticket-desk] ${what} claim not found at the re-check`);
+      return { status: "not_sent", reason: "failed" };
+    }
     if (confirmation.status !== "confirmed") {
       console.info(`[ticket-desk] ${what} stopped at the re-check (${confirmation.status})`);
       await finishClaim(claim, "not_sent", null, what);
-      return {
-        status: "not_sent",
-        reason: confirmation.status === "not_found" ? "failed" : confirmation.status,
-      };
+      return { status: "not_sent", reason: confirmation.status };
     }
 
     let providerMessageId: string | null;

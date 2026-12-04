@@ -21,13 +21,17 @@ function rule(selector: string): string {
 
 describe("chat view on mobile Safari", () => {
   it("fills the viewport with dvh, falling back to svh and then vh", () => {
-    const heights = [...rule(".chat-view-height").matchAll(/height:\s*([^;]+);/g)].map((m) => m[1].trim());
+    const heights = [...rule(".chat-view-height").matchAll(/(?<![-\w])height:\s*([^;]+);/g)].map((m) => m[1].trim());
     expect(heights).toEqual([
       "calc(100vh - var(--chat-top, 0px))",
       "calc(100svh - var(--chat-top, 0px))",
       "calc(100dvh - var(--chat-top, 0px))",
     ]);
     expect(source("ChatView.tsx")).toContain("chat-view-height");
+  });
+
+  it("never squeezes the chat below a usable height (short landscape screens)", () => {
+    expect(rule(".chat-view-height")).toMatch(/min-height:\s*22rem;/);
   });
 
   it("pads the reply box above the home indicator", () => {

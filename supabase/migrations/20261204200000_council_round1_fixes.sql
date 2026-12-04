@@ -493,9 +493,9 @@ begin
   end if;
 
   if p_outcome = 'not_sent' then
-    -- Only a claim that never got a MessageSid can be taken back.
+    -- Only an unfinished claim that never got a MessageSid can be taken back.
     delete from public.text_conversation_messages m
-    where m.id = v_reply.id and m.provider_message_id is null;
+    where m.id = v_reply.id and m.provider_message_id is null and m.send_finished_at is null;
     update public.text_conversation_messages m
     set sending_at = null
     where m.id = v_reply.id;
