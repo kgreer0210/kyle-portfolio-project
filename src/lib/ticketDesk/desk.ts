@@ -378,6 +378,22 @@ export const conversationReplyNotSentReasons: Record<ConversationReplyNotSentRea
   failed: "Not sent: Twilio refused the text. Try again in a moment, or reach them another way.",
 };
 
+/**
+ * What Kyle reads when a quick reply or Try again was held back because an
+ * earlier submit of it is unaccounted for, or the draft or number changed
+ * (first person: Kyle). Nothing new was sent in any of these.
+ */
+export const conversationReplyHeldMessages: Record<
+  "in_flight" | "unknown" | "conflict" | "number_changed",
+  string
+> = {
+  in_flight: "Still sending this text. Refresh in a moment to see how it went.",
+  unknown:
+    "Status unknown: I can't tell whether this text went out. Refresh to check the conversation before sending it again.",
+  conflict: "Not sent: this draft was already used for a different text. Refresh the page and send it again.",
+  number_changed: "Not sent: a new text arrived from another number. Refresh, check the number and send again.",
+};
+
 export interface TextRetryInput {
   organizationId: string;
   /** The failed or undelivered outbound text. */
@@ -1089,7 +1105,11 @@ export function createTicketDesk(ports: DeskPorts) {
       console.warn(`[ticket-desk] KYLE_PERSONAL_PHONE unset; no Relay alert for #${ticket.number}`);
       return "not_due";
     }
-    return sendRelayAlert({ ticketId: ticket.id, messageId, body: formatRelayAlert(ticket, text, flags) });
+    return sendRelayAlert({
+      ticketId: ticket.id,
+      messageId,
+      body: formatRelayAlert(ticket, text, flags, config.siteUrl),
+    });
   }
 
   /**
@@ -1913,7 +1933,12 @@ export function createTicketDesk(ports: DeskPorts) {
       });
       if (converted.status === "not_found") return converted;
       if (converted.status === "already_in_ticket") {
-        const followUp = await resumeFollowUp(converted.ticketId);
+        // The texts are in a Ticket either way: a failed resume is left for
+        // the daily sweep, never turned into an error.
+        const followUp = await resumeFollowUp(converted.ticketId).catch((error: unknown) => {
+          logFailure("follow-up resume for an already converted group failed; left for the sweep")(error);
+          return null;
+        });
         return followUp
           ? { status: "already_in_ticket", ticketId: converted.ticketId, followUp }
           : { status: "already_in_ticket", ticketId: converted.ticketId };

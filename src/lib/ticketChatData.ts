@@ -17,6 +17,7 @@ import type { ChatTimelineItem } from "@/components/crm/chat/types";
 import { formatFileSize } from "@/lib/crm";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createSignedAttachmentUrls } from "@/lib/ticket-attachments";
+import { errorSummary } from "@/lib/safeError";
 import { resolveTicketAuthors, textMessageAuthorName } from "@/lib/ticket-authors";
 import {
   ticketChatTimeline,
@@ -93,8 +94,9 @@ export async function loadTicketChat(
 
   // An empty thread must never pass for "no replies yet": fail loudly.
   if (messages.error) throw new Error("Unable to load the Ticket's messages.", { cause: messages.error });
-  if (attachments.error) console.error("Ticket chat attachments error:", attachments.error);
-  if (texts.error) console.error("Ticket chat texts error:", texts.error);
+  // Summaries only: a raw Supabase error can echo a phone number or a text.
+  if (attachments.error) console.error("Ticket chat attachments error:", errorSummary(attachments.error));
+  if (texts.error) console.error("Ticket chat texts error:", errorSummary(texts.error));
 
   const messageRows = (messages.data ?? []) as unknown as Array<{
     id: string;
@@ -215,7 +217,7 @@ async function textReplyNumber(supabase: SupabaseClient, ticket: TicketChatTicke
     .limit(1)
     .maybeSingle();
   if (latest.error) {
-    console.error("Ticket chat reply number error:", latest.error);
+    console.error("Ticket chat reply number error:", errorSummary(latest.error));
     return null;
   }
   const number = (latest.data as { from_number: string } | null)?.from_number;
@@ -226,7 +228,7 @@ async function textReplyNumber(supabase: SupabaseClient, ticket: TicketChatTicke
     .eq("phone_e164", number)
     .maybeSingle();
   if (error) {
-    console.error("Ticket chat reply number error:", error);
+    console.error("Ticket chat reply number error:", errorSummary(error));
     return null;
   }
   const row = data as { organization_id: string; texting_enabled: boolean } | null;

@@ -58,6 +58,7 @@ const deliveryLabels: Record<ChatDelivery["state"], string> = {
   delivered: "Delivered",
   not_delivered: "Not delivered",
   email_fallback: "Sent by email instead",
+  unknown: "Status unknown",
 };
 
 /** In client mode, drop anything admin-only (the server never sends it; this is the second guard). */

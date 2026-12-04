@@ -54,6 +54,7 @@ function renderChat(overrides: Partial<React.ComponentProps<typeof InboxConversa
       group={{ id: GROUP, textCount: 1, pending: true, defaultTitle: "thanks!" }}
       tickets={tickets}
       sendLabel="Text (478) …-0101"
+      replyNumber="+14785550101"
       disabledReason={null}
       {...overrides}
     />,
@@ -131,7 +132,28 @@ describe("InboxConversationChat", () => {
     await waitFor(() => expect(router.refresh).toHaveBeenCalled());
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe(`/api/admin/inbox/${ORG}/reply`);
-    expect(JSON.parse(init.body)).toEqual({ body: "You're welcome", requestId: expect.any(String) });
+    expect(JSON.parse(init.body)).toEqual({
+      body: "You're welcome",
+      requestId: expect.any(String),
+      expectedTo: "+14785550101",
+    });
+  });
+
+  it("refreshes to show the new number when another one texted, keeping the draft and its request ID", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: "Not sent: a new text arrived from another number.", reason: "number_changed" }),
+        { status: 409 },
+      ),
+    );
+    renderChat();
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "You're welcome" } });
+    fireEvent.click(screen.getByRole("button", { name: "Text (478) …-0101" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("a new text arrived");
+    expect(screen.getByRole("textbox")).toHaveValue("You're welcome");
+    expect(router.refresh).toHaveBeenCalled();
   });
 
   it("shows Not sent with the reason, keeping the draft", async () => {

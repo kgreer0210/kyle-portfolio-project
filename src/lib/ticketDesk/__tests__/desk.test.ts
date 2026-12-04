@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createTestDesk, testAdminEmail, testKylePhone, created } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone, testSiteUrl, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const kyle = { id: "admin-1", email: testAdminEmail };
@@ -52,7 +52,7 @@ describe("ticket desk: Portal Ticket created", () => {
     expect(sms.sent).toEqual([
       {
         to: testKylePhone,
-        body: `[#${ticket.number} Acme] Contact form broken: Submissions aren't arriving.`,
+        body: `[#${ticket.number} Acme] Contact form broken: Submissions aren't arriving.\n${testSiteUrl}/admin/tickets/${ticket.id}`,
       },
     ]);
     // Clients get nothing on creation, and Kyle gets no email.
@@ -130,7 +130,10 @@ describe("ticket desk: client reply", () => {
         { body: "Still broken on mobile.", visibility: "public", channel: "portal", authorId: client.id },
       ]);
       expect(sms.sent).toEqual([
-        { to: testKylePhone, body: `[#${seeded.number} Acme] Still broken on mobile.` },
+        {
+          to: testKylePhone,
+          body: `[#${seeded.number} Acme] Still broken on mobile.\n${testSiteUrl}/admin/tickets/${seeded.id}`,
+        },
       ]);
       expect(mailer.sentOf("reply")).toMatchObject([{ to: ["bob@acme.com"] }]);
     },

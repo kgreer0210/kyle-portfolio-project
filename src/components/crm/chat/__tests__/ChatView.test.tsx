@@ -87,6 +87,7 @@ describe("ChatView in admin mode", () => {
           outbound("d3", { state: "delivered" }),
           outbound("d4", { state: "not_delivered", detail: "Unreachable phone", retryable: true }),
           outbound("d5", { state: "email_fallback" }, "email"),
+          outbound("d6", { state: "unknown" }),
         ]}
         onRetry={() => {}}
       />,
@@ -100,6 +101,7 @@ describe("ChatView in admin mode", () => {
     expect(notDelivered.className).toMatch(/text-red/);
     expect(within(bubble("reply d5")).getByText("Sent by email instead")).toBeInTheDocument();
     expect(within(bubble("reply d5")).getByText("Email")).toBeInTheDocument();
+    expect(within(bubble("reply d6")).getByText("Status unknown")).toBeInTheDocument();
   });
 
   it("offers Try again only on a retryable text, and passes its ID", () => {

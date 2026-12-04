@@ -21,11 +21,18 @@ export interface InboxConversationChatProps {
   tickets: InboxTicketOption[];
   /** The send button's label, made on the server ("Text (478) …-1234"). */
   sendLabel: string;
+  /**
+   * The number the send button names (E.164). The reply carries it, so if
+   * another number texted since the page loaded nothing is sent.
+   */
+  replyNumber: string | null;
   /** Set when there's nobody to text; shown instead of the box. */
   disabledReason: string | null;
 }
 
-type PostResult = { ok: true; data: Record<string, unknown> } | { ok: false; error: string };
+type PostResult =
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; error: string; reason?: string };
 
 async function post(url: string, body: unknown): Promise<PostResult> {
   const response = await fetch(url, {
@@ -36,7 +43,7 @@ async function post(url: string, body: unknown): Promise<PostResult> {
   const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (response.ok) return { ok: true, data: data ?? {} };
   const error = typeof data?.error === "string" ? data.error : "Something went wrong. Try again.";
-  return { ok: false, error };
+  return typeof data?.reason === "string" ? { ok: false, error, reason: data.reason } : { ok: false, error };
 }
 
 async function postJson(url: string, body: unknown): Promise<ChatSendResult> {
@@ -75,6 +82,7 @@ export default function InboxConversationChat({
   earlierGroups = [],
   tickets,
   sendLabel,
+  replyNumber,
   disabledReason,
 }: InboxConversationChatProps) {
   const router = useRouter();
@@ -183,9 +191,14 @@ export default function InboxConversationChat({
     });
 
   async function sendReply({ body, requestId }: { body: string; requestId: string }) {
-    const result = await postJson(`${base}/reply`, { body, requestId });
-    if (result.ok) router.refresh();
-    return result;
+    const result = await post(`${base}/reply`, { body, requestId, expectedTo: replyNumber });
+    if (result.ok) {
+      router.refresh();
+      return { ok: true } as const;
+    }
+    // Another number texted: refresh so the button names it; the draft stays.
+    if (result.reason === "number_changed") router.refresh();
+    return { ok: false, error: result.error } as const;
   }
 
   const errorLine = actionError ? (

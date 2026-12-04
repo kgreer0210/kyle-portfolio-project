@@ -46,6 +46,17 @@ function convert(world: ReturnType<typeof setup>, overrides: { title?: string | 
 }
 
 describe("ticket desk: Convert to Ticket", () => {
+  it("still reports a double-submitted convert as in a Ticket when resuming its follow-up fails", async () => {
+    const world = setup();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await world.desk.receiveClientText(text("the form is broken"));
+    const first = await convert(world);
+    if (first.status !== "converted") throw new Error(first.status);
+    world.store.failNextFollowUpClaim = true;
+
+    expect(await convert(world)).toEqual({ status: "already_in_ticket", ticketId: first.ticket.id });
+  });
+
   it("opens the Ticket at the first text's time, so its timeline never runs backward", async () => {
     const world = setup();
     const { desk, clock } = world;

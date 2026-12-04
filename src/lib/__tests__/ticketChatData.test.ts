@@ -11,13 +11,14 @@ interface RecordedQuery {
   filters: Array<[string, string, unknown]>;
 }
 
-function recordingClient(rowsByTable: Record<string, unknown[]>) {
+function recordingClient(rowsByTable: Record<string, unknown[]>, errorsByTable: Record<string, unknown> = {}) {
   const queries: RecordedQuery[] = [];
   const client = {
     from(table: string) {
       const query: RecordedQuery = { table, select: null, filters: [] };
       queries.push(query);
-      const result = () => Promise.resolve({ data: rowsByTable[table] ?? [], error: null });
+      const error = errorsByTable[table] ?? null;
+      const result = () => Promise.resolve({ data: error ? null : (rowsByTable[table] ?? []), error });
       const builder: Record<string, unknown> = {
         select(columns: string) {
           query.select = columns;
@@ -33,7 +34,8 @@ function recordingClient(rowsByTable: Record<string, unknown[]>) {
         },
         order: () => builder,
         limit: () => builder,
-        maybeSingle: () => Promise.resolve({ data: (rowsByTable[table] ?? [])[0] ?? null, error: null }),
+        maybeSingle: () =>
+          Promise.resolve(error ? { data: null, error } : { data: (rowsByTable[table] ?? [])[0] ?? null, error: null }),
         then(resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) {
           return result().then(resolve, reject);
         },
@@ -180,6 +182,24 @@ describe("loadTicketChat for the client", () => {
     }
     expect(chat.items[0]).toMatchObject({ kind: "client_message", authorLabel: "Jane Doe" });
     expect(chat.items[1]).toMatchObject({ kind: "kyle_message", authorLabel: "Kyle Greer", delivery: null });
+  });
+
+  it("logs a failed read without the database's message, which can echo a number or a text", async () => {
+    const leaky = { message: "row for +14785550101: the footer link is wrong", details: "+14785550101", code: "XX000" };
+    const failing = recordingClient(
+      { ticket_messages: leakyMessages, text_conversations: [{ id: "conv-1" }], profiles },
+      { ticket_attachments: leaky, text_conversation_messages: leaky, contact_phone_numbers: leaky },
+    );
+    serviceRole.current = recordingClient({ profiles }, { inbound_texts: leaky }).client;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await loadTicketChat(failing.client as unknown as SupabaseClient, ticket, { audience: "admin", now });
+
+    expect(logged).toHaveBeenCalled();
+    const output = JSON.stringify(logged.mock.calls);
+    expect(output).not.toContain("+1478");
+    expect(output).not.toContain("footer link");
+    logged.mockRestore();
   });
 
   it("the admin view does read the conversation texts (the recorder sees them)", async () => {

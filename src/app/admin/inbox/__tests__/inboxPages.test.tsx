@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const tables = vi.hoisted(() => ({
   rows: {} as Record<string, unknown>,
   filters: [] as Array<[string, string, unknown]>,
+  orders: [] as Array<[string, string, unknown]>,
 }));
 const auth = vi.hoisted(() => ({ requireAdminUser: vi.fn() }));
 
@@ -24,7 +25,11 @@ vi.mock("next/navigation", () => ({
 function query(table: string) {
   const builder: Record<string, unknown> = {};
   let window: [number, number] | null = null;
-  for (const method of ["select", "order", "in", "is", "not"]) builder[method] = () => builder;
+  for (const method of ["select", "in", "is", "not"]) builder[method] = () => builder;
+  builder.order = (column: string, options?: unknown) => {
+    tables.orders.push([table, column, options]);
+    return builder;
+  };
   builder.limit = (count: number) => {
     window = [0, count - 1];
     return builder;
@@ -62,6 +67,7 @@ function html(node: React.ReactNode) {
 beforeEach(() => {
   tables.rows = {};
   tables.filters = [];
+  tables.orders = [];
   auth.requireAdminUser.mockReset();
   auth.requireAdminUser.mockResolvedValue({ supabase: { from: query } });
 });
@@ -116,7 +122,8 @@ describe("/admin/inbox", () => {
 });
 
 describe("/admin/inbox/[organizationId]", () => {
-  const params = Promise.resolve({ organizationId: "org-1" });
+  const ORG = "6f1c2a52-6a52-4d0c-9a5e-3c4c7f9b2d11";
+  const params = Promise.resolve({ organizationId: ORG });
 
   it("requires an admin before reading anything", async () => {
     auth.requireAdminUser.mockImplementationOnce(async () => {
@@ -195,6 +202,13 @@ describe("/admin/inbox/[organizationId]", () => {
     expect(page.querySelector("textarea")?.hasAttribute("disabled")).toBe(true);
   });
 
+  it("is not found for an ID that isn't a UUID, before reading anything", async () => {
+    await expect(ConversationPage({ params: Promise.resolve({ organizationId: "not-a-uuid" }) })).rejects.toThrow(
+      "NEXT_NOT_FOUND",
+    );
+    expect(tables.filters).toEqual([]);
+  });
+
   it("is not found for an unknown client", async () => {
     await expect(ConversationPage({ params })).rejects.toThrow("NEXT_NOT_FOUND");
   });
@@ -214,7 +228,7 @@ describe("/admin/inbox/[organizationId]", () => {
     expect(page.textContent).toContain("Convert to Ticket");
     expect(page.textContent).toContain("Add to Ticket");
     expect(page.textContent).not.toContain("No reply needed");
-    expect(tables.filters).toContainEqual(["tickets", "organization_id", "org-1"]);
+    expect(tables.filters).toContainEqual(["tickets", "organization_id", ORG]);
   });
 
   it("counts a pending group beyond the texts shown", async () => {
@@ -252,6 +266,69 @@ describe("/admin/inbox/[organizationId]", () => {
     expect(page.textContent).toContain("Earlier texts in no Ticket");
     expect(page.textContent).toContain("old question about hosting");
     expect(page.textContent).not.toContain("No reply needed");
+  });
+
+  it("reads the latest texts newest first, ties broken by ID as the database does", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = texts;
+    tables.rows.contact_phone_numbers = [];
+
+    await ConversationPage({ params });
+
+    const orders = tables.orders.filter(([table]) => table === "text_conversation_messages").slice(0, 2);
+    expect(orders).toEqual([
+      ["text_conversation_messages", "created_at", { ascending: false }],
+      ["text_conversation_messages", "id", { ascending: false }],
+    ]);
+  });
+
+  it("keeps a still-pending group on the main bar, with No reply needed, when a newer group isn't pending", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = [
+      { ...texts[0], pending_state: "answered" },
+      {
+        ...texts[0],
+        id: "cm-0",
+        body: "this is Sam, new number",
+        from_number: "+14785550999",
+        created_at: "2026-12-04T09:00:00Z",
+        pending_state: "pending",
+        pending_group_id: "group-0",
+      },
+    ];
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
+
+    const page = html(await ConversationPage({ params }));
+
+    expect(page.textContent).toContain("1 pending text");
+    expect(page.textContent).toContain("No reply needed");
+    expect(page.textContent).toContain("Earlier texts in no Ticket");
+    expect(page.textContent).toContain("got it, thanks");
+  });
+
+  it("finds a pending group older than the texts shown", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = [
+      ...Array.from({ length: 200 }, (_, index) => ({
+        id: `out-${index}`,
+        direction: "out",
+        body: `reply ${index}`,
+        from_number: "+14787775799",
+        created_at: new Date(Date.UTC(2026, 11, 4, 12, 0, 200 - index)).toISOString(),
+        pending_state: null,
+        pending_group_id: null,
+        ticket_id: null,
+        tickets: null,
+        delivery_status: "delivered",
+      })),
+      texts[0],
+    ];
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
+
+    const page = html(await ConversationPage({ params }));
+
+    expect(page.textContent).toContain("1 pending text");
+    expect(page.textContent).toContain("No reply needed");
   });
 
   it("has no Convert or Add once the latest texts are in a Ticket", async () => {

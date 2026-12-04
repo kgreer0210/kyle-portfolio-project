@@ -100,16 +100,22 @@ export function relayTriageFlags(
   return flags;
 }
 
-const RELAY_EXCERPT_MAX = 300;
-
-/** A Relay alert, e.g. "[#12 Acme] can you swap the hero image?". */
+/**
+ * A Relay alert about a Portal Ticket or a client's portal or email reply,
+ * e.g. "[#12 Acme] can you swap the hero image?", with an excerpt of about
+ * 80 characters, any triage flags, and the admin Ticket link on the last
+ * line (spec #184: every alert carries an admin link).
+ */
 export function formatRelayAlert(
-  ticket: { number: number; organizationName: string },
+  ticket: { id: string; number: number; organizationName: string },
   text: string,
-  flags: string[] = [],
+  flags: string[],
+  siteUrl: string,
 ): string {
-  const alert = `[#${ticket.number} ${ticket.organizationName}] ${relayExcerpt(text)}`;
-  return flags.length > 0 ? `${alert}\n${flags.join(" · ")}` : alert;
+  const lines = [`[#${ticket.number} ${ticket.organizationName}] ${alertExcerpt(text)}`];
+  if (flags.length > 0) lines.push(flags.join(" · "));
+  lines.push(adminTicketUrl(siteUrl, ticket.id));
+  return lines.join("\n");
 }
 
 /** What a new Ticket's alert quotes: the title, then the description unless it repeats it. */
@@ -120,13 +126,6 @@ export function newTicketAlertText(ticket: { title: string; description: string 
     return description || title;
   }
   return `${title}: ${description}`;
-}
-
-function relayExcerpt(text: string): string {
-  const oneLine = text.replace(/\s+/g, " ").trim();
-  return oneLine.length <= RELAY_EXCERPT_MAX
-    ? oneLine
-    : `${oneLine.slice(0, RELAY_EXCERPT_MAX - 1).trimEnd()}…`;
 }
 
 /** How much of a client's text an alert quotes, so it reads at a glance. */

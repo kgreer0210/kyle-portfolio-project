@@ -40,7 +40,7 @@ describe("ticket desk: Relay alerts", () => {
     await followUp();
 
     expect(alertsToKyle(sms)).toEqual([
-      `[#${ticket.number} Acme] Swap the hero image: can you swap the hero image?\n⚠ likely out of scope · ⚠ urgent`,
+      `[#${ticket.number} Acme] Swap the hero image: can you swap the hero image?\n⚠ likely out of scope · ⚠ urgent\n${testSiteUrl}/admin/tickets/${ticket.id}`,
     ]);
     expect(store.relayAlerts).toEqual([
       {
@@ -82,14 +82,29 @@ describe("ticket desk: Relay alerts", () => {
 
     expect(alertsToKyle(sms)).toEqual([
       `[#${n} Acme · Jane Doe] the one on the home page\n${testSiteUrl}/admin/tickets/${ticket.id}`,
-      `[#${n} Acme] Replying from email too`,
-      `[#${n} Acme] And from the portal`,
+      `[#${n} Acme] Replying from email too\n${testSiteUrl}/admin/tickets/${ticket.id}`,
+      `[#${n} Acme] And from the portal\n${testSiteUrl}/admin/tickets/${ticket.id}`,
     ]);
     expect(store.relayAlerts.map((alert) => alert.messageId)).toEqual([
       joined.messageId,
       expect.any(String),
       expect.any(String),
     ]);
+  });
+
+  it("quotes about 80 characters of a long portal reply, then links to the Ticket", async () => {
+    const { desk, store, sms } = setup();
+    const ticket = store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone });
+    const long = "The checkout page shows the wrong total when a coupon is applied and the cart has more than three items in it";
+
+    await desk.recordClientReply({ ticketId: ticket.id, author: client, body: long, channel: "portal" });
+
+    const [alert] = alertsToKyle(sms);
+    const [line, link] = alert.split("\n");
+    expect(line.startsWith(`[#${ticket.number} Acme] The checkout page`)).toBe(true);
+    expect(line.endsWith("…")).toBe(true);
+    expect(line.length).toBeLessThanOrEqual(`[#${ticket.number} Acme] `.length + 80);
+    expect(link).toBe(`${testSiteUrl}/admin/tickets/${ticket.id}`);
   });
 
   it("never alerts about a Logged ticket, on creation or on a client message", async () => {

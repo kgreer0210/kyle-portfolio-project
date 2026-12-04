@@ -36,9 +36,10 @@ export interface ChatTicketChip {
 /**
  * An outbound text's delivery state (admin only). `not_delivered` covers
  * Twilio's failed and undelivered; `retryable` shows Try again (#189).
- * `email_fallback`: a Ticket reply that went by email instead.
+ * `email_fallback`: a Ticket reply that went by email instead. `unknown`:
+ * no status, because the send timed out or its outcome was never recorded.
  */
-export type ChatDeliveryState = "sending" | "sent" | "delivered" | "not_delivered" | "email_fallback";
+export type ChatDeliveryState = "sending" | "sent" | "delivered" | "not_delivered" | "email_fallback" | "unknown";
 
 export interface ChatDelivery {
   state: ChatDeliveryState;

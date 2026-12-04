@@ -78,7 +78,10 @@ export interface InboxConversation {
   replyNumber: string | null;
   /** The client's current pending group (No reply needed archives it), if any. */
   pendingGroupId: string | null;
-  /** The client's latest group, while any of it is in no Ticket: the action bar's. */
+  /**
+   * The action bar's group: the current pending group, or else the latest
+   * group shown, while any of it is in no Ticket.
+   */
   openGroup: InboxTextGroup | null;
   /** Older groups with texts still in no Ticket, newest first: each can be converted or added later. */
   earlierGroups: InboxTextGroup[];
@@ -118,14 +121,31 @@ type OpenTextRow = {
 };
 
 /**
+ * The client's current pending group: the group of its latest still-pending
+ * text (`desk_receive_client_text`'s choice), read from every open text,
+ * not only the texts shown. Null when nothing is pending.
+ */
+function currentPendingGroupId(rows: OpenTextRow[]): string | null {
+  let latest: OpenTextRow | null = null;
+  for (const row of rows) {
+    if (row.direction !== "in" || row.pending_state !== "pending" || row.pending_group_id === null) continue;
+    if (!latest || row.created_at > latest.created_at || (row.created_at === latest.created_at && row.id > latest.id)) {
+      latest = row;
+    }
+  }
+  return latest?.pending_group_id ?? null;
+}
+
+/**
  * The client's groups with texts in no Ticket, read apart from the shown
- * window so a long group's count and first text are whole. The latest
- * group (the group of the latest grouped text shown) is the action bar's;
- * the rest are earlier groups, newest first.
+ * window so a long group's count and first text are whole. The action
+ * bar's group is `mainGroupId` (the current pending group, or else the
+ * group of the latest grouped text shown); the rest are earlier groups,
+ * newest first.
  */
 function textGroupsOf(
   rows: OpenTextRow[],
-  latestGroupId: string | null,
+  mainGroupId: string | null,
 ): { openGroup: InboxTextGroup | null; earlierGroups: InboxTextGroup[] } {
   const open = rows
     .filter(
@@ -154,8 +174,8 @@ function textGroupsOf(
   }
   const newestFirst = [...groups.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt)).map((entry) => entry.group);
   return {
-    openGroup: newestFirst.find((group) => group.id === latestGroupId) ?? null,
-    earlierGroups: newestFirst.filter((group) => group.id !== latestGroupId),
+    openGroup: newestFirst.find((group) => group.id === mainGroupId) ?? null,
+    earlierGroups: newestFirst.filter((group) => group.id !== mainGroupId),
   };
 }
 
@@ -246,6 +266,8 @@ export async function loadInboxConversation(
       )
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false })
+      // Ties broken as the database does (`order by created_at desc, id desc`).
+      .order("id", { ascending: false })
       .limit(CONVERSATION_TEXT_LIMIT),
     supabase
       .from("contact_phone_numbers")
@@ -316,13 +338,19 @@ export async function loadInboxConversation(
   const lastFromClient = oldestFirst.findLast((text) => text.direction === "in" && text.fromNumber);
   const replyNumber =
     lastFromClient?.fromNumber && contacts.has(lastFromClient.fromNumber) ? lastFromClient.fromNumber : null;
+  // A still-pending group is always the action bar's (with No reply needed),
+  // even when it is older than the texts shown or than a newer answered group.
+  const pendingGroupId = currentPendingGroupId(openTexts);
   return {
     organizationId,
     organizationName: (organization.data as { name: string }).name,
     texts: oldestFirst,
     replyNumber,
-    pendingGroupId: oldestFirst.findLast((text) => text.pendingState === "pending")?.pendingGroupId ?? null,
-    ...textGroupsOf(openTexts, oldestFirst.findLast((text) => text.pendingGroupId !== null)?.pendingGroupId ?? null),
+    pendingGroupId,
+    ...textGroupsOf(
+      openTexts,
+      pendingGroupId ?? oldestFirst.findLast((text) => text.pendingGroupId !== null)?.pendingGroupId ?? null,
+    ),
   };
 }
 

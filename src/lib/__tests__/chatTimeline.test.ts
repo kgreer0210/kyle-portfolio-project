@@ -149,13 +149,16 @@ describe("textChatDelivery", () => {
     expect(textChatDelivery(text("failed"))).toEqual({ state: "not_delivered", detail: null, retryable: true });
   });
 
+  it("says Status unknown for a text with no status (its outcome was lost), never a plain bubble", () => {
+    expect(textChatDelivery(text(null))).toEqual({ state: "unknown" });
+  });
+
   it("offers Try again once: not on a text already retried", () => {
     expect(textChatDelivery(text("failed", { retried: true }))).toMatchObject({ retryable: false });
   });
 
-  it("shows a Ticket reply emailed instead, and nothing for a text with no status", () => {
+  it("shows a Ticket reply emailed instead", () => {
     expect(textChatDelivery(text("email_fallback"))).toEqual({ state: "email_fallback" });
-    expect(textChatDelivery(text(null))).toBeNull();
   });
 });
 

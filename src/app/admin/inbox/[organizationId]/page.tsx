@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import InboxConversationChat from "@/components/crm/chat/InboxConversationChat";
+import { isRowId } from "@/lib/adminRouteInput";
 import { requireAdminUser } from "@/lib/auth";
 import { inboxChatTimeline, textDestinationLabel } from "@/lib/chatTimeline";
 import { listClientTicketOptions, loadInboxConversation } from "@/lib/inbox";
@@ -21,6 +22,8 @@ interface ConversationPageProps {
 export default async function ConversationPage({ params }: ConversationPageProps) {
   const { organizationId } = await params;
   const { supabase } = await requireAdminUser();
+  // Not a client ID at all: nothing to read.
+  if (!isRowId(organizationId)) notFound();
   const [conversation, tickets] = await Promise.all([
     loadInboxConversation(supabase, organizationId),
     listClientTicketOptions(supabase, organizationId),
@@ -37,6 +40,7 @@ export default async function ConversationPage({ params }: ConversationPageProps
         earlierGroups={conversation.earlierGroups}
         tickets={tickets}
         sendLabel={conversation.replyNumber ? textDestinationLabel(conversation.replyNumber) : "Text client"}
+        replyNumber={conversation.replyNumber}
         disabledReason={
           conversation.replyNumber
             ? null

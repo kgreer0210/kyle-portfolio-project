@@ -105,11 +105,47 @@ describe("Inbox routes", () => {
     expect(desk.calls).toEqual([
       {
         entry: "reply",
-        input: { organizationId: ORG, requestId: ID, body: "On it", author: { id: "admin-1", email: "kyle@example.test" } },
+        input: {
+          organizationId: ORG,
+          requestId: ID,
+          body: "On it",
+          author: { id: "admin-1", email: "kyle@example.test" },
+          expectedTo: null,
+        },
       },
     ]);
     expect(response.status).toBe(422);
     expect(await response.json()).toMatchObject({ reason: "opted_out", error: expect.stringMatching(/^Not sent: /) });
+  });
+
+  it("passes the number the reply box showed, and rejects one that isn't a phone number", async () => {
+    expect(
+      (await postReply(request({ requestId: ID, body: "hi", expectedTo: "not a number" }), params(ORG))).status,
+    ).toBe(400);
+    await postReply(request({ requestId: ID, body: "hi", expectedTo: "+14785550101" }), params(ORG));
+    expect(desk.calls).toEqual([
+      expect.objectContaining({ entry: "reply", input: expect.objectContaining({ expectedTo: "+14785550101" }) }),
+    ]);
+  });
+
+  it("never answers ok for a repeat whose first send isn't known to have gone out, a reused draft, or a changed number", async () => {
+    const cases = [
+      [{ status: "in_flight", conversationMessageId: ID }, "in_flight", /still sending/i],
+      [{ status: "unknown", conversationMessageId: ID }, "unknown", /^Status unknown/],
+      [{ status: "conflict" }, "conflict", /^Not sent/],
+      [{ status: "number_changed", to: "+14785550102" }, "number_changed", /new text arrived.*check the number/i],
+    ] as const;
+    for (const [result, reason, message] of cases) {
+      desk.replyResult = result;
+      const response = await postReply(request({ requestId: ID, body: "hi" }), params(ORG));
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body).toMatchObject({ reason });
+      expect(body.error).toMatch(message);
+      expect(body.ok).toBeUndefined();
+    }
+    desk.replyResult = { status: "duplicate", conversationMessageId: ID };
+    expect((await postReply(request({ requestId: ID, body: "hi" }), params(ORG))).status).toBe(200);
   });
 
   it("answers ok for a double-submitted dismiss", async () => {
@@ -202,6 +238,15 @@ describe("Inbox Try again route", () => {
           input: { organizationId: ORG, conversationMessageId: ID, author: { id: "admin-1", email: "kyle@example.test" } },
         },
       ]);
+    }
+  });
+
+  it("never answers ok for a repeated Try again still sending or whose outcome is unknown", async () => {
+    for (const status of ["in_flight", "unknown"] as const) {
+      desk.retryResult = { status, conversationMessageId: ID };
+      const response = await postRetry(request({ conversationMessageId: ID }), params(ORG));
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ reason: status });
     }
   });
 

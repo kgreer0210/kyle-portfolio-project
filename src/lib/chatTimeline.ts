@@ -78,8 +78,9 @@ const deliveryErrorLabels: Record<string, string> = {
  * An outbound conversation text's delivery state for its bubble (admin
  * only; never put it in a client-mode timeline). Twilio's queued, accepted
  * and sending read as Sending; failed and undelivered as Not delivered,
- * with Try again until it has been retried. Null when there is no status
- * (an inbound text, or one whose send outcome is unknown).
+ * with Try again until it has been retried. An outbound text with no
+ * status (its send timed out, or its request died before recording what
+ * happened) reads Status unknown, never as a plain sent bubble.
  */
 export function textChatDelivery(
   text: Pick<InboxText, "deliveryStatus" | "deliveryErrorCode" | "retried">,
@@ -104,8 +105,8 @@ export function textChatDelivery(
     }
     case "email_fallback":
       return { state: "email_fallback" };
-    default:
-      return null;
+    case null:
+      return { state: "unknown" };
   }
 }
 
