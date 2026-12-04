@@ -435,8 +435,10 @@ called. A text from `KYLE_PERSONAL_PHONE` to the Business number
   written; a retried webhook finds the claim and sends nothing. The answer
   goes out after the claim, so a failed send is logged, never repeated.
 
-Follow-ups (`ticket_follow_ups`, kind `assignment`): the steps after an
-Unmatched assignment commits (triage, the Notion task, the welcome text) are
+Follow-ups (`ticket_follow_ups`, kind `assignment`): the steps a new Ticket
+still owes after its transaction (triage, the Notion task, the welcome
+text). Unmatched assignments no longer make one (they open no Ticket; see
+"Unmatched texts"), so only older assignments' rows use it now. They are
 claimed with `desk_claim_ticket_follow_up` (a 10-minute lease). Triage's
 result is saved on the follow-up (`ticket_follow_ups.triage`) before the
 Ticket is marked triaged, so a resume after triage still has the Notion
@@ -445,8 +447,8 @@ save leaves the Ticket untriaged and is run again; triage that is off counts
 as done) and the Notion task and welcome text didn't fail; otherwise it
 stays open. A provider error whose outcome is unknown
 (`providerOutcomeUncertain` in `rules.ts`: a timeout, a lost connection, or
-a 408/500/502/504) counts as possibly done, never as failed. Assigning again
-resumes the unfinished steps, and the daily cron (`/api/cron/notion-sync`,
+a 408/500/502/504) counts as possibly done, never as failed. Assigning such
+an older text again resumes the unfinished steps, and the daily cron (`/api/cron/notion-sync`,
 `resumeUnfinishedFollowUps`) resumes any left unfinished in the last 7 days.
 The cron runs `syncNotionTasks` first and gives the sweep a deadline inside
 `maxDuration`, so a slow sweep never delays closing Tickets done in Notion.
@@ -469,15 +471,22 @@ to the sender.
   in `relay_alerts` with `unmatched_text_id` instead of `ticket_id`.
 - Kyle assigns it to a client from `/admin/tickets/unmatched`
   (`POST /api/admin/unmatched-texts/[id]/assign`, with the contact name).
-  One transaction (`desk_assign_unmatched_texts`) saves the number to
-  `contact_phone_numbers` (refused if another client has it), opens a Text
-  Ticket from the oldest pending text from that number (the rest join it),
-  and links the inbound texts so replies go back by SMS; a failure leaves
-  nothing, and a repeat finds it already assigned. Assignments are
+  One transaction (`desk_assign_unmatched_texts_to_conversation`) saves the
+  number to `contact_phone_numbers` (refused if another client has it) and
+  moves every pending Unmatched text from that number, oldest first, into
+  the client's text conversation as Pending texts (in the client's current
+  pending group, under the client's intake lock) with their inbound texts
+  linked; a failure leaves nothing, and a repeat finds it already assigned.
+  No Ticket, triage or Notion task until Kyle converts them. Assignments are
   serialized per sender number (an advisory lock taken before any row
-  lock), so two assignments of texts from one number can't deadlock. After the response the
-  desk runs triage, the Notion task and the welcome text. No acknowledgement or Relay alert: Kyle acted himself. The
-  next text from that number matches the client automatically.
+  lock), so two assignments of texts from one number can't deadlock. After
+  the response the desk sends the welcome text if the number was newly
+  saved (once per number); assigning again re-sends one that failed. No
+  alert: Kyle acted himself. The page then shows the result with a link to
+  the client's conversation. The next text from that number matches the
+  client automatically. (`desk_assign_unmatched_texts`, which opened a
+  Ticket, stays in the database unused; a repeat of such an older
+  assignment still resumes its follow-up.)
 - A text that arrives while Kyle assigns its number can't be left behind:
   the desk looks the number up first, so `desk_record_unmatched_text`
   takes the same per-number lock as the assignment and checks

@@ -18,7 +18,8 @@ async function post(path: string, body?: unknown) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const payload = (await response.json().catch(() => ({}))) as {
-    ticketId?: string;
+    organizationId?: string;
+    moved?: number;
     error?: string;
   };
   if (!response.ok) throw new Error(payload.error || "Something went wrong.");
@@ -39,8 +40,15 @@ export default function UnmatchedTextActions({ unmatchedTextId, clients }: Unmat
     setError("");
     setBusy(true);
     try {
-      const { ticketId } = await post(`${base}/assign`, { organizationId, contactName });
-      router.push(ticketId ? `/admin/tickets/${ticketId}` : "/admin/tickets");
+      const result = await post(`${base}/assign`, { organizationId, contactName });
+      // Back to this page with the result: the moved texts leave the list
+      // and a link to the client's conversation shows.
+      const query = new URLSearchParams({
+        assigned: result.organizationId ?? organizationId,
+        moved: String(result.moved ?? 1),
+      });
+      router.replace(`/admin/tickets/unmatched?${query}`);
+      setBusy(false);
     } catch (assignError) {
       setError(assignError instanceof Error ? assignError.message : "Unable to assign the text.");
       setBusy(false);

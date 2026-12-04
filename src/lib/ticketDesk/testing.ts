@@ -109,6 +109,11 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly followUps: Map<string, TicketFollowUp & { claimed: boolean; done: boolean }>;
   /** Let every live follow-up claim's lease run out (a crashed request). */
   expireFollowUpClaims(): void;
+  /**
+   * Seed a Ticket's unfinished follow-up (`ticket_follow_ups`), as an
+   * assignment from before the Inbox left it: unclaimed and not done.
+   */
+  seedTicketFollowUp(ticketId: string, followUp?: { welcomePhone?: string | null }): void;
   /** Seed a keyword row in `sms_consents`, as an earlier STOP or START would. */
   recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
   /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
@@ -416,6 +421,17 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         },
         seed,
       );
+    },
+
+    seedTicketFollowUp(ticketId, followUp = {}) {
+      followUps.set(ticketId, {
+        ticketId,
+        kind: "assignment",
+        welcomePhone: followUp.welcomePhone ?? null,
+        claimed: false,
+        done: false,
+        triage: null,
+      });
     },
 
     seedTextTicket({ fromNumber, ...seed }) {
@@ -1060,8 +1076,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return true;
     },
 
-    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, titles, at }) {
-      // One transaction, like desk_assign_unmatched_texts: all or nothing.
+    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, at }) {
+      // One transaction, like desk_assign_unmatched_texts_to_conversation: all or nothing.
       const clicked = unmatchedTexts.find((entry) => entry.id === unmatchedTextId);
       if (!clicked) return { status: "not_found" };
       if (clicked.outcome !== "pending") {
@@ -1069,53 +1085,33 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       }
       const owner = contactPhones.find((entry) => entry.phoneE164 === clicked.fromNumber);
       if (owner && owner.organizationId !== organizationId) return { status: "number_taken" };
+      if (!owner) contactPhones.push({ organizationId, contactName, phoneE164: clicked.fromNumber });
 
-      const pending = unmatchedTexts
+      const held = unmatchedTexts
         .filter((entry) => entry.fromNumber === clicked.fromNumber && entry.outcome === "pending")
         .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt));
-      const first = pending[0];
-      const ticket = insertTicket({
-        organizationId,
-        createdBy: null,
-        type: "request",
-        channel: "text",
-        priority: "normal",
-        category: null,
-        title: titles[first.id] || "Text message",
-        description: first.body,
-        createdAt: at,
-      });
-      if (!owner) contactPhones.push({ organizationId, contactName, phoneE164: clicked.fromNumber });
-      for (const text of pending) {
-        const message =
-          text === first
-            ? null
-            : insertMessage({
-                ticketId: ticket.id,
-                organizationId,
-                authorId: null,
-                visibility: "public",
-                channel: "text",
-                body: text.body,
-                isSystem: false,
-                createdAt: text.receivedAt,
-              });
+      // Under the client's intake lock: the client's current pending group, or a new one.
+      const pendingGroupId =
+        conversationMessages.find(
+          (entry) => entry.organizationId === organizationId && entry.pendingState === "pending",
+        )?.pendingGroupId ?? `pending-group-${(pendingGroupSeq += 1)}`;
+      for (const text of held) {
+        const saved = insertConversationMessage({
+          organizationId,
+          direction: "in",
+          body: text.body,
+          fromNumber: text.fromNumber,
+          providerMessageId: text.providerMessageId,
+          pendingState: "pending",
+          pendingGroupId,
+          createdAt: text.receivedAt,
+        });
         const inbound = inboundTexts.find((entry) => entry.providerMessageId === text.providerMessageId);
-        if (inbound) {
-          Object.assign(inbound, { ticketId: ticket.id, messageId: message?.id ?? null, opensTicket: !message });
-        }
-        Object.assign(text, { outcome: "assigned", organizationId, ticketId: ticket.id, resolvedAt: at });
+        if (inbound) inbound.conversationMessageId = saved.id;
+        Object.assign(text, { outcome: "assigned", organizationId, ticketId: null, resolvedAt: at });
       }
-      followUps.set(ticket.id, {
-        ticketId: ticket.id,
-        kind: "assignment",
-        welcomePhone: owner ? null : clicked.fromNumber,
-        claimed: false,
-        done: false,
-        triage: null,
-      });
       maybeLoseResponse();
-      return { status: "assigned", ticket: { ...tickets.get(ticket.id)! }, savedContact: !owner };
+      return { status: "assigned", savedContact: !owner, moved: held.length, pendingGroupId };
     },
   };
   return store;

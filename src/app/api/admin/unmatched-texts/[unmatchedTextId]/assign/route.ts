@@ -8,7 +8,7 @@ import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import type { BillingType } from "@/types/crm";
 import { errorSummary } from "@/lib/safeError";
 
-// Triage (an LLM call) runs after the response.
+// The welcome text (and, for an older assignment, triage) runs after the response.
 export const maxDuration = 60;
 
 interface RouteParams {
@@ -24,7 +24,8 @@ const bodySchema = z.object({
 
 /**
  * Kyle assigned an Unmatched text to a client: the desk saves the number to
- * a contact and opens a Text Ticket from the text.
+ * a contact and moves the held texts into the client's conversation as
+ * Pending texts. No Ticket opens until Kyle converts them.
  */
 export async function POST(request: NextRequest, { params }: RouteParams) {
   try {
@@ -64,13 +65,16 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     switch (result.status) {
       case "assigned":
-        // Triage, the Notion task and the welcome text run after the response.
+        // The welcome text runs after the response.
         after(result.followUp);
-        return NextResponse.json({ ticketId: result.ticket.id }, { status: 201 });
+        return NextResponse.json(
+          { organizationId: result.organizationId, moved: result.moved },
+          { status: 201 },
+        );
       case "not_found":
         return jsonError("That text no longer exists.", 404);
       case "already_resolved":
-        // Assigned by an earlier attempt whose follow-up didn't finish: resume it.
+        // Assigned by an earlier attempt: send what it may still owe.
         if (result.followUp) after(result.followUp);
         return jsonError(`That text was already ${result.outcome}.`, 409);
       case "number_taken":

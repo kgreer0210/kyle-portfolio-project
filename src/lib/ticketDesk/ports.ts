@@ -514,19 +514,21 @@ export interface TicketStore {
     options: { expectedOutcome: UnmatchedTextOutcome },
   ): Promise<boolean>;
   /**
-   * Assign a pending Unmatched text, in one transaction: save its number to
-   * a contact of the client (unless already saved there), open a Text
-   * Ticket from the oldest pending text from that number (`titles` gives
-   * each text's Ticket title), add the rest as client messages, link their
-   * inbound texts, mark them all assigned, and record the new Ticket's
-   * follow-up. Returns the new Ticket (no read after the commit). Writes
-   * nothing unless it returns `assigned`.
+   * Assign a pending Unmatched text, in one transaction
+   * (`desk_assign_unmatched_texts_to_conversation`): save its number to a
+   * contact of the client (unless already saved there), then move every
+   * pending Unmatched text from that number, oldest first, into the
+   * client's text conversation as Pending texts (in the client's current
+   * pending group, or a new one), link their inbound texts to them and
+   * mark them all assigned. No Ticket opens. Serialized with the number's
+   * texts and the client's intake, so a text arriving meanwhile is
+   * either moved or routed as a client text. Writes nothing unless it
+   * returns `assigned`.
    */
   assignUnmatchedTexts(input: {
     unmatchedTextId: string;
     organizationId: string;
     contactName: string;
-    titles: Record<string, string>;
     at: string;
   }): Promise<AssignUnmatchedTextsOutcome>;
 
@@ -653,7 +655,14 @@ export type ClientTextConfirmation =
   | { status: "wrong_client" | "not_client_number" | "texting_off" | "opted_out" };
 
 export type AssignUnmatchedTextsOutcome =
-  | { status: "assigned"; ticket: DeskTicket; savedContact: boolean }
+  | {
+      status: "assigned";
+      /** Whether the number was newly saved here (so it gets the welcome text). */
+      savedContact: boolean;
+      /** How many held texts became Pending texts, and their pending group. */
+      moved: number;
+      pendingGroupId: string;
+    }
   | { status: "not_found" }
   | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> }
   | { status: "number_taken" };

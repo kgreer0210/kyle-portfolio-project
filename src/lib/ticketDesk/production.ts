@@ -782,28 +782,28 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return Boolean(data);
     },
 
-    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, titles, at }) {
-      const { data, error } = await supabase.rpc("desk_assign_unmatched_texts", {
+    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, at }) {
+      const { data, error } = await supabase.rpc("desk_assign_unmatched_texts_to_conversation", {
         p_unmatched_text_id: unmatchedTextId,
         p_organization_id: organizationId,
         p_contact_name: contactName,
-        p_titles: titles,
         p_at: at,
       });
       if (error) throw safeOperationError("assign unmatched texts", error);
       const row = ((data ?? []) as Array<{
         out_status: string;
         out_saved_contact: boolean;
-        out_ticket: Record<string, unknown> | null;
+        out_moved: number;
+        out_pending_group_id: string | null;
       }>)[0];
       switch (row?.out_status) {
         case "assigned":
-          // The RPC returns the new Ticket itself (no read after the commit).
-          if (!row.out_ticket) throw new SafeOperationError("assign unmatched texts");
+          if (!row.out_pending_group_id) throw new SafeOperationError("assign unmatched texts");
           return {
             status: "assigned",
-            ticket: toDeskTicket(row.out_ticket),
             savedContact: row.out_saved_contact,
+            moved: row.out_moved,
+            pendingGroupId: row.out_pending_group_id,
           };
         case "assigned_already":
           return { status: "already_resolved", outcome: "assigned" };
