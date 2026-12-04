@@ -94,12 +94,15 @@ describe("Twilio status callback route", () => {
     expect(desk.calls).toEqual([{ providerMessageId: "SMout1", status: "undelivered", errorCode: "30003" }]);
   });
 
-  it("answers 2xx for a callback the desk ignores, so Twilio doesn't retry it", async () => {
-    desk.result = { status: "unknown" };
-    const rawBody = form({ MessageSid: "SMnobody", ErrorCode: "" });
+  it("answers 2xx for a callback the desk staged or ignored, so Twilio doesn't retry it", async () => {
+    for (const status of ["staged", "ignored", "stale"]) {
+      desk.calls.length = 0;
+      desk.result = { status };
+      const rawBody = form({ MessageSid: "SMnobody", ErrorCode: "" });
 
-    expect((await post(rawBody, sign(rawBody))).status).toBe(204);
-    expect(desk.calls).toEqual([{ providerMessageId: "SMnobody", status: "undelivered", errorCode: null }]);
+      expect((await post(rawBody, sign(rawBody))).status).toBe(204);
+      expect(desk.calls).toEqual([{ providerMessageId: "SMnobody", status: "undelivered", errorCode: null }]);
+    }
 
     const noSid = form({ MessageSid: "" });
     expect((await post(noSid, sign(noSid))).status).toBe(204);
