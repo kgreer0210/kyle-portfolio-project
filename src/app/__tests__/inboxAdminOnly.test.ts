@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 
 // The Inbox's text conversations are admin-only data (spec #184): clients
@@ -22,6 +22,57 @@ function sourceFiles(dir: string): string[] {
     return /\.(ts|tsx)$/.test(name) ? [path] : [];
   });
 }
+
+// A query on either table, through any Supabase client.
+const conversationQuery = /\.from\(\s*["'`]text_conversation(s|_messages)["'`]\s*\)/;
+
+const extensions = [".ts", ".tsx", "/index.ts", "/index.tsx"];
+
+/** A local import's file, or null for a package. */
+function resolveImport(from: string, specifier: string): string | null {
+  let base: string;
+  if (specifier.startsWith("@/")) base = join(root, "src", specifier.slice(2));
+  else if (specifier.startsWith(".")) base = join(dirname(from), specifier);
+  else return null;
+  if (/\.(ts|tsx)$/.test(base)) return base;
+  for (const extension of extensions) {
+    try {
+      if (statSync(base + extension).isFile()) return base + extension;
+    } catch {
+      // Try the next one.
+    }
+  }
+  return null;
+}
+
+/** Every local module the entry files load, themselves included. */
+function importGraph(entries: string[]): string[] {
+  const seen = new Set<string>();
+  const queue = [...entries];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const source = readFileSync(file, "utf8");
+    // `import type` / `export type` are erased at build time and load nothing.
+    const specifiers = [
+      ...[...source.matchAll(/\b(?:import|export)\s+(type\s+)?[^;'"]*?\bfrom\s*["']([^"']+)["']/g)]
+        .filter((match) => !match[1])
+        .map((match) => match[2]),
+      ...[...source.matchAll(/\bimport\s*(?:\(\s*)?["']([^"']+)["']/g)].map((match) => match[1]),
+    ];
+    for (const specifier of specifiers) {
+      const resolved = resolveImport(file, specifier);
+      if (resolved && !seen.has(resolved)) queue.push(resolved);
+    }
+  }
+  return [...seen];
+}
+
+// The one module the portal loads that may query a conversation table: its
+// admin mode does, and its client mode never does (proven with a recording
+// client in src/lib/__tests__/ticketChatData.test.ts).
+const audienceGatedLoaders = ["src/lib/ticketChatData.ts"];
 
 describe("text conversations are admin-only", () => {
   const sql = allMigrations();
@@ -49,5 +100,30 @@ describe("text conversations are admin-only", () => {
       .filter((file) => /text_conversation|ConversationMessage/.test(readFileSync(file, "utf8")))
       .map((file) => relative(root, file));
     expect(offenders).toEqual([]);
+  });
+
+  it("is never queried by anything the portal's pages load, except the audience-gated Ticket chat loader", () => {
+    const pages = sourceFiles(join(root, "src/app/portal"));
+    expect(pages.length).toBeGreaterThan(0);
+    const offenders = importGraph(pages)
+      .filter((file) => conversationQuery.test(readFileSync(file, "utf8")))
+      .map((file) => relative(root, file));
+    expect(offenders.filter((file) => !audienceGatedLoaders.includes(file))).toEqual([]);
+  });
+
+  it("is never queried by browser code", () => {
+    const offenders = sourceFiles(join(root, "src"))
+      .filter((file) => {
+        const source = readFileSync(file, "utf8");
+        return /^\s*["']use client["']/.test(source) && /text_conversation|ConversationMessage/.test(source);
+      })
+      .map((file) => relative(root, file));
+    expect(offenders).toEqual([]);
+  });
+
+  it("follows imports into src/lib (the guard itself works)", () => {
+    const graph = importGraph([join(root, "src/app/admin/inbox/page.tsx")]).map((file) => relative(root, file));
+    expect(graph).toContain("src/lib/inbox.ts");
+    expect(conversationQuery.test(readFileSync(join(root, "src/lib/inbox.ts"), "utf8"))).toBe(true);
   });
 });

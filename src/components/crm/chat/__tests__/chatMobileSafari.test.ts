@@ -99,11 +99,23 @@ describe("chat view on mobile Safari", () => {
     }
   });
 
+  it("gives the portal's Ticket chat the same full-height view, inset clear of the page's bottom padding", () => {
+    const client = source("ClientTicketChat.tsx");
+    expect(client).toMatch(/<ChatView\s[\s\S]*mode="client"/);
+    expect(client).toContain('bottomGap="1.5rem"');
+    // Not `fullHeight={false}`: the view fills the visible viewport (dvh chain above).
+    expect(client).not.toContain("fullHeight={false}");
+    // A long Ticket title wraps in the header instead of widening the page.
+    const page = readFileSync(join(__dirname, "../../../../app/portal/tickets/[ticketId]/page.tsx"), "utf8");
+    expect(page).toMatch(/<h1 className="[^"]*\[overflow-wrap:anywhere\]/);
+  });
+
   it("depends on no :has() selector", () => {
     const chatRules = css.slice(css.indexOf("/* Chat view"));
     expect(chatRules).not.toContain(":has(");
     expect(source("ChatView.tsx")).not.toContain("has-[");
     expect(source("ChatComposer.tsx")).not.toContain("has-[");
     expect(source("TicketChat.tsx")).not.toContain("has-[");
+    expect(source("ClientTicketChat.tsx")).not.toContain("has-[");
   });
 });
