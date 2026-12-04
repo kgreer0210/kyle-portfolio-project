@@ -179,6 +179,32 @@ describe("ticket desk: Convert to Ticket", () => {
     expect(next).toMatchObject({ status: "joined", ticket: { id: result.ticket.id } });
   });
 
+  it("converts texts an Unmatched assignment moved into the conversation, texting replies back to that number", async () => {
+    const world = setup();
+    const stranger = "+14785550188";
+    const received = await world.desk.receiveClientText(text("this is Bob, the form is broken", stranger));
+    if (received.status !== "unmatched") throw new Error(received.status);
+    const assigned = await world.desk.assignUnmatchedText({
+      unmatchedTextId: received.unmatchedText.id,
+      organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
+      contactName: "Bob",
+    });
+    if (assigned.status !== "assigned") throw new Error(assigned.status);
+
+    const result = await convert(world);
+    if (result.status !== "converted") throw new Error(result.status);
+    await world.desk.recordKyleReply({
+      ticketId: result.ticket.id,
+      author: kyle,
+      body: "On it, Bob",
+      channel: "portal",
+      visibility: "public",
+    });
+
+    expect(result.ticket.title).toBe("this is Bob, the form is broken");
+    expect(clientTexts(world.sms.sent)).toContainEqual({ to: stranger, body: "On it, Bob" });
+  });
+
   it("is not found for another client's group", async () => {
     const world = setup();
     await world.desk.receiveClientText(text("hello"));

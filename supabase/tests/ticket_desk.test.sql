@@ -1995,40 +1995,180 @@ begin
     'service_role can archive pending texts';
 end $$;
 
--- 28. Convert to Ticket and Add to Ticket (#188): a pending group opens one
+-- 28. Unmatched assignment to the Inbox
+--     (desk_assign_unmatched_texts_to_conversation): the number is saved
+--     and every held text from it becomes a Pending text in the client's
+--     conversation, in the client's current pending group. No Ticket and no
+--     follow-up; a repeat changes nothing; a number another client has is
+--     refused with nothing written.
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c007', 'Initrode', 'initrode');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c007', 'Peter', '+14785550701');
+insert into public.inbound_texts (provider_message_id, from_number, received_at)
+values
+  ('SMunin1', '+14785550799', '2026-12-04 12:00Z'),
+  ('SMunin2', '+14785550799', '2026-12-04 12:05Z'),
+  ('SMunin3', '+14785550898', '2026-12-04 12:06Z'),
+  ('SMunin5', '+14785550701', '2026-12-04 12:07Z');
+insert into public.unmatched_texts (id, provider_message_id, from_number, body, received_at)
+values
+  ('00000000-0000-0000-0000-000000000071', 'SMunin1', '+14785550799', 'hi this is Milton', '2026-12-04 12:00Z'),
+  ('00000000-0000-0000-0000-000000000072', 'SMunin2', '+14785550799', 'my stapler', '2026-12-04 12:05Z'),
+  ('00000000-0000-0000-0000-000000000073', 'SMunin3', '+14785550898', 'race me', '2026-12-04 12:06Z'),
+  -- Held before Peter's number was saved to Initrode.
+  ('00000000-0000-0000-0000-000000000074', 'SMunin5', '+14785550701', 'old text', '2026-12-04 12:07Z');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
+  r record;
+  v_group uuid;
+  v_tickets int := (select count(*) from public.tickets);
+  v_follow_ups int := (select count(*) from public.ticket_follow_ups);
+begin
+  -- Peter already has a pending text: the moved texts join its group.
+  select * into r from public.desk_receive_client_text(
+    'SMpeter1', '+14785550701', null, '2026-12-04 11:30Z', v_org, 'got it, thanks');
+  assert r.out_status = 'pending', 'assign to inbox: fixture text is pending';
+  v_group := r.out_pending_group_id;
+
+  -- Globex can't take a number Initrode has; nothing is written.
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-000000000074', '00000000-0000-0000-0000-00000000c002', 'Peter',
+    '2026-12-04 13:00Z');
+  assert r.out_status = 'number_taken', 'assign to inbox: taken number refused';
+  assert (select outcome from public.unmatched_texts where provider_message_id = 'SMunin5') = 'pending',
+    'assign to inbox number_taken: text stays pending';
+  assert not exists (select 1 from public.text_conversation_messages where provider_message_id = 'SMunin5'),
+    'assign to inbox number_taken: nothing moved';
+
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-000000000072', v_org, 'Milton', '2026-12-04 13:00Z');
+  assert r.out_status = 'assigned', 'assign to inbox: assigned';
+  assert r.out_saved_contact, 'assign to inbox: number newly saved';
+  assert r.out_moved = 2, 'assign to inbox: both held texts moved';
+  assert r.out_pending_group_id = v_group, 'assign to inbox: joins the client''s pending group';
+  assert (select organization_id from public.contact_phone_numbers where phone_e164 = '+14785550799') = v_org,
+    'assign to inbox: number saved to the client';
+  assert (select count(*) from public.text_conversation_messages m
+          join public.text_conversations c on c.id = m.conversation_id
+          where c.organization_id = v_org and m.from_number = '+14785550799'
+            and m.pending_state = 'pending' and m.pending_group_id = v_group
+            and m.ticket_id is null and m.direction = 'in') = 2,
+    'assign to inbox: two Pending texts in the client''s conversation';
+  assert (select created_at from public.text_conversation_messages where provider_message_id = 'SMunin1')
+    = '2026-12-04 12:00Z'::timestamptz, 'assign to inbox: keeps when the text arrived';
+  assert (select count(*) from public.inbound_texts i
+          join public.text_conversation_messages m on m.id = i.conversation_message_id
+          where i.provider_message_id in ('SMunin1', 'SMunin2')
+            and m.provider_message_id = i.provider_message_id) = 2,
+    'assign to inbox: inbound texts linked to their conversation messages';
+  assert (select count(*) from public.unmatched_texts
+          where from_number = '+14785550799' and outcome = 'assigned' and organization_id = v_org
+            and ticket_id is null and resolved_at = '2026-12-04 13:00Z') = 2,
+    'assign to inbox: both texts assigned, with no Ticket';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-04 12:05Z'::timestamptz, 'assign to inbox: conversation is as recent as the latest text';
+  assert (select count(*) from public.tickets) = v_tickets, 'assign to inbox: no Ticket';
+  assert (select count(*) from public.ticket_follow_ups) = v_follow_ups, 'assign to inbox: no follow-up';
+
+  -- Again: already assigned, nothing new.
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-000000000071', v_org, 'Milton', '2026-12-04 13:01Z');
+  assert r.out_status = 'assigned_already', 'assign to inbox retry: already assigned';
+  assert (select count(*) from public.text_conversation_messages
+          where from_number = '+14785550799') = 2, 'assign to inbox retry: nothing moved twice';
+
+  -- The next text from the number is a client text, pending with the rest.
+  select * into r from public.desk_receive_client_text(
+    'SMunin4', '+14785550799', null, '2026-12-04 13:05Z', v_org, 'still about the stapler');
+  assert r.out_status = 'pending' and r.out_pending_group_id = v_group,
+    'assign to inbox: the next text joins the same pending group';
+
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    gen_random_uuid(), v_org, 'Nobody', '2026-12-04 13:00Z');
+  assert r.out_status = 'not_found', 'assign to inbox: unknown text';
+end $$;
+reset role;
+
+do $$
+begin
+  assert has_function_privilege('service_role',
+    'public.desk_assign_unmatched_texts_to_conversation(uuid, uuid, text, timestamptz)', 'execute'),
+    'service_role can assign to the inbox';
+  assert not has_function_privilege('authenticated',
+    'public.desk_assign_unmatched_texts_to_conversation(uuid, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot assign to the inbox';
+  assert not has_function_privilege('anon',
+    'public.desk_assign_unmatched_texts_to_conversation(uuid, uuid, text, timestamptz)', 'execute'),
+    'anon cannot assign to the inbox';
+end $$;
+
+-- 28b. The race: the assignment's transaction is still open (it holds the
+--      number's lock). A text from that number arriving now waits for it,
+--      then sees the saved number ('matched') instead of becoming Unmatched.
+begin;
+set local role service_role;
+select out_status from public.desk_assign_unmatched_texts_to_conversation(
+  '00000000-0000-0000-0000-000000000073', '00000000-0000-0000-0000-00000000c007', 'Bob',
+  '2026-12-04 13:10Z') \g /dev/null
+select dblink_connect('racer7', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer7', $q$
+  select out_status from public.desk_record_unmatched_text(
+    'SMunrace7', '+14785550898', 'are you there', '2026-12-04 13:10:01Z')
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer7') = 1, 'assign race: the text waits for the number''s lock';
+end $$;
+commit;
+do $$
+declare
+  v_status text;
+begin
+  select s into v_status from dblink_get_result('racer7') as x(s text);
+  assert v_status = 'matched', 'assign race: the text is routed as a client text';
+  assert not exists (select 1 from public.unmatched_texts where provider_message_id = 'SMunrace7'),
+    'assign race: nothing recorded as Unmatched';
+end $$;
+select dblink_disconnect('racer7') \g /dev/null
+
+-- 29. Convert to Ticket and Add to Ticket (#188): a pending group opens one
 --     Text Ticket (the oldest text its opener, the rest messages, claims
 --     linked, a 'convert' follow-up), or joins a Ticket of the same client
 --     (Done reopens and its Notion reset is marked). Texts already in a
 --     Ticket are never moved again; answered and archived ones still are.
 insert into public.organizations (id, name, slug)
 values
-  ('00000000-0000-0000-0000-00000000c007', 'Raviga', 'raviga'),
-  ('00000000-0000-0000-0000-00000000c008', 'Endframe', 'endframe');
+  ('00000000-0000-0000-0000-00000000c009', 'Raviga', 'raviga'),
+  ('00000000-0000-0000-0000-00000000c00a', 'Endframe', 'endframe');
 insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
-values ('00000000-0000-0000-0000-00000000c007', 'Laurie', '+14785550701');
+values ('00000000-0000-0000-0000-00000000c009', 'Laurie', '+14785550901');
 insert into public.tickets (id, organization_id, created_by, channel, status, title, description, done_at, last_activity_at)
 values
-  ('00000000-0000-0000-0000-00000000c7f1'::uuid, '00000000-0000-0000-0000-00000000c007', null,
+  ('00000000-0000-0000-0000-00000000c9f1'::uuid, '00000000-0000-0000-0000-00000000c009', null,
     'portal', 'done', 'Old work', 'done', '2026-12-04 09:00Z', '2026-12-04 09:00Z'),
-  ('00000000-0000-0000-0000-00000000c8f2'::uuid, '00000000-0000-0000-0000-00000000c008', null,
+  ('00000000-0000-0000-0000-00000000caf2'::uuid, '00000000-0000-0000-0000-00000000c00a', null,
     'portal', 'done', 'Not theirs', 'x', '2026-12-04 09:00Z', '2026-12-04 09:00Z');
 insert into public.ticket_notion_tasks (ticket_id, organization_id, notion_task_id, notion_status)
-values ('00000000-0000-0000-0000-00000000c7f1', '00000000-0000-0000-0000-00000000c007', 'task-f1', 'Done');
+values ('00000000-0000-0000-0000-00000000c9f1', '00000000-0000-0000-0000-00000000c009', 'task-f1', 'Done');
 set role service_role;
 do $$
 declare
-  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
-  v_done uuid := '00000000-0000-0000-0000-00000000c7f1'::uuid;
+  v_org uuid := '00000000-0000-0000-0000-00000000c009'::uuid;
+  v_done uuid := '00000000-0000-0000-0000-00000000c9f1'::uuid;
   r record;
   v_group uuid;
   v_ticket uuid;
 begin
   -- Two pending texts, then convert.
   select * into r from public.desk_receive_client_text(
-    'SMconv1', '+14785550701', null, '2026-12-04 12:00Z', v_org, 'hey');
+    'SMconv1', '+14785550901', null, '2026-12-04 12:00Z', v_org, 'hey');
   v_group := r.out_pending_group_id;
   perform public.desk_receive_client_text(
-    'SMconv2', '+14785550701', null, '2026-12-04 12:01Z', v_org, 'the form is broken');
+    'SMconv2', '+14785550901', null, '2026-12-04 12:01Z', v_org, 'the form is broken');
   select * into r from public.desk_convert_pending_texts(v_org, v_group, '  Form broken  ', '2026-12-04 12:05Z');
   assert r.out_status = 'converted', 'convert: converted, got ' || coalesce(r.out_status, 'null');
   v_ticket := r.out_ticket_id;
@@ -2063,12 +2203,12 @@ begin
   -- An archived text joins a Done Ticket, which reopens.
   update public.tickets set status = 'done', done_at = '2026-12-04 12:07Z' where id = v_ticket;
   select * into r from public.desk_receive_client_text(
-    'SMconv3', '+14785550701', null, '2026-12-04 12:10Z', v_org, 'thanks!');
+    'SMconv3', '+14785550901', null, '2026-12-04 12:10Z', v_org, 'thanks!');
   v_group := r.out_pending_group_id;
   assert r.out_status = 'pending', 'attach: the text is pending (no Open Ticket)';
   assert public.desk_archive_pending_group(v_org, v_group) = 'archived', 'attach: archived first';
   select * into r from public.desk_attach_pending_texts(
-    v_org, v_group, '00000000-0000-0000-0000-00000000c8f2'::uuid, '2026-12-04 12:11Z');
+    v_org, v_group, '00000000-0000-0000-0000-00000000caf2'::uuid, '2026-12-04 12:11Z');
   assert r.out_status = 'ticket_not_found', 'attach: another client''s Ticket is refused';
   assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMconv3')
     = 'archived', 'attach refused: nothing moved';

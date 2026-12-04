@@ -118,9 +118,9 @@ describe("Supabase ticket store: receiveClientTextIntake", () => {
 });
 
 describe("Supabase ticket store: assignUnmatchedTexts", () => {
-  it("assignUnmatchedTexts returns the assigned Ticket the RPC created, with no separate read", async () => {
-    const { store, from } = storeWith({
-      data: [{ out_status: "assigned", out_ticket_id: ticketRow.id, out_saved_contact: true, out_ticket: ticketRow }],
+  it("assignUnmatchedTexts moves the texts in one RPC and maps its answer, with no table read", async () => {
+    const { store, rpc, from } = storeWith({
+      data: [{ out_status: "assigned", out_saved_contact: true, out_moved: 2, out_pending_group_id: "g-1" }],
       error: null,
     });
 
@@ -128,16 +128,33 @@ describe("Supabase ticket store: assignUnmatchedTexts", () => {
       unmatchedTextId: "u-1",
       organizationId: ticketRow.organization_id,
       contactName: "Jane",
-      titles: {},
       at: claim.receivedAt,
     });
 
-    expect(result).toEqual({
-      status: "assigned",
-      ticket: expect.objectContaining({ id: ticketRow.id, organizationName: "Acme" }),
-      savedContact: true,
+    expect(result).toEqual({ status: "assigned", savedContact: true, moved: 2, pendingGroupId: "g-1" });
+    expect(rpc).toHaveBeenCalledWith("desk_assign_unmatched_texts_to_conversation", {
+      p_unmatched_text_id: "u-1",
+      p_organization_id: ticketRow.organization_id,
+      p_contact_name: "Jane",
+      p_at: claim.receivedAt,
     });
     expect(from).not.toHaveBeenCalled();
+  });
+
+  it("assignUnmatchedTexts maps the RPC's refusals", async () => {
+    const input = { unmatchedTextId: "u-1", organizationId: "o", contactName: "Jane", at: claim.receivedAt };
+    for (const [status, expected] of [
+      ["assigned_already", { status: "already_resolved", outcome: "assigned" }],
+      ["ignored_already", { status: "already_resolved", outcome: "ignored" }],
+      ["number_taken", { status: "number_taken" }],
+      ["not_found", { status: "not_found" }],
+    ] as const) {
+      const { store } = storeWith({
+        data: [{ out_status: status, out_saved_contact: false, out_moved: 0, out_pending_group_id: null }],
+        error: null,
+      });
+      expect(await store.assignUnmatchedTexts(input)).toEqual(expected);
+    }
   });
 });
 

@@ -27,22 +27,25 @@ function setup() {
 
 type World = ReturnType<typeof setup>;
 
-/** An Unmatched text assigned to Acme, its follow-up not run yet. */
+/**
+ * A new Text Ticket whose follow-up (triage, the Notion task) is still
+ * owed, not run yet. `followUp` runs it the way the daily sweep does.
+ */
 async function assignedTicket(world: World) {
-  const recorded = await world.desk.receiveClientText({
-    from: "+14785550999",
-    body: "Separate thing: our domain renews next week",
-    providerMessageId: "SMstranger",
-    mediaCount: 0,
+  const ticket = world.store.seedTextTicket({
+    organizationId: "org-1",
+    fromNumber: janePhone,
+    title: "Separate thing: our domain renews next week",
+    description: "Separate thing: our domain renews next week",
+    aiTriagedAt: null,
   });
-  if (recorded.status !== "unmatched") throw new Error(recorded.status);
-  const assigned = await world.desk.assignUnmatchedText({
-    unmatchedTextId: recorded.unmatchedText.id,
-    organization: acme,
-    contactName: "Bob",
-  });
-  if (assigned.status !== "assigned") throw new Error(assigned.status);
-  return assigned;
+  world.store.seedTicketFollowUp(ticket.id);
+  return {
+    ticket,
+    followUp: async () => {
+      await world.desk.resumeUnfinishedFollowUps();
+    },
+  };
 }
 
 function toKyle(world: World) {
