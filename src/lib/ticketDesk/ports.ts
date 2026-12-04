@@ -855,9 +855,10 @@ export type RelayReplyRejection =
   /** IGNORE for an Unmatched text that was already assigned. */
   | "already_assigned"
   /**
-   * A plain reply while Kyle's latest alert is pending (its send's outcome
-   * was never recorded): it may answer that alert, so it isn't routed by
-   * an older one. A `#12` reply still works.
+   * A plain reply, bare `#ok`, `#new` or IGNORE while any Relay alert from
+   * the last 7 days is still pending (its send's outcome was never
+   * recorded): it may answer that alert, so it isn't routed by the latest
+   * one. `#12`, `#ok H7` and `#H7 …` name their target and still work.
    */
   | "unconfirmed_alert"
   /**
