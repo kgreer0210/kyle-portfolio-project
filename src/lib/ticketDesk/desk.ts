@@ -449,6 +449,19 @@ function logNotionFailure(what: string) {
   return logFailure(`Notion ${what} failed`);
 }
 
+/** The opt-out or texting-switch lookup failed: the provider was never called, so nothing went out. */
+class PreSendCheckFailed extends Error {
+  constructor(cause: unknown) {
+    super("text eligibility check failed", { cause });
+    this.name = "PreSendCheckFailed";
+  }
+}
+
+/** Whether a failed send may still have gone out: only once the provider was called. */
+function sendMayHaveGoneOut(error: unknown): boolean {
+  return !(error instanceof PreSendCheckFailed) && providerOutcomeUncertain(error);
+}
+
 /**
  * The SMS gateway as the desk sees it: nothing reaches a number that texted
  * STOP (until START) or is saved with texting turned off. Every desk text
@@ -458,11 +471,19 @@ function logNotionFailure(what: string) {
 function withOptOuts(gateway: SmsGateway, store: TicketStore) {
   return {
     async send(message: OutboundSms) {
-      if (await store.isTextOptedOut(message.to)) {
+      let optedOut: boolean;
+      let textingOff: boolean;
+      try {
+        optedOut = await store.isTextOptedOut(message.to);
+        textingOff = !optedOut && (await store.isTextingDisabled(message.to));
+      } catch (error) {
+        throw new PreSendCheckFailed(error);
+      }
+      if (optedOut) {
         console.info("[ticket-desk] text to an opted-out number suppressed");
         return { providerMessageId: null, optedOut: true, textingOff: false };
       }
-      if (await store.isTextingDisabled(message.to)) {
+      if (textingOff) {
         console.info("[ticket-desk] text to a number with texting off suppressed");
         return { providerMessageId: null, optedOut: false, textingOff: true };
       }
@@ -787,7 +808,7 @@ export function createTicketDesk(ports: DeskPorts) {
       sent = await sms.send({ to: claim.to, body: claim.body, statusCallbackUrl });
     } catch (error) {
       logFailure(`${what} text failed`)(error);
-      if (providerOutcomeUncertain(error)) {
+      if (sendMayHaveGoneOut(error)) {
         await finish("uncertain", null);
         return {
           status: "sent",
@@ -995,7 +1016,7 @@ export function createTicketDesk(ports: DeskPorts) {
     try {
       sent = await sms.send({ to, body: alert.body });
     } catch (error) {
-      if (providerOutcomeUncertain(error)) {
+      if (sendMayHaveGoneOut(error)) {
         // It may be on Kyle's phone: it stays pending, and is not resent.
         logFailure("Relay alert outcome unknown")(error);
         return "uncertain";

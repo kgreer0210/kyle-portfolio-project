@@ -95,6 +95,8 @@ export interface InMemoryTicketStore extends TicketStore {
    * throw, as when the database committed but its response was lost.
    */
   loseNextCommitResponse: boolean;
+  /** Make the opt-out lookup before a send fail, as a lost database connection would. */
+  failOptOutLookup: boolean;
   /** Every text the desk authorized to a client (`outbound_client_texts`). */
   readonly outboundTexts: Array<{
     id: string;
@@ -427,6 +429,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const store: InMemoryTicketStore = {
     interruptNextIntake: false,
     loseNextCommitResponse: false,
+    failOptOutLookup: false,
     outboundTexts,
     followUps,
     organizations,
@@ -978,6 +981,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async isTextOptedOut(phoneE164) {
+      if (store.failOptOutLookup) throw new Error("connection to the database lost");
       return optedOutNow(phoneE164);
     },
 

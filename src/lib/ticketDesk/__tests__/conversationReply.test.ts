@@ -131,6 +131,20 @@ describe("ticket desk: Kyle replies in a client's conversation", () => {
     expect(clientTexts(sms.sent)).toHaveLength(1);
   });
 
+  it("reports Not sent, and leaves the texts pending, when the opt-out check fails before the send", async () => {
+    const { desk, store, sms } = setup();
+    await desk.receiveClientText(text("thanks!"));
+    store.failOptOutLookup = true;
+    const attempt = reply("You're welcome");
+
+    expect(await desk.replyInConversation(attempt)).toEqual({ status: "not_sent", reason: "failed" });
+    expect(clientTexts(sms.sent)).toHaveLength(0);
+    expect(store.conversationFor("org-1").map((message) => message.pendingState)).toEqual(["pending"]);
+
+    store.failOptOutLookup = false;
+    expect(await desk.replyInConversation(attempt)).toMatchObject({ status: "sent", to: janePhone });
+  });
+
   it("reports a gateway that isn't live as Not sent", async () => {
     const { desk, store, sms } = setup();
     await desk.receiveClientText(text("thanks!"));
