@@ -15,7 +15,8 @@ const FOLLOW_UP_MARGIN_SECONDS = 120;
  * any scheduler that sends `Authorization: Bearer $CRON_SECRET`. A Ticket
  * whose Notion task is Done is set to Done through the desk. It also
  * finishes any new Ticket's follow-up left unfinished (a died request, or a
- * failed Notion task or welcome text).
+ * failed Notion task or welcome text), then forgets Twilio delivery
+ * statuses staged over 7 days ago for a MessageSid no text got.
  *
  * The Notion sync runs first: a slow follow-up sweep (triage, Twilio and
  * Notion calls) must never use up the time limit before a Ticket Kyle
@@ -33,5 +34,6 @@ export async function GET(request: NextRequest) {
   const followUps = await desk.resumeUnfinishedFollowUps({
     deadline: startedAt + (maxDuration - FOLLOW_UP_MARGIN_SECONDS) * 1000,
   });
-  return NextResponse.json({ ok: true, ...result, followUps });
+  const stagedDeliveryStatuses = await desk.sweepStagedTextDeliveries();
+  return NextResponse.json({ ok: true, ...result, followUps, stagedDeliveryStatuses });
 }

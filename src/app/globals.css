@@ -267,3 +267,33 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   .mg-faq-chevron { transition: none; }
 }
+
+/* Chat view (src/components/crm/chat): mobile and Safari fallbacks.
+   Each later line wins only where its unit is supported, so iOS Safari
+   sizes the chat to the visible viewport and never hides the reply box. */
+.chat-view-height {
+  height: calc(100vh - var(--chat-top, 0px));
+  height: calc(100svh - var(--chat-top, 0px));
+  height: calc(100dvh - var(--chat-top, 0px));
+  /* A short landscape screen still shows a few messages and the reply box. */
+  min-height: 22rem;
+}
+.chat-safe-bottom {
+  padding-bottom: 0.75rem;
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+/* The Ticket page's Details sheet (TicketChat), below the xl breakpoint
+   only: at xl it is the static right column. Same fallback chain as above. */
+@media (max-width: 79.99rem) {
+  .ticket-details-sheet {
+    max-height: 85vh;
+    max-height: 85svh;
+    max-height: 85dvh;
+  }
+}
+/* Two classes: out-ranks `.admin-workspace p` (break-word). */
+.chat-view .chat-bubble-body {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}

@@ -148,6 +148,19 @@ describe("createTwilioSmsGateway", () => {
     });
   });
 
+  it("asks for delivery status callbacks when the desk gives a StatusCallback URL", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ sid: "SMout2" }));
+
+    await createTwilioSmsGateway({ ...config, smsMode: "live" }, fetchImpl).send({
+      to: "+14785550101",
+      body: "Got it",
+      statusCallbackUrl: "https://www.kygrsolutions.com/api/twilio/status",
+    });
+
+    const form = new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body));
+    expect(form.get("StatusCallback")).toBe("https://www.kygrsolutions.com/api/twilio/status");
+  });
+
   it("sends nothing in live mode without a Business number, so no pool number is used", async () => {
     const fetchImpl = vi.fn<typeof fetch>();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -163,6 +176,36 @@ describe("createTwilioSmsGateway", () => {
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
     info.mockRestore();
+  });
+
+  it("reports a 2xx answer with no usable MessageSid as an unknown outcome, never as not sent", async () => {
+    const { providerOutcomeUncertain } = await import("@/lib/ticketDesk/rules");
+    const answers: Array<() => Response> = [
+      () => new Response("not json", { status: 201 }),
+      () => Response.json({ status: "queued" }, { status: 201 }),
+      () => Response.json({ sid: 42 }, { status: 201 }),
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(Object.assign(new Error("aborted"), { name: "TimeoutError" }));
+            },
+          }),
+          { status: 201 },
+        ),
+    ];
+    for (const answer of answers) {
+      const fetchImpl = vi.fn<typeof fetch>(async () => answer());
+      const error = await createTwilioSmsGateway({ ...config, smsMode: "live" }, fetchImpl)
+        .send({ to: "+14785550101", body: "Got it" })
+        .then(
+          () => null,
+          (caught: unknown) => caught,
+        );
+      expect(error).not.toBeNull();
+      // Twilio took it: it may have gone out, so the desk keeps the claim.
+      expect(providerOutcomeUncertain(error)).toBe(true);
+    }
   });
 
   it("throws with only the status and Twilio's error code, never the response body", async () => {

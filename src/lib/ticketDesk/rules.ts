@@ -1,21 +1,5 @@
+import type { TextDeliveryStatus } from "@/lib/ticketDesk/ports";
 import type { TicketChannel, TicketPriority, TicketStatus } from "@/types/crm";
-
-/** How long a client's text keeps joining their latest Ticket. */
-export const TEXT_JOIN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
-
-/**
- * The 3-day join rule: a client's text joins their latest Ticket if it
- * changed in the last 3 days, whatever its state (a Done Ticket reopens).
- */
-export function textJoinsTicket(
-  latest: { lastActivityAt: string } | null,
-  now: Date,
-): boolean {
-  if (!latest) return false;
-  const lastActivity = Date.parse(latest.lastActivityAt);
-  if (Number.isNaN(lastActivity)) return false;
-  return now.getTime() - lastActivity <= TEXT_JOIN_WINDOW_MS;
-}
 
 /**
  * A client message reopens a Waiting-on-client or Done Ticket to Open.
@@ -84,16 +68,11 @@ export function isCarrierKeyword(body: string): boolean {
 /**
  * Whether the desk may message the client about a Ticket on this Channel.
  * A Logged ticket is silent: Kyle keeps that conversation on his personal
- * phone, so no acknowledgement, Relay alert reply, reply delivery or Done
- * notice ever reaches the client (GLOSSARY.md, "Logged ticket"). Every
- * client-facing send, email or text, must check this.
+ * phone, so no reply delivery or Done notice (GLOSSARY.md, "Logged ticket"). Every client-facing send, email or text, must check this.
  */
 export function messagesClient(channel: TicketChannel): boolean {
   return channel !== "logged";
 }
-
-/** A Relay reply is accepted only if it answers an alert this recent (ADR-0002). */
-export const RELAY_REPLY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Whether Kyle gets Relay alerts about a Ticket on this Channel. Logged
@@ -121,16 +100,22 @@ export function relayTriageFlags(
   return flags;
 }
 
-const RELAY_EXCERPT_MAX = 300;
-
-/** A Relay alert, e.g. "[#12 Acme] can you swap the hero image?". */
+/**
+ * A Relay alert about a Portal Ticket or a client's portal or email reply,
+ * e.g. "[#12 Acme] can you swap the hero image?", with an excerpt of about
+ * 80 characters, any triage flags, and the admin Ticket link on the last
+ * line (spec #184: every alert carries an admin link).
+ */
 export function formatRelayAlert(
-  ticket: { number: number; organizationName: string },
+  ticket: { id: string; number: number; organizationName: string },
   text: string,
-  flags: string[] = [],
+  flags: string[],
+  siteUrl: string,
 ): string {
-  const alert = `[#${ticket.number} ${ticket.organizationName}] ${relayExcerpt(text)}`;
-  return flags.length > 0 ? `${alert}\n${flags.join(" · ")}` : alert;
+  const lines = [`[#${ticket.number} ${ticket.organizationName}] ${alertExcerpt(text)}`];
+  if (flags.length > 0) lines.push(flags.join(" · "));
+  lines.push(adminTicketUrl(siteUrl, ticket.id));
+  return lines.join("\n");
 }
 
 /** What a new Ticket's alert quotes: the title, then the description unless it repeats it. */
@@ -143,46 +128,74 @@ export function newTicketAlertText(ticket: { title: string; description: string 
   return `${title}: ${description}`;
 }
 
-/**
- * How Kyle's text reply is routed: plain (the Ticket in his latest alert),
- * `#12 …` (Ticket 12), or `#new …` (split the client's latest text into a
- * new Ticket). `body` is the reply without the prefix; it may be empty.
- */
-export type RelayReplyRoute =
-  | { kind: "latest"; body: string }
-  | { kind: "number"; number: number; body: string }
-  | { kind: "new"; body: string };
+/** How much of a client's text an alert quotes, so it reads at a glance. */
+export const ALERT_EXCERPT_MAX = 80;
 
-export function parseRelayReply(text: string): RelayReplyRoute {
-  const trimmed = text.trim();
-  const split = /^#new\b[\s:,-]*/i.exec(trimmed);
-  if (split) return { kind: "new", body: trimmed.slice(split[0].length).trim() };
-  const numbered = /^#(\d{1,9})\b[\s:,-]*/.exec(trimmed);
-  if (numbered) {
-    return {
-      kind: "number",
-      number: Number.parseInt(numbered[1], 10),
-      body: trimmed.slice(numbered[0].length).trim(),
-    };
-  }
-  return { kind: "latest", body: trimmed };
-}
-
-function relayExcerpt(text: string): string {
+function alertExcerpt(text: string): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
-  return oneLine.length <= RELAY_EXCERPT_MAX
+  return oneLine.length <= ALERT_EXCERPT_MAX
     ? oneLine
-    : `${oneLine.slice(0, RELAY_EXCERPT_MAX - 1).trimEnd()}…`;
+    : `${oneLine.slice(0, ALERT_EXCERPT_MAX - 1).trimEnd()}…`;
 }
 
-/** An "[unknown]" Relay alert about an Unmatched text. */
-export function formatUnmatchedAlert(fromNumber: string, text: string): string {
-  return `[unknown] ${fromNumber}: ${relayExcerpt(text)}\nReply IGNORE to dismiss, or assign it in the admin.`;
+function adminUrl(siteUrl: string, path: string): string {
+  return `${siteUrl.replace(/\/+$/, "")}${path}`;
 }
 
-/** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */
-export function isIgnoreReply(text: string): boolean {
-  return /^ignore[.!]?$/i.test(text.trim());
+/** The admin Inbox: every client's text conversation. */
+export function adminInboxUrl(siteUrl: string): string {
+  return adminUrl(siteUrl, "/admin/inbox");
+}
+
+/** A client's text conversation in the admin Inbox. */
+export function adminConversationUrl(siteUrl: string, organizationId: string): string {
+  return adminUrl(siteUrl, `/admin/inbox/${encodeURIComponent(organizationId)}`);
+}
+
+/** A Ticket's admin page. */
+export function adminTicketUrl(siteUrl: string, ticketId: string): string {
+  return adminUrl(siteUrl, `/admin/tickets/${encodeURIComponent(ticketId)}`);
+}
+
+/** The admin list of Unmatched texts. */
+export function adminUnmatchedTextsUrl(siteUrl: string): string {
+  return adminUrl(siteUrl, "/admin/tickets/unmatched");
+}
+
+/**
+ * Kyle's alert about a client's text: the client (and contact, when known),
+ * an excerpt of about 80 characters, and a link that needs his admin login.
+ * A text that joined a Ticket names it and links to it, e.g.
+ * "[#12 Acme · Jane Doe] can you swap the hero image?\nhttps://…/admin/tickets/…";
+ * a Pending text links to the client's conversation in the Inbox.
+ */
+export function formatClientTextAlert(input: {
+  organizationName: string;
+  contactName: string | null;
+  ticketNumber: number | null;
+  text: string;
+  url: string;
+}): string {
+  const who = [input.organizationName, input.contactName?.trim()].filter(Boolean).join(" · ");
+  const subject = input.ticketNumber === null ? who : `#${input.ticketNumber} ${who}`;
+  return `[${subject}] ${alertExcerpt(input.text)}\n${input.url}`;
+}
+
+/**
+ * An "[unknown]" alert about an Unmatched text: the number and the link to
+ * the Unmatched texts page, never its content (an unknown sender's words
+ * stay off Kyle's lock screen).
+ */
+export function formatUnmatchedAlert(fromNumber: string, url: string): string {
+  return `[unknown] ${fromNumber}\n${url}`;
+}
+
+/**
+ * The one answer to a text from Kyle's personal phone to the Business
+ * number. Replies go out from the admin; nothing he texts there is relayed.
+ */
+export function kylePhoneAutoAnswer(inboxUrl: string): string {
+  return `KYGR Solutions: Replies go out from the admin now, so this text went to no one. Open your Inbox: ${inboxUrl}`;
 }
 
 /**
@@ -204,4 +217,52 @@ export function providerOutcomeUncertain(error: unknown): boolean {
     error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
   if (typeof status !== "number" || !Number.isInteger(status)) return true;
   return UNCERTAIN_PROVIDER_STATUSES.has(status);
+}
+
+/** The Twilio status callback route's path (`src/app/api/twilio/status`). */
+export const TEXT_STATUS_CALLBACK_PATH = "/api/twilio/status";
+
+/** Where Twilio posts outbound texts' delivery status: its exact signed URL. */
+export function textStatusCallbackUrl(siteUrl: string): string {
+  return adminUrl(siteUrl, TEXT_STATUS_CALLBACK_PATH);
+}
+
+const TEXT_DELIVERY_RANK: Record<TextDeliveryStatus, number> = {
+  queued: 0,
+  accepted: 0,
+  sending: 0,
+  sent: 1,
+  failed: 2,
+  undelivered: 2,
+  delivered: 3,
+};
+
+/**
+ * Twilio's MessageStatus, if it is one a text's delivery tracks (else
+ * null). `canceled` (Twilio dropped a queued text) counts as `failed`: it
+ * never went out, and Kyle can try it again.
+ */
+export function parseTextDeliveryStatus(value: string | null | undefined): TextDeliveryStatus | null {
+  const status = value?.trim().toLowerCase() ?? "";
+  if (status === "canceled") return "failed";
+  return Object.hasOwn(TEXT_DELIVERY_RANK, status) ? (status as TextDeliveryStatus) : null;
+}
+
+/**
+ * Whether a callback moves a text's status forward: queued/accepted/sending
+ * < sent < failed/undelivered < delivered. Failures are terminal except
+ * that a later delivered wins; anything at or behind the saved status (a
+ * late or repeated callback) is not applied.
+ */
+export function textDeliveryAdvances(
+  current: TextDeliveryStatus | null,
+  next: TextDeliveryStatus,
+): boolean {
+  return current === null || TEXT_DELIVERY_RANK[next] > TEXT_DELIVERY_RANK[current];
+}
+
+/** Twilio's ErrorCode, kept only when it is a plain number. */
+export function textDeliveryErrorCode(value: string | null | undefined): string | null {
+  const code = value?.trim() ?? "";
+  return /^\d{1,6}$/.test(code) ? code : null;
 }

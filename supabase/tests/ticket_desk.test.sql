@@ -1683,5 +1683,1135 @@ begin
 end $$;
 reset role;
 
+-- 26. Inbox intake (desk_receive_client_text): a client text joins the
+--     client's most recently active Open or Waiting-on-client Ticket, never
+--     a Done one, and is otherwise a Pending text in the client's one
+--     conversation, grouped with its other pending texts. The claim and
+--     every row commit together; a retry writes nothing.
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c005', 'Pied Piper', 'pied-piper'),
+  ('00000000-0000-0000-0000-00000000c006', 'Hooli XYZ', 'hooli-xyz');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c005', 'Richard', '+14785550501'),
+  ('00000000-0000-0000-0000-00000000c005', 'Jared', '+14785550502'),
+  ('00000000-0000-0000-0000-00000000c006', 'Big Head', '+14785550601'),
+  ('00000000-0000-0000-0000-00000000c006', 'Gilfoyle', '+14785550602');
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description, done_at, last_activity_at)
+values
+  ('00000000-0000-0000-0000-0000000000e1'::uuid, '00000000-0000-0000-0000-00000000c005', null,
+    'text', 'done', 'Old work', 'done', '2026-12-04 09:00Z', '2026-12-04 09:00Z');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c005'::uuid;
+  r record;
+  v_group uuid;
+  v_waiting uuid := '00000000-0000-0000-0000-0000000000e2'::uuid;
+begin
+  -- A Done Ticket, however recent, is never joined: the text is pending.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox1', '+14785550501', '+14787775799', '2026-12-04 10:00Z', v_org, 'got it, thanks');
+  assert r.out_status = 'pending', 'inbox: pending, got ' || coalesce(r.out_status, 'null');
+  assert r.out_ticket is null and r.out_message_id is null, 'inbox: pending has no Ticket';
+  v_group := r.out_pending_group_id;
+  assert v_group is not null, 'inbox: pending has a group';
+  assert (select status from public.tickets where id = '00000000-0000-0000-0000-0000000000e1') = 'done',
+    'inbox: Done stays Done';
+  assert not exists (select 1 from public.ticket_messages where body = 'got it, thanks'),
+    'inbox: no Ticket message for a pending text';
+  assert (select conversation_message_id from public.inbound_texts where provider_message_id = 'SMinbox1')
+    = r.out_conversation_message_id, 'inbox: claim links its conversation message';
+  assert (select pending_state from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = 'pending', 'inbox: pending state';
+  assert (select to_number from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = '+14787775799', 'inbox: to number saved';
+
+  -- A retry writes nothing.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox1', '+14785550501', '+14787775799', '2026-12-04 10:00:05Z', v_org, 'got it, thanks');
+  assert r.out_status = 'duplicate', 'inbox retry: duplicate';
+  assert (select count(*) from public.text_conversation_messages where organization_id = v_org) = 1,
+    'inbox retry: one conversation message';
+
+  -- Another of the client's numbers: same conversation, same pending group.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox2', '+14785550502', null, '2026-12-04 10:01Z', v_org, 'also, call me');
+  assert r.out_status = 'pending' and r.out_pending_group_id = v_group, 'inbox: grouped with the pending text';
+  assert (select count(*) from public.text_conversations where organization_id = v_org) = 1,
+    'inbox: one conversation per client';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-04 10:01Z', 'inbox: conversation last message time';
+
+  -- A number not saved to this client is rerouted, writing nothing.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox3', '+14785550601', null, '2026-12-04 10:02Z', v_org, 'wrong client');
+  assert r.out_status = 'rerouted', 'inbox: rerouted';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMinbox3'),
+    'inbox rerouted: nothing claimed';
+
+  -- A Waiting-on-client Ticket is joined and goes back to Open.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description, last_activity_at)
+  values (v_waiting, v_org, null, 'portal', 'waiting_on_client', 'Logo', 'logo', '2026-12-03 09:00Z');
+  select * into r from public.desk_receive_client_text(
+    'SMinbox4', '+14785550501', null, '2026-12-04 10:03Z', v_org, 'here is the logo');
+  assert r.out_status = 'joined', 'inbox: joined, got ' || coalesce(r.out_status, 'null');
+  assert (r.out_ticket ->> 'id')::uuid = v_waiting, 'inbox: joined the Waiting Ticket';
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Pied Piper', 'inbox: with the client''s name';
+  assert r.out_previous_status = 'waiting_on_client', 'inbox: previous status';
+  assert (select status from public.tickets where id = v_waiting) = 'open', 'inbox: Waiting back to Open';
+  assert (select last_activity_at from public.tickets where id = v_waiting) = '2026-12-04 10:03Z',
+    'inbox: last activity bumped';
+  assert (select ticket_message_id from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = r.out_message_id, 'inbox: conversation message links the Ticket message';
+  assert (select pending_state from public.text_conversation_messages where id = r.out_conversation_message_id)
+    is null, 'inbox: a joined text is not pending';
+  assert (select message_id from public.inbound_texts where provider_message_id = 'SMinbox4') = r.out_message_id,
+    'inbox: claim links its Ticket message';
+  assert (select channel from public.ticket_messages where id = r.out_message_id) = 'text',
+    'inbox: joined message is a text';
+end $$;
+reset role;
+
+-- 26b. Grants: only the service role runs the intake; admins may read the
+--      conversation tables, clients may not.
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_receive_client_text(text, text, text, timestamptz, uuid, text)', 'execute'),
+    'authenticated cannot receive client texts';
+  assert not has_function_privilege('anon',
+    'public.desk_receive_client_text(text, text, text, timestamptz, uuid, text)', 'execute'),
+    'anon cannot receive client texts';
+  assert has_function_privilege('service_role',
+    'public.desk_receive_client_text(text, text, text, timestamptz, uuid, text)', 'execute'),
+    'service_role can receive client texts';
+  assert not has_table_privilege('anon', 'public.text_conversation_messages', 'select'),
+    'anon cannot select conversation messages';
+  assert not has_table_privilege('authenticated', 'public.text_conversation_messages', 'insert'),
+    'authenticated cannot insert conversation messages';
+  assert not has_table_privilege('authenticated', 'public.text_conversations', 'update'),
+    'authenticated cannot update conversations';
+end $$;
+
+-- A signed-in client (not an admin) reads no conversation rows.
+insert into auth.users (id, email)
+values ('00000000-0000-0000-0000-0000000000b5', 'richard@example.test');
+insert into public.profiles (id, email, role)
+values ('00000000-0000-0000-0000-0000000000b5', 'richard@example.test', 'client');
+insert into public.organization_members (organization_id, user_id)
+values ('00000000-0000-0000-0000-00000000c005', '00000000-0000-0000-0000-0000000000b5');
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims',
+  '{"sub": "00000000-0000-0000-0000-0000000000b5", "role": "authenticated"}', true) \g /dev/null
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000b5', true) \g /dev/null
+do $$
+begin
+  assert (select count(*) from public.text_conversation_messages) = 0, 'client: no conversation messages';
+  assert (select count(*) from public.text_conversations) = 0, 'client: no conversations';
+end $$;
+commit;
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims',
+  '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}', true) \g /dev/null
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000a1', true) \g /dev/null
+do $$
+begin
+  assert (select count(*) from public.text_conversation_messages
+          where organization_id = '00000000-0000-0000-0000-00000000c005') = 3, 'admin: reads the conversation';
+end $$;
+commit;
+
+-- A Relay alert can be about a Pending text, and the reply log accepts
+-- the pending_text rejection.
+set role service_role;
+do $$
+begin
+  insert into public.relay_alerts (conversation_message_id, body, sent_at, pending)
+  select id, '[Pied Piper] got it', '2026-12-04 10:00Z', false
+  from public.text_conversation_messages where provider_message_id = 'SMinbox1';
+  begin
+    insert into public.relay_alerts (body, sent_at) values ('no subject', '2026-12-04 10:00Z');
+    assert false, 'relay alert: a subject is required';
+  exception when check_violation then null;
+  end;
+  insert into public.relay_replies (provider_message_id, body, outcome, reason)
+  values ('SMpendingtext', 'You''re welcome', 'rejected', 'pending_text');
+end $$;
+reset role;
+
+-- Wait (at most 5 seconds) until the given backend is blocked by this one:
+-- proof it waits on a lock this transaction holds, not just that it is slow.
+create or replace function public.desk_test_wait_blocked_by_me(p_pid int, p_what text)
+returns void
+language plpgsql
+as $$
+begin
+  for _ in 1..100 loop
+    if pg_backend_pid() = any (pg_blocking_pids(p_pid)) then
+      return;
+    end if;
+    perform pg_sleep(0.05);
+  end loop;
+  raise exception 'not blocked by this transaction: %', p_what;
+end;
+$$;
+
+-- 26c. The race: the first text's transaction is still open (it holds the
+--      client's intake lock, as a pending text). A second text from another
+--      of the client's numbers waits for it, then lands in the same group.
+begin;
+set local role service_role;
+select out_status from public.desk_receive_client_text(
+  'SMinboxrace1', '+14785550601', null, '2026-12-04 11:00Z',
+  '00000000-0000-0000-0000-00000000c006', 'first') \g /dev/null
+select dblink_connect('racer6', current_setting('desk_test.dsn')) \g /dev/null
+select set_config('desk_test.racer6_pid',
+  (select pid::text from dblink('racer6', 'select pg_backend_pid()') as x(pid int)), false) \g /dev/null
+select dblink_send_query('racer6', $q$
+  select out_status, out_pending_group_id from public.desk_receive_client_text(
+    'SMinboxrace2', '+14785550602', null, '2026-12-04 11:00:01Z',
+    '00000000-0000-0000-0000-00000000c006'::uuid, 'second')
+$q$) \g /dev/null
+select public.desk_test_wait_blocked_by_me(current_setting('desk_test.racer6_pid')::int,
+  'inbox race: the second text waits for the client''s intake lock') \g /dev/null
+commit;
+do $$
+declare
+  v_status text;
+  v_group uuid;
+begin
+  select s, g into v_status, v_group from dblink_get_result('racer6') as x(s text, g uuid);
+  assert v_status = 'pending', 'inbox race: the second text is pending';
+  assert v_group = (select pending_group_id from public.text_conversation_messages
+                    where provider_message_id = 'SMinboxrace1'), 'inbox race: one pending group';
+  assert (select count(*) from public.text_conversations
+          where organization_id = '00000000-0000-0000-0000-00000000c006') = 1, 'inbox race: one conversation';
+end $$;
+select dblink_disconnect('racer6') \g /dev/null
+
+
+-- 27. Inbox quick replies (#187): Kyle's reply goes to the number that last
+--     texted, is claimed once per request ID, and when sent marks the
+--     client's Pending texts up to it answered. Not-sent claims are removed.
+--     No reply needed archives a pending group once.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c006'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_request uuid := '00000000-0000-0000-0000-0000000001a1'::uuid;
+  r record;
+  v_reply uuid;
+  v_group uuid;
+begin
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-04 11:05Z');
+  assert r.out_status = 'claimed', 'reply: claimed, got ' || coalesce(r.out_status, 'null');
+  assert r.out_to_number = '+14785550602', 'reply: to the number that last texted';
+  v_reply := r.out_conversation_message_id;
+  assert (select direction from public.text_conversation_messages where id = v_reply) = 'out',
+    'reply: an outbound conversation text';
+  assert (select author_id from public.text_conversation_messages where id = v_reply) = v_kyle,
+    'reply: Kyle is the author';
+
+  -- A double-submit claims nothing new.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-04 11:05:01Z');
+  assert r.out_status = 'duplicate' and r.out_conversation_message_id = v_reply, 'reply retry: duplicate';
+  assert (select count(*) from public.text_conversation_messages
+          where organization_id = v_org and direction = 'out') = 1, 'reply retry: one outbound text';
+
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMreply1', '2026-12-04 11:05:02Z');
+  assert (select provider_message_id from public.text_conversation_messages where id = v_reply) = 'SMreply1',
+    'reply: MessageSid saved';
+  assert (select delivery_status from public.text_conversation_messages where id = v_reply) = 'queued',
+    'reply: queued';
+  assert not exists (select 1 from public.text_conversation_messages
+                     where organization_id = v_org and pending_state = 'pending'), 'reply: pending answered';
+  assert (select count(*) from public.text_conversation_messages
+          where organization_id = v_org and pending_state = 'answered') = 2, 'reply: the group is answered';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-04 11:05Z', 'reply: conversation last message time';
+
+  -- A reply that wasn't sent is removed; the request can try again.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001a2'::uuid, 'again', v_kyle, '2026-12-04 11:06Z');
+  assert r.out_status = 'claimed', 'reply 2: claimed';
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'not_sent', null, '2026-12-04 11:06Z');
+  assert not exists (select 1 from public.text_conversation_messages where id = r.out_conversation_message_id),
+    'reply not sent: claim removed';
+
+  -- A client with no texts has nobody to reply to.
+  select * into r from public.desk_start_conversation_reply(
+    '00000000-0000-0000-0000-00000000c002'::uuid, '00000000-0000-0000-0000-0000000001a3'::uuid,
+    'hi', v_kyle, '2026-12-04 11:07Z');
+  assert r.out_status = 'no_number', 'reply: no number';
+
+  -- No reply needed.
+  select * into r from public.desk_receive_client_text(
+    'SMinboxdismiss1', '+14785550601', null, '2026-12-04 11:10Z', v_org, 'thanks!');
+  v_group := r.out_pending_group_id;
+  assert public.desk_archive_pending_group(v_org, v_group) = 'archived', 'dismiss: archived';
+  assert public.desk_archive_pending_group(v_org, v_group) = 'already_handled', 'dismiss again: already handled';
+  assert public.desk_archive_pending_group('00000000-0000-0000-0000-00000000c005'::uuid, v_group) = 'not_found',
+    'dismiss: another client''s group is not found';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMinboxdismiss1')
+    = 'archived', 'dismiss: archived state';
+end $$;
+reset role;
+
+-- 27b. Opted-out and texting-off numbers get no reply.
+update public.contact_phone_numbers set texting_enabled = false where phone_e164 = '+14785550601';
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c006'::uuid;
+  r record;
+begin
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001a4'::uuid, 'hi', '00000000-0000-0000-0000-0000000000a1'::uuid,
+    '2026-12-04 11:11Z');
+  assert r.out_status = 'texting_off', 'reply: texting off, got ' || coalesce(r.out_status, 'null');
+  perform public.desk_record_text_keyword('SMstopreply', '+14785550601', '2026-12-04 11:12Z', 'STOP', false);
+end $$;
+reset role;
+update public.contact_phone_numbers set texting_enabled = true where phone_e164 = '+14785550601';
+set role service_role;
+do $$
+declare
+  r record;
+begin
+  select * into r from public.desk_start_conversation_reply(
+    '00000000-0000-0000-0000-00000000c006'::uuid, '00000000-0000-0000-0000-0000000001a5'::uuid, 'hi',
+    '00000000-0000-0000-0000-0000000000a1'::uuid, '2026-12-04 11:13Z');
+  assert r.out_status = 'opted_out', 'reply: opted out, got ' || coalesce(r.out_status, 'null');
+  assert not exists (select 1 from public.text_conversation_messages
+                     where body = 'hi' and organization_id = '00000000-0000-0000-0000-00000000c006'),
+    'reply refused: nothing saved';
+end $$;
+reset role;
+
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_start_conversation_reply(uuid, uuid, text, uuid, timestamptz)', 'execute'),
+    'authenticated cannot start replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_finish_conversation_reply(uuid, text, text, timestamptz)', 'execute'),
+    'authenticated cannot finish replies';
+  assert not has_function_privilege('authenticated',
+    'public.desk_archive_pending_group(uuid, uuid)', 'execute'),
+    'authenticated cannot archive pending texts';
+  assert has_function_privilege('service_role',
+    'public.desk_archive_pending_group(uuid, uuid)', 'execute'),
+    'service_role can archive pending texts';
+end $$;
+
+-- 28. Unmatched assignment to the Inbox
+--     (desk_assign_unmatched_texts_to_conversation): the number is saved
+--     and every held text from it becomes a Pending text in the client's
+--     conversation, in the client's current pending group. No Ticket and no
+--     follow-up; a repeat changes nothing; a number another client has is
+--     refused with nothing written.
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c007', 'Initrode', 'initrode');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c007', 'Peter', '+14785550701');
+insert into public.inbound_texts (provider_message_id, from_number, received_at)
+values
+  ('SMunin1', '+14785550799', '2026-12-04 12:00Z'),
+  ('SMunin2', '+14785550799', '2026-12-04 12:05Z'),
+  ('SMunin3', '+14785550898', '2026-12-04 12:06Z'),
+  ('SMunin5', '+14785550701', '2026-12-04 12:07Z');
+insert into public.unmatched_texts (id, provider_message_id, from_number, body, received_at)
+values
+  ('00000000-0000-0000-0000-000000000071', 'SMunin1', '+14785550799', 'hi this is Milton', '2026-12-04 12:00Z'),
+  ('00000000-0000-0000-0000-000000000072', 'SMunin2', '+14785550799', 'my stapler', '2026-12-04 12:05Z'),
+  ('00000000-0000-0000-0000-000000000073', 'SMunin3', '+14785550898', 'race me', '2026-12-04 12:06Z'),
+  -- Held before Peter's number was saved to Initrode.
+  ('00000000-0000-0000-0000-000000000074', 'SMunin5', '+14785550701', 'old text', '2026-12-04 12:07Z');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c007'::uuid;
+  r record;
+  v_group uuid;
+  v_tickets int := (select count(*) from public.tickets);
+  v_follow_ups int := (select count(*) from public.ticket_follow_ups);
+begin
+  -- Peter already has a pending text: the moved texts join its group.
+  select * into r from public.desk_receive_client_text(
+    'SMpeter1', '+14785550701', null, '2026-12-04 11:30Z', v_org, 'got it, thanks');
+  assert r.out_status = 'pending', 'assign to inbox: fixture text is pending';
+  v_group := r.out_pending_group_id;
+
+  -- Globex can't take a number Initrode has; nothing is written.
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-000000000074', '00000000-0000-0000-0000-00000000c002', 'Peter',
+    '2026-12-04 13:00Z');
+  assert r.out_status = 'number_taken', 'assign to inbox: taken number refused';
+  assert (select outcome from public.unmatched_texts where provider_message_id = 'SMunin5') = 'pending',
+    'assign to inbox number_taken: text stays pending';
+  assert not exists (select 1 from public.text_conversation_messages where provider_message_id = 'SMunin5'),
+    'assign to inbox number_taken: nothing moved';
+
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-000000000072', v_org, 'Milton', '2026-12-04 13:00Z');
+  assert r.out_status = 'assigned', 'assign to inbox: assigned';
+  assert r.out_saved_contact, 'assign to inbox: number newly saved';
+  assert r.out_moved = 2, 'assign to inbox: both held texts moved';
+  assert r.out_pending_group_id = v_group, 'assign to inbox: joins the client''s pending group';
+  assert (select organization_id from public.contact_phone_numbers where phone_e164 = '+14785550799') = v_org,
+    'assign to inbox: number saved to the client';
+  assert (select count(*) from public.text_conversation_messages m
+          join public.text_conversations c on c.id = m.conversation_id
+          where c.organization_id = v_org and m.from_number = '+14785550799'
+            and m.pending_state = 'pending' and m.pending_group_id = v_group
+            and m.ticket_id is null and m.direction = 'in') = 2,
+    'assign to inbox: two Pending texts in the client''s conversation';
+  assert (select created_at from public.text_conversation_messages where provider_message_id = 'SMunin1')
+    = '2026-12-04 12:00Z'::timestamptz, 'assign to inbox: keeps when the text arrived';
+  assert (select count(*) from public.inbound_texts i
+          join public.text_conversation_messages m on m.id = i.conversation_message_id
+          where i.provider_message_id in ('SMunin1', 'SMunin2')
+            and m.provider_message_id = i.provider_message_id) = 2,
+    'assign to inbox: inbound texts linked to their conversation messages';
+  assert (select count(*) from public.unmatched_texts
+          where from_number = '+14785550799' and outcome = 'assigned' and organization_id = v_org
+            and ticket_id is null and resolved_at = '2026-12-04 13:00Z') = 2,
+    'assign to inbox: both texts assigned, with no Ticket';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-04 12:05Z'::timestamptz, 'assign to inbox: conversation is as recent as the latest text';
+  assert (select count(*) from public.tickets) = v_tickets, 'assign to inbox: no Ticket';
+  assert (select count(*) from public.ticket_follow_ups) = v_follow_ups, 'assign to inbox: no follow-up';
+
+  -- Again: already assigned, nothing new.
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-000000000071', v_org, 'Milton', '2026-12-04 13:01Z');
+  assert r.out_status = 'assigned_already', 'assign to inbox retry: already assigned';
+  assert (select count(*) from public.text_conversation_messages
+          where from_number = '+14785550799') = 2, 'assign to inbox retry: nothing moved twice';
+
+  -- The next text from the number is a client text, pending with the rest.
+  select * into r from public.desk_receive_client_text(
+    'SMunin4', '+14785550799', null, '2026-12-04 13:05Z', v_org, 'still about the stapler');
+  assert r.out_status = 'pending' and r.out_pending_group_id = v_group,
+    'assign to inbox: the next text joins the same pending group';
+
+  select * into r from public.desk_assign_unmatched_texts_to_conversation(
+    gen_random_uuid(), v_org, 'Nobody', '2026-12-04 13:00Z');
+  assert r.out_status = 'not_found', 'assign to inbox: unknown text';
+end $$;
+reset role;
+
+do $$
+begin
+  assert has_function_privilege('service_role',
+    'public.desk_assign_unmatched_texts_to_conversation(uuid, uuid, text, timestamptz)', 'execute'),
+    'service_role can assign to the inbox';
+  assert not has_function_privilege('authenticated',
+    'public.desk_assign_unmatched_texts_to_conversation(uuid, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot assign to the inbox';
+  assert not has_function_privilege('anon',
+    'public.desk_assign_unmatched_texts_to_conversation(uuid, uuid, text, timestamptz)', 'execute'),
+    'anon cannot assign to the inbox';
+end $$;
+
+-- 28b. The race: the assignment's transaction is still open (it holds the
+--      number's lock). A text from that number arriving now waits for it,
+--      then sees the saved number ('matched') instead of becoming Unmatched.
+begin;
+set local role service_role;
+select out_status from public.desk_assign_unmatched_texts_to_conversation(
+  '00000000-0000-0000-0000-000000000073', '00000000-0000-0000-0000-00000000c007', 'Bob',
+  '2026-12-04 13:10Z') \g /dev/null
+select dblink_connect('racer7', current_setting('desk_test.dsn')) \g /dev/null
+select set_config('desk_test.racer7_pid',
+  (select pid::text from dblink('racer7', 'select pg_backend_pid()') as x(pid int)), false) \g /dev/null
+select dblink_send_query('racer7', $q$
+  select out_status from public.desk_record_unmatched_text(
+    'SMunrace7', '+14785550898', 'are you there', '2026-12-04 13:10:01Z')
+$q$) \g /dev/null
+select public.desk_test_wait_blocked_by_me(current_setting('desk_test.racer7_pid')::int,
+  'assign race: the text waits for the number''s lock') \g /dev/null
+commit;
+do $$
+declare
+  v_status text;
+begin
+  select s into v_status from dblink_get_result('racer7') as x(s text);
+  assert v_status = 'matched', 'assign race: the text is routed as a client text';
+  assert not exists (select 1 from public.unmatched_texts where provider_message_id = 'SMunrace7'),
+    'assign race: nothing recorded as Unmatched';
+end $$;
+select dblink_disconnect('racer7') \g /dev/null
+
+-- 29. Convert to Ticket and Add to Ticket (#188): a pending group opens one
+--     Text Ticket (the oldest text its opener, the rest messages, claims
+--     linked, a 'convert' follow-up), or joins a Ticket of the same client
+--     (Done reopens and its Notion reset is marked). Texts already in a
+--     Ticket are never moved again; answered and archived ones still are.
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c009', 'Raviga', 'raviga'),
+  ('00000000-0000-0000-0000-00000000c00a', 'Endframe', 'endframe');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c009', 'Laurie', '+14785550901');
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description, done_at, last_activity_at)
+values
+  ('00000000-0000-0000-0000-00000000c9f1'::uuid, '00000000-0000-0000-0000-00000000c009', null,
+    'portal', 'done', 'Old work', 'done', '2026-12-04 09:00Z', '2026-12-04 09:00Z'),
+  ('00000000-0000-0000-0000-00000000caf2'::uuid, '00000000-0000-0000-0000-00000000c00a', null,
+    'portal', 'done', 'Not theirs', 'x', '2026-12-04 09:00Z', '2026-12-04 09:00Z');
+insert into public.ticket_notion_tasks (ticket_id, organization_id, notion_task_id, notion_status)
+values ('00000000-0000-0000-0000-00000000c9f1', '00000000-0000-0000-0000-00000000c009', 'task-f1', 'Done');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c009'::uuid;
+  v_done uuid := '00000000-0000-0000-0000-00000000c9f1'::uuid;
+  r record;
+  v_group uuid;
+  v_ticket uuid;
+begin
+  -- Two pending texts, then convert.
+  select * into r from public.desk_receive_client_text(
+    'SMconv1', '+14785550901', null, '2026-12-04 12:00Z', v_org, 'hey');
+  v_group := r.out_pending_group_id;
+  perform public.desk_receive_client_text(
+    'SMconv2', '+14785550901', null, '2026-12-04 12:01Z', v_org, 'the form is broken');
+  select * into r from public.desk_convert_pending_texts(v_org, v_group, '  Form broken  ', '2026-12-04 12:05Z');
+  assert r.out_status = 'converted', 'convert: converted, got ' || coalesce(r.out_status, 'null');
+  v_ticket := r.out_ticket_id;
+  assert r.out_ticket ->> 'title' = 'Form broken', 'convert: trimmed title';
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Raviga', 'convert: returns the client name';
+  assert (select created_by from public.tickets where id = v_ticket) is null, 'convert: no author';
+  assert (select channel from public.tickets where id = v_ticket) = 'text', 'convert: a Text Ticket';
+  assert (select description from public.tickets where id = v_ticket) = 'hey', 'convert: opener is the oldest text';
+  assert (select count(*) from public.ticket_messages where ticket_id = v_ticket and body = 'the form is broken'
+          and visibility = 'public' and channel = 'text' and created_at = '2026-12-04 12:01Z') = 1,
+    'convert: the rest are public messages at their own time';
+  assert (select count(*) from public.text_conversation_messages
+          where pending_group_id = v_group and pending_state = 'converted' and ticket_id = v_ticket) = 2,
+    'convert: both texts converted';
+  assert (select opens_ticket from public.inbound_texts where provider_message_id = 'SMconv1'),
+    'convert: the oldest claim opens the Ticket';
+  assert (select ticket_id from public.inbound_texts where provider_message_id = 'SMconv2') = v_ticket,
+    'convert: claims link to the Ticket';
+  assert (select kind from public.ticket_follow_ups where ticket_id = v_ticket) = 'convert',
+    'convert: a convert follow-up';
+
+  -- A double-submit converts nothing more.
+  select * into r from public.desk_convert_pending_texts(v_org, v_group, null, '2026-12-04 12:05:01Z');
+  assert r.out_status = 'already_in_ticket' and r.out_ticket_id = v_ticket, 'convert again: already in the Ticket';
+  assert (select count(*) from public.tickets where organization_id = v_org) = 2, 'convert again: one new Ticket';
+  select * into r from public.desk_attach_pending_texts(v_org, v_group, v_done, '2026-12-04 12:06Z');
+  assert r.out_status = 'already_in_ticket', 'attach after convert: refused';
+  select * into r from public.desk_convert_pending_texts(
+    v_org, '00000000-0000-0000-0000-0000000009a9'::uuid, null, '2026-12-04 12:06Z');
+  assert r.out_status = 'not_found', 'convert: unknown group';
+
+  -- An archived text joins a Done Ticket, which reopens.
+  update public.tickets set status = 'done', done_at = '2026-12-04 12:07Z' where id = v_ticket;
+  select * into r from public.desk_receive_client_text(
+    'SMconv3', '+14785550901', null, '2026-12-04 12:10Z', v_org, 'thanks!');
+  v_group := r.out_pending_group_id;
+  assert r.out_status = 'pending', 'attach: the text is pending (no Open Ticket)';
+  assert public.desk_archive_pending_group(v_org, v_group) = 'archived', 'attach: archived first';
+  select * into r from public.desk_attach_pending_texts(
+    v_org, v_group, '00000000-0000-0000-0000-00000000caf2'::uuid, '2026-12-04 12:11Z');
+  assert r.out_status = 'ticket_not_found', 'attach: another client''s Ticket is refused';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMconv3')
+    = 'archived', 'attach refused: nothing moved';
+  select * into r from public.desk_attach_pending_texts(v_org, v_group, v_done, '2026-12-04 12:12Z');
+  assert r.out_status = 'attached' and r.out_previous_status = 'done', 'attach: attached to the Done Ticket';
+  assert (select status from public.tickets where id = v_done) = 'open', 'attach: Done reopens';
+  assert (select done_at from public.tickets where id = v_done) is null, 'attach: done_at cleared';
+  assert (select last_activity_at from public.tickets where id = v_done) = '2026-12-04 12:12Z', 'attach: activity';
+  assert (select reset_pending from public.ticket_notion_tasks where ticket_id = v_done) is not null,
+    'attach: Notion reset marked';
+  assert (select count(*) from public.ticket_messages where ticket_id = v_done and body = 'thanks!') = 1,
+    'attach: one message';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMconv3')
+    = 'attached', 'attach: marked attached';
+  assert (select message_id from public.inbound_texts where provider_message_id = 'SMconv3') is not null,
+    'attach: claim linked';
+  select * into r from public.desk_attach_pending_texts(v_org, v_group, v_done, '2026-12-04 12:13Z');
+  assert r.out_status = 'already_in_ticket' and r.out_ticket_id = v_done, 'attach again: already in the Ticket';
+  assert (select count(*) from public.ticket_messages where ticket_id = v_done and body = 'thanks!') = 1,
+    'attach again: still one message';
+end $$;
+reset role;
+
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_convert_pending_texts(uuid, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot convert pending texts';
+  assert not has_function_privilege('authenticated',
+    'public.desk_attach_pending_texts(uuid, uuid, uuid, timestamptz)', 'execute'),
+    'authenticated cannot attach pending texts';
+  assert has_function_privilege('service_role',
+    'public.desk_convert_pending_texts(uuid, uuid, text, timestamptz)', 'execute'),
+    'service_role can convert pending texts';
+end $$;
+
+-- 30. Delivery status (#189): callbacks apply forward only by MessageSid,
+--     unknown SIDs are ignored; a Ticket reply's text and its email
+--     fallback are saved in the conversation; Try again claims one retry
+--     per failed text.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c006'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000e9'::uuid;
+  v_reply uuid;
+  v_message uuid;
+  v_message2 uuid;
+  v_outbound uuid;
+  r record;
+begin
+  select id into v_reply from public.text_conversation_messages where provider_message_id = 'SMreply1';
+
+  -- A SID no outbound text has (yet) is staged, not applied to anything.
+  assert public.desk_record_text_delivery('SMnobody', 'delivered', null, '2026-12-04 12:00Z') = 'staged',
+    'delivery: unknown SID staged';
+  assert public.desk_record_text_delivery('SMinboxdismiss1', 'delivered', null, '2026-12-04 12:00Z') = 'staged',
+    'delivery: an inbound SID is not an outbound text';
+  assert (select delivery_status from public.text_conversation_messages
+          where provider_message_id = 'SMinboxdismiss1') is null, 'delivery: the inbound text is untouched';
+  assert public.desk_record_text_delivery('SMreply1', 'sent', null, '2026-12-04 12:00Z') = 'applied',
+    'delivery: sent applied';
+  assert public.desk_record_text_delivery('SMreply1', 'queued', null, '2026-12-04 12:01Z') = 'stale',
+    'delivery: queued after sent is stale';
+  assert public.desk_record_text_delivery('SMreply1', 'undelivered', '30003', '2026-12-04 12:02Z') = 'applied',
+    'delivery: undelivered applied';
+  assert public.desk_record_text_delivery('SMreply1', 'failed', '30008', '2026-12-04 12:03Z') = 'stale',
+    'delivery: failed after undelivered is stale';
+  assert public.desk_record_text_delivery('SMreply1', 'sent', null, '2026-12-04 12:03Z') = 'stale',
+    'delivery: sent after undelivered is stale';
+  select * into r from public.text_conversation_messages where id = v_reply;
+  assert r.delivery_status = 'undelivered' and r.delivery_error_code = '30003'
+    and r.delivery_status_at = '2026-12-04 12:02Z', 'delivery: undelivered kept with its code';
+
+  -- Try again: one retry per failed text.
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-04 12:05Z');
+  assert r.out_status = 'claimed', 'retry: claimed, got ' || coalesce(r.out_status, 'null');
+  assert r.out_to_number = '+14785550602' and r.out_body = 'Looking now', 'retry: same number and body';
+  assert (select retry_of_id from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = v_reply, 'retry: points at the failed text';
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'sent', 'SMretry1', '2026-12-04 12:05Z');
+  assert (select delivery_status from public.text_conversation_messages where provider_message_id = 'SMretry1')
+    = 'queued', 'retry: queued';
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-04 12:06Z');
+  assert r.out_status = 'duplicate', 'retry again: duplicate';
+  select * into r from public.desk_start_text_retry(
+    '00000000-0000-0000-0000-00000000c005'::uuid, v_reply, v_kyle, '2026-12-04 12:06Z');
+  assert r.out_status = 'not_found', 'retry: another client''s text is not found';
+  select * into r from public.desk_start_text_retry(
+    v_org, (select id from public.text_conversation_messages where provider_message_id = 'SMretry1'),
+    v_kyle, '2026-12-04 12:06Z');
+  assert r.out_status = 'not_failed', 'retry: a queued text has not failed';
+
+  -- A delivered callback still wins over the failure.
+  assert public.desk_record_text_delivery('SMreply1', 'delivered', null, '2026-12-04 12:07Z') = 'applied',
+    'delivery: delivered beats undelivered';
+  assert (select delivery_error_code from public.text_conversation_messages where id = v_reply) is null,
+    'delivery: error code cleared';
+
+  -- A Ticket reply's text, saved with its Ticket message.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+  values (v_ticket, v_org, null, 'text', 'open', 'Server', 'server');
+  insert into public.ticket_messages (ticket_id, organization_id, author_id, visibility, body)
+  values (v_ticket, v_org, v_kyle, 'public', 'Fixed.') returning id into v_message;
+  insert into public.outbound_client_texts (ticket_id, organization_id, to_number, kind, authorized_at, outcome)
+  values (v_ticket, v_org, '+14785550602', 'reply', '2026-12-04 12:10Z', 'sending') returning id into v_outbound;
+  perform public.desk_record_ticket_reply_text(
+    v_outbound, 'SMticketreply1', v_ticket, v_message, v_org, 'Fixed.', v_kyle, '2026-12-04 12:10Z');
+  perform public.desk_record_ticket_reply_text(
+    v_outbound, 'SMticketreply1', v_ticket, v_message, v_org, 'Fixed.', v_kyle, '2026-12-04 12:10Z');
+  assert (select outcome from public.outbound_client_texts where id = v_outbound) = 'sent', 'ticket text: sent';
+  select * into r from public.text_conversation_messages where ticket_message_id = v_message;
+  assert r.direction = 'out' and r.provider_message_id = 'SMticketreply1' and r.delivery_status = 'queued'
+    and r.ticket_id = v_ticket and r.to_number = '+14785550602' and r.pending_state is null,
+    'ticket text: an outbound conversation text';
+  assert (select count(*) from public.text_conversation_messages where ticket_message_id = v_message) = 1,
+    'ticket text: saved once';
+
+  -- And one that went by email instead.
+  insert into public.ticket_messages (ticket_id, organization_id, author_id, visibility, body)
+  values (v_ticket, v_org, v_kyle, 'public', 'By email.') returning id into v_message2;
+  perform public.desk_record_ticket_reply_email_fallback(v_ticket, v_message2, v_org, 'By email.', v_kyle,
+    '2026-12-04 12:11Z');
+  perform public.desk_record_ticket_reply_email_fallback(v_ticket, v_message2, v_org, 'By email.', v_kyle,
+    '2026-12-04 12:11Z');
+  select * into r from public.text_conversation_messages where ticket_message_id = v_message2;
+  assert r.delivery_status = 'email_fallback' and r.provider_message_id is null, 'fallback: saved';
+  assert (select count(*) from public.text_conversation_messages where ticket_message_id = v_message2) = 1,
+    'fallback: saved once';
+
+  -- A retried Ticket reply leaves the client's Pending texts alone.
+  update public.tickets set status = 'done', done_at = '2026-12-04 12:12Z' where id = v_ticket;
+  select * into r from public.desk_receive_client_text(
+    'SMpendingretry1', '+14785550602', null, '2026-12-04 12:13Z', v_org, 'one more thing');
+  assert r.out_status = 'pending', 'pending: got ' || r.out_status;
+  perform public.desk_record_text_delivery('SMticketreply1', 'failed', '30008', '2026-12-04 12:14Z');
+  select * into r from public.desk_start_text_retry(
+    v_org, (select id from public.text_conversation_messages where provider_message_id = 'SMticketreply1'),
+    v_kyle, '2026-12-04 12:15Z');
+  assert r.out_status = 'claimed', 'ticket retry: claimed';
+  assert (select ticket_id from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = v_ticket, 'ticket retry: on the same Ticket';
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'sent', 'SMretry2', '2026-12-04 12:15Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMpendingretry1')
+    = 'pending', 'ticket retry: pending text left pending';
+end $$;
+reset role;
+
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_record_text_delivery(text, text, text, timestamptz)', 'execute'),
+    'authenticated cannot record deliveries';
+  assert not has_function_privilege('authenticated',
+    'public.desk_start_text_retry(uuid, uuid, uuid, timestamptz)', 'execute'),
+    'authenticated cannot retry texts';
+  assert not has_function_privilege('authenticated',
+    'public.desk_record_ticket_reply_text(uuid, text, uuid, uuid, uuid, text, uuid, timestamptz)', 'execute'),
+    'authenticated cannot record ticket texts';
+  assert not has_function_privilege('authenticated',
+    'public.desk_record_ticket_reply_email_fallback(uuid, uuid, uuid, text, uuid, timestamptz)', 'execute'),
+    'authenticated cannot record fallbacks';
+  assert has_function_privilege('service_role',
+    'public.desk_record_text_delivery(text, text, text, timestamptz)', 'execute'),
+    'service_role records deliveries';
+end $$;
+
+-- 31. Inbox review fixes (20261204190000).
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c0a1', 'Aviato', 'aviato');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c0a1', 'Erlich', '+14785551001');
+insert into public.inbound_texts (provider_message_id, from_number, received_at)
+values ('SMrvun1', '+14785551099', '2026-12-05 09:00Z');
+insert into public.unmatched_texts (id, provider_message_id, from_number, body, received_at)
+values ('00000000-0000-0000-0000-0000000000a9', 'SMrvun1', '+14785551099', 'this is Nelson', '2026-12-05 09:00Z');
+
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c0a1'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000ea'::uuid;
+  r record;
+  v_reply uuid;
+  v_retry uuid;
+begin
+  -- A late-committing older text never moves a Ticket's activity backward.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description, last_activity_at)
+  values (v_ticket, v_org, null, 'text', 'open', 'Site', 'site', '2026-12-05 08:00:03Z');
+  select * into r from public.desk_receive_client_text(
+    'SMrvlate1', '+14785551001', null, '2026-12-05 08:00:01Z', v_org, 'sent a moment ago');
+  assert r.out_status = 'joined', 'late text: joined, got ' || r.out_status;
+  assert (select last_activity_at from public.tickets where id = v_ticket) = '2026-12-05 08:00:03Z',
+    'late text: Ticket activity not moved backward';
+  assert (select created_at from public.text_conversation_messages where provider_message_id = 'SMrvlate1')
+    = '2026-12-05 08:00:01Z', 'late text: keeps its received time';
+  update public.tickets set status = 'done', done_at = '2026-12-05 08:30Z' where id = v_ticket;
+
+  -- A withdrawn claim doesn't advance the Inbox's order.
+  select * into r from public.desk_receive_client_text(
+    'SMrvpend1', '+14785551001', null, '2026-12-05 10:00Z', v_org, 'is the site down?');
+  assert r.out_status = 'pending', 'pending: got ' || r.out_status;
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001b1'::uuid, 'not this one', v_kyle, '2026-12-05 10:06Z');
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'not_sent', null, '2026-12-05 10:06Z');
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-05 10:00Z', 'withdrawn claim: last message time unchanged';
+
+  -- A text assigned while the reply was in flight isn't answered by it.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001b2'::uuid, 'Looking now', v_kyle, '2026-12-05 10:10Z');
+  assert r.out_status = 'claimed', 'reply: claimed';
+  v_reply := r.out_conversation_message_id;
+  perform public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-0000000000a9', v_org, 'Nelson', '2026-12-05 10:11Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvun1')
+    = 'pending', 'assigned: pending before the reply finishes';
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMrvreply1', '2026-12-05 10:12Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvpend1')
+    = 'answered', 'reply: the text in view is answered';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvun1')
+    = 'pending', 'reply: the text assigned meanwhile stays pending';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-05 10:10Z', 'kept reply: last message time advanced';
+
+  -- A repeat Try again returns the first retry, even after a late delivered.
+  perform public.desk_record_text_delivery('SMrvreply1', 'undelivered', '30003', '2026-12-05 10:13Z');
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-05 10:14Z');
+  assert r.out_status = 'claimed', 'retry: claimed';
+  v_retry := r.out_conversation_message_id;
+  perform public.desk_finish_conversation_reply(v_retry, 'sent', 'SMrvretry1', '2026-12-05 10:14Z');
+  perform public.desk_record_text_delivery('SMrvreply1', 'delivered', null, '2026-12-05 10:15Z');
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-05 10:16Z');
+  assert r.out_status = 'duplicate' and r.out_conversation_message_id = v_retry,
+    'retry after delivered: the first retry, got ' || r.out_status;
+  -- The retry answered what was pending at its claim, Nelson's text included.
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvun1')
+    = 'answered', 'retry: answers the texts pending at its claim';
+
+  select * into r from public.desk_receive_client_text(
+    'SMrvpend2', '+14785551001', null, '2026-12-05 10:19Z', v_org, 'also the logo');
+  assert r.out_status = 'pending', 'pending 2: got ' || r.out_status;
+end $$;
+reset role;
+
+-- 31b. No reply needed serializes with an incoming text: while the archive's
+--      transaction is open, the text waits for the client's intake lock,
+--      then starts a new group instead of joining the archived one.
+begin;
+set local role service_role;
+select public.desk_archive_pending_group('00000000-0000-0000-0000-00000000c0a1',
+  (select pending_group_id from public.text_conversation_messages where provider_message_id = 'SMrvpend2')) \g /dev/null
+select dblink_connect('racer10', current_setting('desk_test.dsn')) \g /dev/null
+select set_config('desk_test.racer10_pid',
+  (select pid::text from dblink('racer10', 'select pg_backend_pid()') as x(pid int)), false) \g /dev/null
+select dblink_send_query('racer10', $q$
+  select out_status, out_pending_group_id from public.desk_receive_client_text(
+    'SMrvrace1', '+14785551001', null, '2026-12-05 10:20Z',
+    '00000000-0000-0000-0000-00000000c0a1'::uuid, 'one more thing')
+$q$) \g /dev/null
+select public.desk_test_wait_blocked_by_me(current_setting('desk_test.racer10_pid')::int,
+  'dismiss race: the text waits for the client''s intake lock') \g /dev/null
+commit;
+do $$
+declare
+  v_status text;
+  v_group uuid;
+begin
+  select s, g into v_status, v_group from dblink_get_result('racer10') as x(s text, g uuid);
+  assert v_status = 'pending', 'dismiss race: the text is pending';
+  assert v_group <> (select pending_group_id from public.text_conversation_messages
+                     where provider_message_id = 'SMrvpend2'), 'dismiss race: a new group';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvpend2')
+    = 'archived', 'dismiss race: the old group archived';
+end $$;
+select dblink_disconnect('racer10') \g /dev/null
+
+
+-- 32. Council round 1 fixes (20261204200000).
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c0b1', 'Council One', 'council-one'),
+  ('00000000-0000-0000-0000-00000000c0b2', 'Council Two', 'council-two');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c0b1', 'Gavin', '+14785552001'),
+  ('00000000-0000-0000-0000-00000000c0b1', 'Big Head', '+14785552002'),
+  ('00000000-0000-0000-0000-00000000c0b2', 'Richard', '+14785552101');
+
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c0b1'::uuid;
+  v_other uuid := '00000000-0000-0000-0000-00000000c0b2'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_business text := '+14787775799';
+  v_request uuid := '00000000-0000-4000-8000-0000000c0b01'::uuid;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000eb'::uuid;
+  v_reply uuid;
+  v_reply2 uuid;
+  v_retry uuid;
+  v_claim uuid;
+  v_outbound uuid;
+  r record;
+begin
+  -- An assigned Unmatched text has no to_number: the reply is still from
+  -- the Business number.
+  select * into r from public.desk_receive_client_text(
+    'SMcrin1', '+14785552001', null, '2026-12-06 10:00Z', v_org, 'is the site down?');
+  assert r.out_status = 'pending', 'council: pending text';
+
+  -- The reply box showed another number: nothing is claimed.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:01Z', '+14785552002', v_business);
+  assert r.out_status = 'number_changed' and r.out_to_number = '+14785552001',
+    'council: number changed, got ' || r.out_status;
+  assert not exists (select 1 from public.text_conversation_messages where request_id = v_request),
+    'council: number changed claims nothing';
+
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:01Z', '+14785552001', v_business);
+  assert r.out_status = 'claimed', 'council: claimed, got ' || r.out_status;
+  v_reply := r.out_conversation_message_id;
+  assert (select from_number from public.text_conversation_messages where id = v_reply) = v_business,
+    'council: from the Business number';
+
+  -- Repeats: in flight; another body or another client is a conflict.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:01:30Z', '+14785552001', v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'in_flight', 'council: repeat in flight';
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Something else', v_kyle, '2026-12-06 10:01:30Z', null, v_business);
+  assert r.out_status = 'conflict', 'council: another body is a conflict';
+  select * into r from public.desk_start_conversation_reply(
+    v_other, v_request, 'Looking now', v_kyle, '2026-12-06 10:01:30Z', null, v_business);
+  assert r.out_status = 'conflict', 'council: another client is a conflict';
+
+  -- The re-check reserves the number: Client setup can't remove it or turn
+  -- its texting off; a rename goes through.
+  select * into r from public.desk_confirm_conversation_text(v_reply, v_org);
+  assert r.out_status = 'confirmed' and r.out_to_number = '+14785552001', 'council: confirmed';
+  assert (select sending_at from public.text_conversation_messages where id = v_reply) is not null,
+    'council: reserved';
+  select * into r from public.desk_confirm_conversation_text(v_reply, v_other);
+  assert r.out_status = 'not_found', 'council: another client''s claim is not found';
+  begin
+    perform public.replace_contact_phones(v_org, jsonb_build_array(
+      jsonb_build_object('contact_name', 'Big Head', 'phone_e164', '+14785552002')));
+    assert false, 'council: removing a reserved number must fail';
+  exception when sqlstate '55006' then null;
+  end;
+  begin
+    perform public.replace_contact_phones(v_org, jsonb_build_array(
+      jsonb_build_object('contact_name', 'Gavin', 'phone_e164', '+14785552001', 'texting_enabled', false),
+      jsonb_build_object('contact_name', 'Big Head', 'phone_e164', '+14785552002')));
+    assert false, 'council: texting off on a reserved number must fail';
+  exception when sqlstate '55006' then null;
+  end;
+  perform public.replace_contact_phones(v_org, jsonb_build_array(
+    jsonb_build_object('contact_name', 'Gavin B', 'phone_e164', '+14785552001'),
+    jsonb_build_object('contact_name', 'Big Head', 'phone_e164', '+14785552002')));
+
+  -- Twilio's callback lands before the SID is saved: staged, then applied.
+  assert public.desk_record_text_delivery('SMcr1', 'sent', null, '2026-12-06 10:01:02Z') = 'staged',
+    'council: early sent staged';
+  assert public.desk_record_text_delivery('SMcr1', 'delivered', null, '2026-12-06 10:01:03Z') = 'staged',
+    'council: early delivered staged';
+  assert public.desk_record_text_delivery('SMcr1', 'sent', null, '2026-12-06 10:01:04Z') = 'staged',
+    'council: a late sent is staged too';
+  assert (select status from public.text_delivery_early_statuses where provider_message_id = 'SMcr1') = 'delivered',
+    'council: staged forward only';
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMcr1', '2026-12-06 10:01:05Z');
+  select * into r from public.text_conversation_messages where id = v_reply;
+  assert r.delivery_status = 'delivered' and r.delivery_status_at = '2026-12-06 10:01:03Z',
+    'council: early status applied, got ' || coalesce(r.delivery_status, 'null');
+  assert r.sending_at is null and r.send_finished_at = '2026-12-06 10:01:05Z', 'council: reservation cleared';
+  assert not exists (select 1 from public.text_delivery_early_statuses where provider_message_id = 'SMcr1'),
+    'council: staged row used';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMcrin1')
+    = 'answered', 'council: the reply answered the text';
+  select * into r from public.desk_start_conversation_reply(
+    v_org, v_request, 'Looking now', v_kyle, '2026-12-06 10:30Z', null, v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'sent' and r.out_provider_message_id = 'SMcr1',
+    'council: repeat after it went out';
+
+  -- The number moves to another client, or its texting is turned off,
+  -- between the claim and the re-check: not confirmed, nothing reserved.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, gen_random_uuid(), 'One more thing', v_kyle, '2026-12-06 10:05Z', null, v_business);
+  v_claim := r.out_conversation_message_id;
+  update public.contact_phone_numbers set organization_id = v_other where phone_e164 = '+14785552001';
+  select * into r from public.desk_confirm_conversation_text(v_claim, v_org);
+  assert r.out_status = 'no_number' and r.out_to_number is null, 'council: moved number not confirmed';
+  update public.contact_phone_numbers set organization_id = v_org where phone_e164 = '+14785552001';
+  update public.contact_phone_numbers set texting_enabled = false where phone_e164 = '+14785552001';
+  select * into r from public.desk_confirm_conversation_text(v_claim, v_org);
+  assert r.out_status = 'texting_off', 'council: texting off not confirmed';
+  update public.contact_phone_numbers set texting_enabled = true where phone_e164 = '+14785552001';
+  assert (select sending_at from public.text_conversation_messages where id = v_claim) is null,
+    'council: a refused re-check reserves nothing';
+  perform public.desk_finish_conversation_reply(v_claim, 'not_sent', null, '2026-12-06 10:05Z');
+  assert not exists (select 1 from public.text_conversation_messages where id = v_claim),
+    'council: a refused claim is removed';
+
+  -- A claim whose request died is unknown on a repeat, never sent.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-4000-8000-0000000c0b02'::uuid, 'Lost', v_kyle, '2026-12-06 10:06Z', null, v_business);
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-4000-8000-0000000c0b02'::uuid, 'Lost', v_kyle, '2026-12-06 10:08Z', null, v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'unknown', 'council: abandoned claim is unknown';
+  select * into r from public.desk_confirm_conversation_text(r.out_conversation_message_id, v_org);
+  assert r.out_status = 'confirmed', 'council: an unfinished claim can still be confirmed';
+
+  -- Canceled counts as failed; Try again answers what the original answered.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, gen_random_uuid(), 'Fixed it', v_kyle, '2026-12-06 10:10Z', null, v_business);
+  v_reply2 := r.out_conversation_message_id;
+  perform public.desk_finish_conversation_reply(v_reply2, 'sent', 'SMcr2', '2026-12-06 10:10Z');
+  assert public.desk_record_text_delivery('SMcr2', 'canceled', null, '2026-12-06 10:11Z') = 'applied',
+    'council: canceled applied';
+  assert (select delivery_status from public.text_conversation_messages where id = v_reply2) = 'failed',
+    'council: canceled is failed';
+  assert public.desk_text_delivery_rank('canceled') = 2, 'council: canceled ranks as failed';
+  select * into r from public.desk_receive_client_text(
+    'SMcrin2', '+14785552001', null, '2026-12-06 10:12Z', v_org, 'also the logo');
+  select * into r from public.desk_start_text_retry(v_org, v_reply2, v_kyle, '2026-12-06 10:13Z', v_business);
+  assert r.out_status = 'claimed', 'council: retry claimed, got ' || r.out_status;
+  v_retry := r.out_conversation_message_id;
+  assert (select answers_pending_ids from public.text_conversation_messages where id = v_retry)
+    = (select answers_pending_ids from public.text_conversation_messages where id = v_reply2),
+    'council: retry carries the original''s answers';
+  assert (select from_number from public.text_conversation_messages where id = v_retry) = v_business,
+    'council: retry from the Business number';
+  select * into r from public.desk_start_text_retry(v_org, v_reply2, v_kyle, '2026-12-06 10:13:20Z', v_business);
+  assert r.out_status = 'duplicate' and r.out_conversation_message_id = v_retry and r.out_send_state = 'in_flight',
+    'council: retry repeat in flight';
+  select * into r from public.desk_confirm_conversation_text(v_retry, v_org);
+  assert r.out_status = 'confirmed', 'council: retry confirmed';
+  perform public.desk_finish_conversation_reply(v_retry, 'sent', 'SMcr3', '2026-12-06 10:13:30Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMcrin2')
+    = 'pending', 'council: a text after the original reply stays pending';
+  select * into r from public.desk_start_text_retry(v_org, v_reply2, v_kyle, '2026-12-06 10:20Z', v_business);
+  assert r.out_status = 'duplicate' and r.out_send_state = 'sent', 'council: retry repeat sent';
+
+  -- A texted Ticket reply: from the Business number, early status applied.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+  values (v_ticket, v_org, null, 'text', 'open', 'Logo', 'logo');
+  insert into public.outbound_client_texts (ticket_id, organization_id, to_number, kind, authorized_at, outcome)
+  values (v_ticket, v_org, '+14785552001', 'reply', '2026-12-06 10:40Z', 'sending')
+  returning id into v_outbound;
+  assert public.desk_record_text_delivery('SMcrt1', 'undelivered', '30003', '2026-12-06 10:40:01Z') = 'staged',
+    'council: early Ticket reply status staged';
+  perform public.desk_record_ticket_reply_text(
+    v_outbound, 'SMcrt1', v_ticket, null, v_org, 'On it.', v_kyle, '2026-12-06 10:40Z', v_business);
+  select * into r from public.text_conversation_messages where provider_message_id = 'SMcrt1';
+  assert r.from_number = v_business and r.delivery_status = 'undelivered' and r.delivery_error_code = '30003',
+    'council: Ticket reply text from the Business number with its early status';
+
+  -- Convert opens the Ticket at the first text's time.
+  perform public.desk_receive_client_text(
+    'SMcrpp1', '+14785552101', '+14787775799', '2026-12-06 09:00Z', v_other, 'the form is broken');
+  perform public.desk_receive_client_text(
+    'SMcrpp2', '+14785552101', '+14787775799', '2026-12-06 09:30Z', v_other, 'still broken');
+  select * into r from public.desk_convert_pending_texts(v_other,
+    (select pending_group_id from public.text_conversation_messages where provider_message_id = 'SMcrpp1'),
+    'Form', '2026-12-06 12:00Z');
+  assert r.out_status = 'converted', 'council: converted';
+  assert (select created_at from public.tickets where id = r.out_ticket_id) = '2026-12-06 09:00Z',
+    'council: Ticket opens at the first text';
+  assert (select last_activity_at from public.tickets where id = r.out_ticket_id) = '2026-12-06 12:00Z',
+    'council: last activity is the convert';
+end $$;
+reset role;
+
+-- 32b. Grants: the new functions and table are service-role only.
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_confirm_conversation_text(uuid, uuid)', 'execute'), 'grant: confirm not for authenticated';
+  assert has_function_privilege('service_role',
+    'public.desk_confirm_conversation_text(uuid, uuid)', 'execute'), 'grant: confirm for service_role';
+  assert not has_function_privilege('authenticated',
+    'public.desk_start_conversation_reply(uuid, uuid, text, uuid, timestamptz, text, text)', 'execute'),
+    'grant: reply claim not for authenticated';
+  assert not has_table_privilege('authenticated', 'public.text_delivery_early_statuses', 'select'),
+    'grant: staged statuses not readable by authenticated';
+  assert has_table_privilege('service_role', 'public.text_delivery_early_statuses', 'insert'),
+    'grant: staged statuses writable by service_role';
+end $$;
+
+-- 33. Council round 2 fixes (20261204210000).
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c0c1', 'Council Three', 'council-three'),
+  ('00000000-0000-0000-0000-00000000c0c2', 'Council Four', 'council-four');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c0c1', 'Monica', '+14785553001'),
+  ('00000000-0000-0000-0000-00000000c0c2', 'Jared', '+14785553101');
+
+-- 33a. Try again: the original's late 'delivered' lands between the retry's
+--      claim and its re-check. The re-check withdraws the retry; nothing
+--      is sent twice, and a repeat finds nothing to retry.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c0c1'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_business text := '+14787775799';
+  v_reply uuid;
+  v_retry uuid;
+  r record;
+begin
+  perform public.desk_receive_client_text(
+    'SMr2in1', '+14785553001', v_business, now() - interval '5 minutes', v_org, 'is it fixed?');
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-4000-8000-0000000c0c01'::uuid, 'Yes', v_kyle, now() - interval '4 minutes',
+    '+14785553001', v_business);
+  v_reply := r.out_conversation_message_id;
+  select * into r from public.desk_confirm_conversation_text(v_reply, v_org);
+  assert r.out_status = 'confirmed', 'round 2: reply confirmed';
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMr2out1', now() - interval '4 minutes');
+  assert public.desk_record_text_delivery('SMr2out1', 'undelivered', '30003', now() - interval '3 minutes')
+    = 'applied', 'round 2: undelivered';
+
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, now(), v_business);
+  assert r.out_status = 'claimed', 'round 2: retry claimed';
+  v_retry := r.out_conversation_message_id;
+  assert public.desk_record_text_delivery('SMr2out1', 'delivered', null, now()) = 'applied',
+    'round 2: the original''s late delivered';
+
+  select * into r from public.desk_confirm_conversation_text(v_retry, v_org);
+  assert r.out_status = 'not_retryable' and r.out_to_number is null,
+    'round 2: retry withdrawn at the re-check, got ' || r.out_status;
+  assert not exists (select 1 from public.text_conversation_messages where id = v_retry),
+    'round 2: the retry claim is gone';
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, now(), v_business);
+  assert r.out_status = 'not_failed', 'round 2: nothing to retry now';
+end $$;
+reset role;
+
+-- 33b. A save that read the client's numbers before another save added one.
+--      The first save (racer6, removing every number) waits on the
+--      client's lock held here; this session adds a number and commits.
+--      The first save then holds no lock for that number, so it refuses
+--      (40001) instead of removing it unchecked.
+begin;
+select pg_advisory_xact_lock(
+  hashtextextended('contact_phone_numbers:00000000-0000-0000-0000-00000000c0c2', 0)) \g /dev/null
+select dblink_connect('racer6', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer6', $q$
+  select count(*) from public.replace_contact_phones(
+    '00000000-0000-0000-0000-00000000c0c2'::uuid, '[]'::jsonb)
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer6') = 1, 'save race: the first save waits for the client''s lock';
+end $$;
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c0c2', 'Dinesh', '+14785553102');
+commit;
+do $$
+begin
+  perform * from dblink_get_result('racer6', false) as t(n bigint);
+  assert dblink_error_message('racer6') like '%numbers changed during the save%',
+    'save race: refused, got ' || coalesce(dblink_error_message('racer6'), 'no error');
+  assert (select count(*) from public.contact_phone_numbers
+    where organization_id = '00000000-0000-0000-0000-00000000c0c2') = 2,
+    'save race: nothing removed';
+end $$;
+select dblink_disconnect('racer6') \g /dev/null
+
+-- A save that starts afresh locks every number and goes through.
+set role service_role;
+select count(*) from public.replace_contact_phones('00000000-0000-0000-0000-00000000c0c2'::uuid,
+  jsonb_build_array(jsonb_build_object('contact_name', 'Jared', 'phone_e164', '+14785553101'))) \g /dev/null
+reset role;
+do $$
+begin
+  assert (select array_agg(phone_e164) from public.contact_phone_numbers
+    where organization_id = '00000000-0000-0000-0000-00000000c0c2') = array['+14785553101'],
+    'save race: a fresh save applies';
+end $$;
+
 \o
 select 'ticket_desk database tests passed';

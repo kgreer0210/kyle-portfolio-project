@@ -37,8 +37,10 @@ const nextConfig: NextConfig = {
     "/api/twilio/sms": ["./src/data/knowledge/**/*.md"],
     // Logged tickets run the same triage after creation.
     "/api/admin/tickets/logged": ["./src/data/knowledge/**/*.md"],
-    // Assigning an Unmatched text opens a Ticket and triages it.
+    // Assigning again can resume an older assignment's follow-up, which triages.
     "/api/admin/unmatched-texts/*/assign": ["./src/data/knowledge/**/*.md"],
+    // Convert to Ticket triages the new Ticket after the response.
+    "/api/admin/inbox/*/convert": ["./src/data/knowledge/**/*.md"],
     // The daily cron resumes unfinished follow-ups, which can run triage.
     "/api/cron/notion-sync": ["./src/data/knowledge/**/*.md"],
   },

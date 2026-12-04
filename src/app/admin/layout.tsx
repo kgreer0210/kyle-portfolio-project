@@ -5,6 +5,8 @@ import AdminNavigation from "@/components/crm/AdminNavigation";
 import SignOutButton from "@/components/crm/SignOutButton";
 import { adminManifestPath } from "@/lib/adminManifest";
 import { requireAdminUser } from "@/lib/auth";
+import { countPendingTexts } from "@/lib/inbox";
+import { errorSummary } from "@/lib/safeError";
 
 // Only admin pages link the installable web app (and its share target).
 export const metadata: Metadata = { manifest: adminManifestPath };
@@ -14,7 +16,12 @@ export default async function AdminLayout({
 }: {
   children: ReactNode;
 }) {
-  const { profile } = await requireAdminUser();
+  const { profile, supabase } = await requireAdminUser();
+  // The nav's badge must never break the admin: on failure it shows none.
+  const pendingTextCount = await countPendingTexts(supabase).catch((error: unknown) => {
+    console.error("[admin] pending text count failed:", errorSummary(error));
+    return 0;
+  });
   return (
     <div className="admin-workspace min-h-screen bg-rich-black text-text-primary lg:grid lg:grid-cols-[216px_minmax(0,1fr)]">
       <a
@@ -38,7 +45,7 @@ export default async function AdminLayout({
             </span>
           </span>
         </Link>
-        <AdminNavigation />
+        <AdminNavigation pendingTextCount={pendingTextCount} />
         <div className="mt-auto hidden border-t border-penn-blue px-2 pt-5 lg:block">
           <p className="truncate text-sm font-medium text-white">
             {profile.full_name || "Administrator"}

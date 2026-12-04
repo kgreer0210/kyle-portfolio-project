@@ -121,25 +121,81 @@ export interface InboundTextClaim {
   receivedAt: string;
 }
 
-/** Tickets, their messages and attachments, and who to tell about them. */
-/** `TicketStore.openTextTicket`'s outcome. */
-export type OpenTextTicketResult =
-  | { status: "opened"; ticket: DeskTicket }
+/**
+ * What became of a Pending text (GLOSSARY.md, "Pending text"): still
+ * `pending`; `answered` (Kyle replied in the conversation); `archived` (No
+ * reply needed); or `converted` / `attached` (now in a Ticket). Null for a
+ * text that joined a Ticket on arrival, and for outbound texts.
+ */
+export type PendingTextState = "pending" | "answered" | "archived" | "converted" | "attached";
+
+/** Twilio's message status, as its status callback reports it. */
+export type TextDeliveryStatus =
+  | "queued"
+  | "accepted"
+  | "sending"
+  | "sent"
+  | "delivered"
+  | "failed"
+  | "undelivered";
+
+/**
+ * An outbound conversation row's delivery status: Twilio's, or
+ * `email_fallback` for a Ticket reply that couldn't go by text and was
+ * emailed instead (no MessageSid; callbacks never touch it).
+ */
+export type ConversationDeliveryStatus = TextDeliveryStatus | "email_fallback";
+
+/**
+ * One text in a client's text conversation (the Inbox): every
+ * Business-number text to or from that client. Admin-only data.
+ */
+export interface ConversationMessage {
+  id: string;
+  conversationId: string;
+  organizationId: string;
+  direction: "in" | "out";
+  body: string;
+  fromNumber: string | null;
+  toNumber: string | null;
+  /** Twilio MessageSid. */
+  providerMessageId: string | null;
+  /** Outbound only: Twilio's latest status, applied forward only (or `email_fallback`). */
+  deliveryStatus: ConversationDeliveryStatus | null;
+  deliveryStatusAt: string | null;
+  deliveryErrorCode: string | null;
+  pendingState: PendingTextState | null;
+  /** The client's consecutive pending texts share one group. */
+  pendingGroupId: string | null;
+  /** The Ticket the text belongs to, and its Ticket message. */
+  ticketId: string | null;
+  ticketMessageId: string | null;
+  /** Kyle, for outbound texts. */
+  authorId: string | null;
+  /** Outbound: the failed text this one is a Try again of. */
+  retryOfId: string | null;
+  createdAt: string;
+}
+
+/** `TicketStore.receiveClientTextIntake`'s outcome. */
+export type ClientTextIntakeResult =
+  | {
+      /** It joined the client's latest Open or Waiting-on-client Ticket. */
+      status: "joined";
+      /** The Ticket as it was before the text (a Waiting Ticket is now Open). */
+      ticket: DeskTicket;
+      previousStatus: TicketStatus;
+      messageId: string;
+      conversationMessageId: string;
+    }
+  | {
+      /** No Open or Waiting Ticket: a Pending text in the conversation. */
+      status: "pending";
+      conversationMessageId: string;
+      pendingGroupId: string;
+    }
   | { status: "duplicate" }
   /** The number is no longer saved to that client: nothing written; route again. */
-  | { status: "rerouted" }
-  /**
-   * Re-checked under the client's intake lock, the client now has a Ticket
-   * active within the join window (another text opened or joined it since
-   * the caller's read): nothing written; join the text to `ticket`.
-   */
-  | { status: "join"; ticket: DeskTicket };
-
-/** `TicketStore.appendClientText`'s outcome. */
-export type AppendClientTextResult =
-  | { status: "appended"; messageId: string; previousStatus: TicketStatus }
-  | { status: "duplicate" }
-  /** The number is no longer saved to the Ticket's client: nothing written; route again. */
   | { status: "rerouted" };
 
 export interface TicketStore {
@@ -197,28 +253,26 @@ export interface TicketStore {
 
   /** The client contact a mobile number (E.164) is saved to, if any. */
   findContactByPhone(phoneE164: string): Promise<TextContact | null>;
-  /** The organization's Ticket with the most recent activity, any state. */
-  findLatestTicket(organizationId: string): Promise<DeskTicket | null>;
   /**
-   * A client text opens a Text Ticket, in one transaction: claim its
-   * provider message ID, create the Ticket (no `createdBy`), and link the
-   * text to it as the Ticket's opener (never a `#new` split candidate).
-   * Under the number's lock it first checks the number is still saved to
-   * `organizationId`. Returns the created Ticket (no separate read), or
-   * `duplicate` (already claimed) or `rerouted` (the number was removed or
-   * moved to another client since the caller's lookup), writing nothing.
-   * The join decision is re-made under a per-client lock: if the client has
-   * a Ticket active since `joinSince` (the 3-day join rule), it writes
-   * nothing and returns `join` with that Ticket, so two texts arriving
-   * together (from one number or two of the client's) never both open one.
+   * A saved client's text, in one transaction (`desk_receive_client_text`):
+   * under the number's lock it checks the number is still saved to
+   * `organizationId` (else `rerouted`), claims the MessageSid (else
+   * `duplicate`), and under the client's intake lock decides where it
+   * goes. If the client has an Open or Waiting-on-client Ticket, it joins
+   * the most recently active one: a public client message, linked to the
+   * claim, with last activity bumped and Waiting reopened to Open. A Done
+   * Ticket is never joined. Otherwise it is a Pending text, in the same
+   * pending group as the client's other pending texts. Either way it is
+   * saved in the client's text conversation (one per organization) and
+   * the claim links to it. Writes nothing unless `joined` or `pending`.
    */
-  openTextTicket(input: {
+  receiveClientTextIntake(input: {
     claim: InboundTextClaim;
     organizationId: string;
-    title: string;
-    description: string;
-    joinSince: string;
-  }): Promise<OpenTextTicketResult>;
+    /** The Business number it was sent to, when the provider says. */
+    toNumber: string | null;
+    body: string;
+  }): Promise<ClientTextIntakeResult>;
   /**
    * A carrier keyword, in one transaction: claim its provider message ID
    * and, unless `consent` is null (HELP), append its keyword row to the
@@ -230,22 +284,11 @@ export interface TicketStore {
     consent: Omit<TextKeywordConsent, "phoneE164" | "occurredAt"> | null;
   }): Promise<boolean>;
   /**
-   * A client text joins a Ticket, in one transaction: claim its provider
-   * message ID, save it as a public client message linked to the claim,
-   * bump the Ticket's last activity and reopen it if it was Waiting on
-   * client or Done (`statusAfterReply`). Under the number's lock it first
-   * checks the number is still saved to `organizationId` (the Ticket's
-   * client). Writes nothing and returns `duplicate` when the ID was
-   * already claimed (a retried webhook never posts twice), or `rerouted`
-   * when the number was removed or moved to another client since the
-   * caller's lookup.
+   * Claim a (non-keyword) text from Kyle's personal phone by its provider
+   * message ID in `inbound_texts`, linked to nothing. Returns false,
+   * writing nothing, when already claimed (a retried webhook).
    */
-  appendClientText(input: {
-    claim: InboundTextClaim;
-    organizationId: string;
-    ticketId: string;
-    body: string;
-  }): Promise<AppendClientTextResult>;
+  claimKylePhoneText(claim: InboundTextClaim): Promise<boolean>;
   /**
    * The number that most recently texted about this Ticket. For reads
    * only: a text to it must be authorized with `authorizeClientText`.
@@ -277,6 +320,92 @@ export interface TicketStore {
   confirmClientText(input: { outboundId: string; organizationId: string }): Promise<ClientTextConfirmation>;
   /** Record what became of an authorized text (Twilio's SID, or null: not sent). */
   recordClientTextResult(outboundId: string, providerMessageId: string | null): Promise<void>;
+  /**
+   * Record what became of an authorized Ticket reply text, in one
+   * transaction (`desk_record_ticket_reply_text`): the authorization's
+   * outcome as `recordClientTextResult` does, and, when it was sent, an
+   * outbound text in the client's conversation with its MessageSid, status
+   * `queued`, the Ticket and the Ticket message.
+   */
+  recordTicketReplyText(input: {
+    outboundId: string;
+    providerMessageId: string | null;
+    ticketId: string;
+    ticketMessageId: string;
+    organizationId: string;
+    body: string;
+    authorId: string;
+    /** The Business number it went out from. */
+    fromNumber: string;
+    at: string;
+  }): Promise<void>;
+  /**
+   * A Text Ticket reply that couldn't go by text was emailed instead: save
+   * it in the client's conversation as an outbound row with status
+   * `email_fallback` (no MessageSid), linked to the Ticket message. Once
+   * per Ticket message.
+   */
+  recordTicketReplyEmailFallback(input: {
+    ticketId: string;
+    ticketMessageId: string;
+    organizationId: string;
+    body: string;
+    authorId: string;
+    at: string;
+  }): Promise<void>;
+  /**
+   * Apply a Twilio status callback to the outbound text with that
+   * MessageSid, forward only (`desk_record_text_delivery`, row-locked):
+   * queued/accepted/sending < sent < failed/undelivered < delivered.
+   * `stale` (nothing written) when it isn't ahead of the saved status.
+   * `staged` when no outbound text has that SID yet (Twilio can post
+   * before the desk saves the SID): it is kept, forward only, and applied
+   * when the SID is saved (`finishConversationReply`,
+   * `recordTicketReplyText`).
+   */
+  applyTextDeliveryStatus(input: {
+    providerMessageId: string;
+    status: TextDeliveryStatus;
+    errorCode: string | null;
+    at: string;
+  }): Promise<"applied" | "stale" | "staged">;
+  /**
+   * Delete statuses staged (`text_delivery_early_statuses`) before
+   * `cutoff` that no text picked up. Returns how many were deleted.
+   */
+  deleteStagedTextDeliveriesBefore(cutoff: string): Promise<number>;
+  /**
+   * Claim a Try again of a failed or undelivered outbound text, in one
+   * transaction (`desk_start_text_retry`) under the client's intake lock
+   * and the row's lock: a new outbound row with the same body, to the same
+   * number, with `retryOfId` set (and the same Ticket, if any). A text
+   * already retried returns that retry (`duplicate`). The number must
+   * still be saved to the client with texting on and not opted out. Finish
+   * it with `finishConversationReply`.
+   */
+  startTextRetry(input: {
+    organizationId: string;
+    conversationMessageId: string;
+    authorId: string;
+    /** The Business number it goes out from. */
+    fromNumber: string;
+    at: string;
+  }): Promise<TextRetryClaim>;
+  /**
+   * Re-check a claimed quick reply or Try again right before the gateway
+   * call (`desk_confirm_conversation_text`), under the number's lock and
+   * row lock: the number is still saved to `organizationId` with texting
+   * on and not opted out. `confirmed` makes the claim a short reservation
+   * (Client setup can't remove the number or turn its texting off until
+   * the claim is finished, or for 60 seconds); `not_retryable` (a Try
+   * again whose original, under its row lock, is no longer failed or
+   * undelivered) withdraws the retry's claim; anything else means don't
+   * send (finish it `not_sent`).
+   */
+  confirmConversationText(input: {
+    conversationMessageId: string;
+    organizationId: string;
+  }): Promise<ConversationTextConfirmation>;
 
   /**
    * Whether the number is opted out now (`sms_is_opted_out`): its latest
@@ -380,108 +509,13 @@ export interface TicketStore {
 
   /**
    * Log a Relay alert as pending, right before it is texted to Kyle's phone
-   * (admin-only). Returns its ID. Until `finishRelayAlert` records Twilio's
-   * answer, it counts as Kyle's latest alert, so a plain reply can't be
-   * routed by an older one while it may be on his phone.
+   * (admin-only). Returns its ID; `finishRelayAlert` records Twilio's answer.
    */
-  startRelayAlert(alert: Omit<RelayAlert, "providerMessageId" | "pending">): Promise<string>;
-  /**
-   * Record a pending alert's outcome: Twilio's SID (sent, answerable), or
-   * null (not sent: it no longer counts).
-   */
+  startRelayAlert(alert: Omit<RelayAlert, "providerMessageId">): Promise<string>;
+  /** Record a pending alert's outcome: Twilio's SID (sent), or null (not sent). */
   finishRelayAlert(alertId: string, providerMessageId: string | null): Promise<void>;
   /** Forget a pending alert that was never sent (Kyle's phone opted out). */
   discardRelayAlert(alertId: string): Promise<void>;
-  /**
-   * The most recent routable Relay alert sent at or after `since`,
-   * optionally only alerts about one Ticket. Alerts Twilio accepted (a
-   * non-null `providerMessageId`) and pending ones (`pending`: sent or
-   * being sent, but Twilio's answer was never recorded) count; an alert
-   * known not to have gone can't be answered.
-   */
-  findLatestRelayAlert(query: { since: string; ticketId?: string }): Promise<RelayAlert | null>;
-  /**
-   * Whether any Relay alert sent at or after `since` is still pending (its
-   * send was started but Twilio's answer was never recorded), about any
-   * Ticket or Unmatched text. Such an alert may be on Kyle's phone, so a
-   * plain reply can't safely be routed by the latest alert.
-   */
-  hasPendingRelayAlert(query: { since: string }): Promise<boolean>;
-
-  /** A Ticket by its human-facing number (`#12`). */
-  findTicketByNumber(number: number): Promise<DeskTicket | null>;
-  /** Kyle's admin profile, the author of his Relay replies. */
-  findAdminAuthor(): Promise<{ id: string; email: string } | null>;
-  /**
-   * The latest Business-number text that joined this Ticket as a client
-   * message, found through the inbound text's direct link to its message.
-   * Never the Ticket's opener: the text that opened a Text Ticket, or one a
-   * `#new` split moved onto its own Ticket. For `#new` splits.
-   */
-  findLatestJoinedText(
-    ticketId: string,
-  ): Promise<{ messageId: string; body: string; fromNumber: string } | null>;
-  /**
-   * `#new`, in one transaction with the Relay reply's log row (its claim,
-   * outcome `split`): open a Text Ticket from the joined text, move its
-   * message and inbound link onto it (marking the text as that Ticket's
-   * opener), note the split on both Tickets, post Kyle's `reply` there
-   * if he wrote one, and record the new Ticket's follow-up. Returns the new
-   * Ticket (no read after the commit), or null, writing nothing, when the
-   * reply is already logged or the text is no longer a joined text on
-   * that Ticket.
-   */
-  splitText(input: {
-    claim: RelayReplyClaim;
-    messageId: string;
-    fromTicketId: string;
-    title: string;
-    reply: { authorId: string; body: string } | null;
-    at: string;
-  }): Promise<{ ticket: DeskTicket; replyMessageId: string | null } | null>;
-  /**
-   * Post Kyle's Relay reply on a Ticket, in one transaction with its log
-   * row (its claim, outcome `relayed`): his public message (Channel
-   * `text`), the row's `messageId`, and the Ticket's last activity. Returns
-   * null, writing nothing, when the reply is already logged.
-   */
-  postRelayReplyMessage(input: {
-    claim: RelayReplyClaim;
-    ticketId: string;
-    authorId: string;
-    body: string;
-    at: string;
-  }): Promise<string | null>;
-  /**
-   * A Relay reply's log row by its provider message ID, if it was logged:
-   * a retried webhook finds it and resumes a split's follow-up.
-   */
-  findRelayReply(
-    providerMessageId: string,
-  ): Promise<{ outcome: RelayReplyOutcome["outcome"]; ticketId: string | null } | null>;
-  /**
-   * Log a rejected Relay reply (it posted nothing): its claim
-   * and outcome in one write, never a bare claim. Returns false, writing
-   * nothing, when the reply is already logged (a retried webhook).
-   */
-  recordRelayReply(
-    claim: RelayReplyClaim,
-    outcome: RelayReplyOutcome & { outcome: "rejected" },
-  ): Promise<boolean>;
-  /**
-   * Kyle's IGNORE to an "[unknown]" alert, in one transaction keyed by the
-   * reply's provider message ID, which is checked first: `duplicate` when
-   * it is already logged (nothing changes, whatever alert the retry was
-   * routed to). Otherwise its log row is written with the outcome and a
-   * pending Unmatched text is dismissed: `ignored` (now or already
-   * ignored), or rejected as `already_assigned` or `not_found`.
-   */
-  ignoreUnmatchedTextByRelay(input: {
-    claim: RelayReplyClaim;
-    unmatchedTextId: string;
-    at: string;
-  }): Promise<"ignored" | "already_assigned" | "not_found" | "duplicate">;
-
   // Unmatched texts (#172). Admin-only data: never shown to clients.
 
   /**
@@ -507,23 +541,25 @@ export interface TicketStore {
     options: { expectedOutcome: UnmatchedTextOutcome },
   ): Promise<boolean>;
   /**
-   * Assign a pending Unmatched text, in one transaction: save its number to
-   * a contact of the client (unless already saved there), open a Text
-   * Ticket from the oldest pending text from that number (`titles` gives
-   * each text's Ticket title), add the rest as client messages, link their
-   * inbound texts, mark them all assigned, and record the new Ticket's
-   * follow-up. Returns the new Ticket (no read after the commit). Writes
-   * nothing unless it returns `assigned`.
+   * Assign a pending Unmatched text, in one transaction
+   * (`desk_assign_unmatched_texts_to_conversation`): save its number to a
+   * contact of the client (unless already saved there), then move every
+   * pending Unmatched text from that number, oldest first, into the
+   * client's text conversation as Pending texts (in the client's current
+   * pending group, or a new one), link their inbound texts to them and
+   * mark them all assigned. No Ticket opens. Serialized with the number's
+   * texts and the client's intake, so a text arriving meanwhile is
+   * either moved or routed as a client text. Writes nothing unless it
+   * returns `assigned`.
    */
   assignUnmatchedTexts(input: {
     unmatchedTextId: string;
     organizationId: string;
     contactName: string;
-    titles: Record<string, string>;
     at: string;
   }): Promise<AssignUnmatchedTextsOutcome>;
 
-  // Follow-up a new Ticket owes after its transaction (`#new`, assignment).
+  // Follow-up a new Ticket owes after its transaction (an assignment).
 
   /**
    * Claim a Ticket's unfinished follow-up: only when nobody holds a live
@@ -531,40 +567,196 @@ export interface TicketStore {
    * done, held by someone else, or the Ticket has none.
    */
   claimTicketFollowUp(ticketId: string): Promise<TicketFollowUp | null>;
-  /** A Ticket message by ID (a split's reply, to deliver on resume). */
-  getMessage(messageId: string): Promise<DeskMessage | null>;
-  /**
-   * Record that a follow-up send (Kyle's reply to the client, or his
-   * confirming alert) is about to go out. Returns false when an attempt is
-   * already recorded or it was delivered, so it is never started twice.
-   */
-  startTicketFollowUpSend(ticketId: string, send: TicketFollowUpSend): Promise<boolean>;
-  /**
-   * Record a started send's outcome: `sent` marks it delivered; `failed`
-   * clears the attempt, so it stays owed for the next resume.
-   */
-  settleTicketFollowUpSend(ticketId: string, send: TicketFollowUpSend, outcome: "sent" | "failed"): Promise<void>;
   /** Close the follow-up: nothing is owed and nothing failed. */
   markTicketFollowUpDone(ticketId: string): Promise<void>;
   /**
    * Save what triage found for a follow-up's Ticket, so a resumed follow-up
-   * still gives Kyle's alert its flags and the Notion task its summary.
+   * still gives the Notion task its summary.
    */
   saveTicketFollowUpTriage(ticketId: string, triage: FollowUpTriage): Promise<void>;
   /**
-   * Ticket IDs of follow-ups that are not done, that nobody holds a live
-   * claim on, and that were made within `withinDays` (the daily sweep).
+   * Ticket IDs of assignment and convert follow-ups that are not done, that nobody
+   * holds a live claim on, and that were made within `withinDays` (the
+   * daily sweep). Rows of the retired `split` kind are never listed.
    */
   listUnfinishedTicketFollowUps(withinDays: number): Promise<string[]>;
+
+  // Inbox quick replies and pending actions (#187). Admin-only data.
+
+  /**
+   * Claim Kyle's quick reply in a client's conversation, in one
+   * transaction (`desk_start_conversation_reply`) under the client's intake
+   * lock: a `requestId` already claimed is a double-submit (`duplicate`,
+   * nothing new written). Otherwise the reply goes to the number that last
+   * texted in the conversation; it must still be saved to the client with
+   * texting on and not be opted out. A `claimed` reply is saved as an
+   * outbound conversation text with no MessageSid yet.
+   */
+  startConversationReply(input: {
+    organizationId: string;
+    requestId: string;
+    body: string;
+    authorId: string;
+    /**
+     * The number the reply box showed. When another number has texted
+     * since, nothing is claimed (`number_changed`). Null skips the check.
+     */
+    expectedTo: string | null;
+    /** The Business number it goes out from. */
+    fromNumber: string;
+    at: string;
+  }): Promise<ConversationReplyClaim>;
+  /**
+   * Record what became of a claimed reply (`desk_finish_conversation_reply`):
+   * `sent` saves Twilio's MessageSid with status `queued` (or a status
+   * Twilio posted before it, see `applyTextDeliveryStatus`); `sent` and
+   * `uncertain` (it may have gone out) mark the client's Pending texts
+   * received up to the reply as answered, together; `not_sent` removes the
+   * claim, so the same request can try again.
+   */
+  finishConversationReply(input: {
+    conversationMessageId: string;
+    outcome: "sent" | "uncertain" | "not_sent";
+    providerMessageId: string | null;
+    at: string;
+  }): Promise<void>;
+  /**
+   * No reply needed: archive a pending group's texts still `pending`, as a
+   * conditional update. `already_handled` when none were left pending (a
+   * double-submit, or a reply or convert got there first).
+   */
+  archivePendingGroup(input: {
+    organizationId: string;
+    pendingGroupId: string;
+  }): Promise<"archived" | "already_handled" | "not_found">;
+
+  // Convert to Ticket and Add to Ticket (#188). Admin-only data.
+
+  /**
+   * A pending group's inbound texts, oldest first (whatever their state),
+   * or an empty list when the client has no such group. A read only: the
+   * convert and attach transactions decide again under the client's lock.
+   */
+  listPendingGroupTexts(input: {
+    organizationId: string;
+    pendingGroupId: string;
+  }): Promise<ConversationMessage[]>;
+  /**
+   * Convert to Ticket, in one transaction (`desk_convert_pending_texts`)
+   * under the client's intake lock: the group's texts that are in no
+   * Ticket yet (pending, answered or archived) open a Text Ticket with no
+   * author. The oldest is its opener (title `title`, description its
+   * body); the rest are public client messages. Each text's claim links
+   * to the Ticket (so Kyle's replies are texted back), the texts are
+   * marked `converted`, and the Ticket's `convert` follow-up (triage, the
+   * Notion task) is recorded. Returns the new Ticket (no read after the
+   * commit). `already_in_ticket` when nothing in the group was left to
+   * convert (a double-submit, or Add to Ticket got there first).
+   */
+  convertPendingGroup(input: {
+    organizationId: string;
+    pendingGroupId: string;
+    title: string;
+    at: string;
+  }): Promise<PendingGroupConversion>;
+  /**
+   * Add to Ticket, in one transaction (`desk_attach_pending_texts`) under
+   * the client's intake lock: the group's texts in no Ticket yet join
+   * `ticketId` (which must be this client's) as public client messages,
+   * marked `attached`, with their claims linked. The Ticket's last activity
+   * is bumped, and a Waiting-on-client or Done Ticket reopens to Open (a
+   * Done one also marks its Notion task's reset pending, as a client
+   * message does). `already_in_ticket` when nothing was left to attach.
+   */
+  attachPendingGroup(input: {
+    organizationId: string;
+    pendingGroupId: string;
+    ticketId: string;
+    at: string;
+  }): Promise<PendingGroupAttachment>;
 }
+
+/** `TicketStore.convertPendingGroup`'s outcome. */
+export type PendingGroupConversion =
+  | { status: "converted"; ticket: DeskTicket }
+  /** Every text in the group is in a Ticket already (the latest one's). */
+  | { status: "already_in_ticket"; ticketId: string }
+  | { status: "not_found" };
+
+/** `TicketStore.attachPendingGroup`'s outcome. */
+export type PendingGroupAttachment =
+  | {
+      status: "attached";
+      /** The Ticket as it was before (its state then is `previousStatus`). */
+      ticket: DeskTicket;
+      previousStatus: TicketStatus;
+    }
+  | { status: "already_in_ticket"; ticketId: string }
+  | { status: "not_found" }
+  /** No such Ticket, or it is another client's. */
+  | { status: "ticket_not_found" };
+
+/**
+ * What became of an earlier claim of the same request: `sent` (it has
+ * Twilio's MessageSid), `in_flight` (claimed under a minute ago and not
+ * finished: it may be sending now), or `unknown` (no MessageSid: it timed
+ * out, or its request died before recording what happened).
+ */
+export type ClaimSendState = "sent" | "in_flight" | "unknown";
+
+/** `TicketStore.startConversationReply`'s outcome. */
+export type ConversationReplyClaim =
+  | { status: "claimed"; conversationMessageId: string; to: string }
+  /** The same request was claimed before (a double-submit). */
+  | {
+      status: "duplicate";
+      conversationMessageId: string;
+      to: string | null;
+      providerMessageId: string | null;
+      sendState: ClaimSendState;
+    }
+  /** The requestId was used for a different text, or by another client. */
+  | { status: "conflict" }
+  /** Another number texted since the reply box showed `expectedTo`; `to` is where it would go now. */
+  | { status: "number_changed"; to: string }
+  /** No client text yet, or the number that last texted isn't saved to the client now. */
+  | { status: "no_number" }
+  | { status: "opted_out"; to: string }
+  | { status: "texting_off"; to: string };
+
+/** `TicketStore.confirmConversationText`'s outcome. */
+export type ConversationTextConfirmation =
+  | { status: "confirmed"; to: string }
+  /** The number isn't saved to the client now (removed, or moved to another client). */
+  | { status: "no_number" }
+  | { status: "texting_off" }
+  | { status: "opted_out" }
+  /** The claim is gone or already finished. */
+  | { status: "not_found" }
+  /**
+   * A Try again whose original is no longer failed (a late `delivered`
+   * callback): the retry's claim was withdrawn (deleted), so don't send.
+   */
+  | { status: "not_retryable" };
+
+/** `TicketStore.startTextRetry`'s outcome. */
+export type TextRetryClaim =
+  | { status: "claimed"; conversationMessageId: string; to: string; body: string }
+  /** It was retried already (a double-submit): nothing new was written. */
+  | { status: "duplicate"; conversationMessageId: string; sendState: ClaimSendState }
+  /** No such outbound text for this client. */
+  | { status: "not_found" }
+  /** It hasn't failed (or isn't a text): nothing to retry. */
+  | { status: "not_failed" }
+  | { status: "no_number" }
+  | { status: "opted_out"; to: string }
+  | { status: "texting_off"; to: string };
 
 /** Triage's output a follow-up still needs: the Notion summary and the alert flags. */
 export interface FollowUpTriage {
   summary: string | null;
   flags: string[];
 }
-
-export type TicketFollowUpSend = "reply" | "kyle_alert";
 
 export type NotionTaskCreateClaim =
   | { status: "started" }
@@ -573,18 +765,10 @@ export type NotionTaskCreateClaim =
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
   ticketId: string;
-  kind: "split" | "assignment";
-  /** A split: the Ticket it came from, and Kyle's reply to deliver (if any). */
-  splitFromTicketId: string | null;
-  replyMessageId: string | null;
+  /** `assignment`: an Unmatched assignment. `convert`: Convert to Ticket (no welcome text). */
+  kind: "assignment" | "convert";
   /** An assignment that newly saved the number: welcome it. */
   welcomePhone: string | null;
-  /** Kyle's reply: an attempt was started (`*_attempted_at`) / it was delivered. */
-  replyAttempted: boolean;
-  replyDelivered: boolean;
-  /** Kyle's confirming alert for a split, likewise. */
-  kyleAlertAttempted: boolean;
-  kyleAlerted: boolean;
   /** Saved once triage ran, for a resume after it. */
   triage: FollowUpTriage | null;
 }
@@ -600,7 +784,14 @@ export type ClientTextConfirmation =
   | { status: "wrong_client" | "not_client_number" | "texting_off" | "opted_out" };
 
 export type AssignUnmatchedTextsOutcome =
-  | { status: "assigned"; ticket: DeskTicket; savedContact: boolean }
+  | {
+      status: "assigned";
+      /** Whether the number was newly saved here (so it gets the welcome text). */
+      savedContact: boolean;
+      /** How many held texts became Pending texts, and their pending group. */
+      moved: number;
+      pendingGroupId: string;
+    }
   | { status: "not_found" }
   | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> }
   | { status: "number_taken" };
@@ -668,43 +859,6 @@ export interface WatchedNotionTask extends TicketNotionTask {
   ticketRevision: string;
 }
 
-/** A text from Kyle's personal phone to the Business number. */
-export interface RelayReplyClaim {
-  /** Provider message ID (Twilio MessageSid). Admin-only. */
-  providerMessageId: string;
-  body: string;
-  receivedAt: string;
-}
-
-export type RelayReplyRejection =
-  | "no_recent_alert"
-  | "unknown_ticket"
-  | "empty"
-  | "nothing_to_split"
-  | "no_admin_profile"
-  /** The alert was about an Unmatched text: only IGNORE is accepted. */
-  | "unmatched_text"
-  /** IGNORE for an Unmatched text that was already assigned. */
-  | "already_assigned"
-  /**
-   * A plain reply while Kyle's latest alert is pending (its send's outcome
-   * was never recorded): it may answer that alert, so it isn't routed by
-   * an older one. A `#12` reply still works.
-   */
-  | "unconfirmed_alert";
-
-/** The Relay reply log's record of what happened to a reply. */
-export interface RelayReplyOutcome {
-  outcome: "relayed" | "split" | "ignored" | "rejected";
-  reason: RelayReplyRejection | null;
-  /** The Unmatched text it answered, if its alert was "[unknown]". */
-  unmatchedTextId?: string | null;
-  /** The Ticket it was routed to, when routing got that far. */
-  ticketId: string | null;
-  /** Kyle's message posted on the Ticket, if any. */
-  messageId: string | null;
-}
-
 /**
  * One Relay alert: a text to Kyle's personal phone about a Ticket event, or
  * an "[unknown]" alert about an Unmatched text (then `ticketId` is null).
@@ -713,21 +867,15 @@ export interface RelayAlert {
   ticketId: string | null;
   /** Set only on "[unknown]" alerts. */
   unmatchedTextId?: string;
+  /** Set only on alerts about a Pending text (no Ticket yet). */
+  conversationMessageId?: string;
   /** The client message it was about; null for a new Ticket. */
   messageId: string | null;
   body: string;
   sentAt: string;
   /**
-   * Set by `findLatestRelayAlert` on an alert whose send was started but
-   * whose outcome was never recorded (a timeout, a lost save): it may be on
-   * Kyle's phone. Routing checks `hasPendingRelayAlert`, so a plain reply
-   * is rejected while any alert in the window is pending, not just this one.
-   */
-  pending?: boolean;
-  /**
    * Provider message ID (Twilio SID); null when nothing was sent (texting
-   * off or the gateway disabled). Such an alert is logged but can't be
-   * answered.
+   * off or the gateway disabled).
    */
   providerMessageId: string | null;
 }
@@ -770,14 +918,26 @@ export interface Mailer {
   send(email: DeskEmail): Promise<void>;
 }
 
+export interface OutboundSms {
+  to: string;
+  body: string;
+  /**
+   * Where Twilio posts the text's delivery status (StatusCallback). Set on
+   * texts the conversation records (quick replies, Ticket replies, Try
+   * again); unset, Twilio posts none.
+   */
+  statusCallbackUrl?: string;
+}
+
 export interface SmsGateway {
   /**
    * Send a text from the Business number. `providerMessageId` is null when
-   * nothing was sent (the gateway is disabled until A2P approval). Throws
-   * on failure; see `providerOutcomeUncertain` for which errors mean the
+   * nothing was sent (the gateway is disabled until A2P approval), and
+   * only then: an accepted send whose answer has no usable MessageSid
+   * throws an uncertain error. Throws on failure; see `providerOutcomeUncertain` for which errors mean the
    * text may still have gone out.
    */
-  send(message: { to: string; body: string }): Promise<{ providerMessageId: string | null }>;
+  send(message: OutboundSms): Promise<{ providerMessageId: string | null }>;
 }
 
 export type NotionTaskStatus = "To do" | "Done";
@@ -829,10 +989,19 @@ export interface DeskConfig {
   /** Kyle's notification addresses (CONTACT_EMAIL / CRM_ADMIN_EMAILS). */
   adminEmails: string[];
   /**
-   * Kyle's personal phone (E.164), where Relay alerts go and Relay replies
-   * come from. Null turns Relay alerts off.
+   * Kyle's personal phone (E.164), where Relay alerts go. His texts to the
+   * Business number get one auto-answer, never relayed. Null turns Relay
+   * alerts off.
    */
   kylePersonalPhone: string | null;
+  /** The site's absolute URL (`NEXT_PUBLIC_SITE_URL`), for admin links in alerts. */
+  siteUrl: string;
+  /**
+   * The Business number (E.164) Kyle's texts go out from, recorded as an
+   * outbound text's `from_number` (an assigned Unmatched text has no
+   * `to_number` to copy it from).
+   */
+  businessNumber: string;
 }
 
 export interface DeskPorts {

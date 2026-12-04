@@ -20,7 +20,7 @@ export interface TwilioConfig {
   messagingServiceSid: string | null;
   /** The Business number, E.164. */
   businessNumber: string | null;
-  /** Kyle's personal phone, E.164. Its texts are Relay replies, never client texts. */
+  /** Kyle's personal phone, E.164. Its texts are never client texts or relayed (one auto-answer). */
   kylePersonalPhone: string | null;
   /** `disabled` (the default) logs texts instead of sending them, until A2P approval. */
   smsMode: SmsGatewayMode;
@@ -101,7 +101,7 @@ export function createTwilioSmsGateway(
   fetchImpl: typeof fetch = fetch,
 ): SmsGateway {
   return {
-    async send({ to, body }) {
+    async send({ to, body, statusCallbackUrl }) {
       const live =
         config?.smsMode === "live" &&
         config.accountSid &&
@@ -132,6 +132,8 @@ export function createTwilioSmsGateway(
             From: live.businessNumber!,
             To: to,
             Body: body,
+            // Twilio posts this text's delivery status there (signed).
+            ...(statusCallbackUrl ? { StatusCallback: statusCallbackUrl } : {}),
           }),
           // Bounded well inside the 60-second reservation a client text
           // holds while it is sent (desk_confirm_client_text).
@@ -144,8 +146,15 @@ export function createTwilioSmsGateway(
         const error = (await response.json().catch(() => null)) as { code?: unknown } | null;
         throw new SafeOperationError("twilio send", safeTwilioCode(error?.code), response.status);
       }
-      const data = (await response.json().catch(() => null)) as { sid?: string } | null;
-      return { providerMessageId: data?.sid ?? null };
+      // Twilio took it (2xx), so it may go out: a body we can't read in
+      // time, or one without a MessageSid, is an unknown outcome (no
+      // status on the error), never "not sent", which would invite a
+      // second send.
+      const data = (await response.json().catch(() => null)) as { sid?: unknown } | null;
+      if (typeof data?.sid !== "string" || !data.sid) {
+        throw new SafeOperationError("twilio send (no MessageSid in the answer)");
+      }
+      return { providerMessageId: data.sid };
     },
   };
 }

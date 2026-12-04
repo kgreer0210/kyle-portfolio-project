@@ -16,6 +16,10 @@ vi.mock("@/lib/ticketDesk/production", () => ({
       sweepOptions.push(options);
       return { resumed: 0, errors: 0 };
     },
+    async sweepStagedTextDeliveries() {
+      calls.push("staged-statuses");
+      return { removed: 2 };
+    },
   }),
 }));
 
@@ -36,7 +40,8 @@ describe("/api/cron/notion-sync", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(calls).toEqual(["sync", "follow-ups"]);
+    expect(calls).toEqual(["sync", "follow-ups", "staged-statuses"]);
+    expect(await response.json()).toMatchObject({ stagedDeliveryStatuses: { removed: 2 } });
     const deadline = sweepOptions[0].deadline!;
     expect(deadline).toBeGreaterThan(before);
     expect(deadline).toBeLessThan(before + maxDuration * 1000);

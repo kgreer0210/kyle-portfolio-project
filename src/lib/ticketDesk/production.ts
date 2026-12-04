@@ -3,6 +3,7 @@
  * Resend, Twilio (SMS, disabled by default), Notion, the OpenRouter triage,
  * and the system clock. Server-only: never import this from client components.
  */
+import { SMS_BUSINESS_NUMBER_E164 } from "@/data/contact";
 import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import {
   listClientContactEmails,
@@ -15,17 +16,16 @@ import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
 import { createTicketDesk, type TicketDesk } from "@/lib/ticketDesk/desk";
 import type {
+  ClaimSendState,
   Clock,
+  ConversationMessage,
   DeskMessage,
   DeskTicket,
   Mailer,
   NotionTaskStatus,
-  RelayAlert,
-  RelayReplyOutcome,
   TextContact,
   TicketFollowUp,
   FollowUpTriage,
-  TicketFollowUpSend,
   TicketNotionTask,
   TicketPatch,
   TicketStore,
@@ -53,6 +53,11 @@ const ticketColumns =
 
 const messageColumns =
   "id, ticket_id, organization_id, author_id, visibility, channel, body, is_system, external_message_id, created_at";
+
+/** A claim's `out_send_state`, or null if it isn't one (see `ClaimSendState`). */
+function claimSendState(value: string | null | undefined): ClaimSendState | null {
+  return value === "sent" || value === "in_flight" || value === "unknown" ? value : null;
+}
 
 function toDeskTicket(row: Record<string, unknown>): DeskTicket {
   return {
@@ -240,42 +245,324 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       };
     },
 
-    async findLatestTicket(organizationId) {
-      const { data, error } = await supabase
-        .from("tickets")
-        .select(ticketColumns)
-        .eq("organization_id", organizationId)
-        .order("last_activity_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (error) throw safeOperationError("findLatestTicket", error);
-      return data ? toDeskTicket(data) : null;
-    },
-
-    async openTextTicket({ claim, organizationId, title, description, joinSince }) {
-      const { data, error } = await supabase.rpc("desk_open_text_ticket", {
+    async receiveClientTextIntake({ claim, organizationId, toNumber, body }) {
+      const { data, error } = await supabase.rpc("desk_receive_client_text", {
         p_provider_message_id: claim.providerMessageId,
         p_from_number: claim.fromNumber,
+        p_to_number: toNumber,
         p_received_at: claim.receivedAt,
         p_organization_id: organizationId,
-        p_title: title,
-        p_description: description,
-        p_join_since: joinSince,
+        p_body: body,
       });
-      if (error) throw safeOperationError("open text ticket", error);
-      // The RPC returns the created Ticket itself: a separate read could fail
+      if (error) throw safeOperationError("receive client text", error);
+      // The RPC returns the joined Ticket itself: a separate read could fail
       // after the commit, and the retry would then be a duplicate that skips
-      // the acknowledgement and follow-up.
-      const row = ((data ?? []) as Array<{ out_status: string; out_ticket: Record<string, unknown> | null }>)[0];
-      if (row?.out_status === "opened" && row.out_ticket) {
-        return { status: "opened", ticket: toDeskTicket(row.out_ticket) };
+      // Kyle's alert.
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_ticket?: Record<string, unknown> | null;
+          out_previous_status?: TicketStatus | null;
+          out_message_id?: string | null;
+          out_conversation_message_id?: string | null;
+          out_pending_group_id?: string | null;
+        }>
+      )[0];
+      if (
+        row?.out_status === "joined" &&
+        row.out_ticket &&
+        row.out_previous_status &&
+        row.out_message_id &&
+        row.out_conversation_message_id
+      ) {
+        return {
+          status: "joined",
+          ticket: toDeskTicket(row.out_ticket),
+          previousStatus: row.out_previous_status,
+          messageId: row.out_message_id,
+          conversationMessageId: row.out_conversation_message_id,
+        };
+      }
+      if (row?.out_status === "pending" && row.out_conversation_message_id && row.out_pending_group_id) {
+        return {
+          status: "pending",
+          conversationMessageId: row.out_conversation_message_id,
+          pendingGroupId: row.out_pending_group_id,
+        };
       }
       if (row?.out_status === "duplicate") return { status: "duplicate" };
       if (row?.out_status === "rerouted") return { status: "rerouted" };
-      if (row?.out_status === "join" && row.out_ticket) {
-        return { status: "join", ticket: toDeskTicket(row.out_ticket) };
+      throw safeOperationError("receive client text", null);
+    },
+
+    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
+      const { data, error } = await supabase.rpc("desk_start_conversation_reply", {
+        p_organization_id: organizationId,
+        p_request_id: requestId,
+        p_body: body,
+        p_author_id: authorId,
+        p_at: at,
+        p_expected_to: expectedTo,
+        p_from_number: fromNumber,
+      });
+      if (error) throw safeOperationError("start conversation reply", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_conversation_message_id?: string | null;
+          out_to_number?: string | null;
+          out_provider_message_id?: string | null;
+          out_send_state?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "claimed":
+          if (row.out_conversation_message_id && row.out_to_number) {
+            return { status: "claimed", conversationMessageId: row.out_conversation_message_id, to: row.out_to_number };
+          }
+          break;
+        case "duplicate": {
+          const sendState = claimSendState(row.out_send_state);
+          if (row.out_conversation_message_id && sendState) {
+            return {
+              status: "duplicate",
+              conversationMessageId: row.out_conversation_message_id,
+              to: row.out_to_number ?? null,
+              providerMessageId: row.out_provider_message_id ?? null,
+              sendState,
+            };
+          }
+          break;
+        }
+        case "conflict":
+          return { status: "conflict" };
+        case "number_changed":
+          if (row.out_to_number) return { status: "number_changed", to: row.out_to_number };
+          break;
+        case "no_number":
+          return { status: "no_number" };
+        case "opted_out":
+        case "texting_off":
+          if (row.out_to_number) return { status: row.out_status, to: row.out_to_number };
+          break;
       }
-      throw safeOperationError("open text ticket", null);
+      throw safeOperationError("start conversation reply", null);
+    },
+
+    async finishConversationReply({ conversationMessageId, outcome, providerMessageId, at }) {
+      const { error } = await supabase.rpc("desk_finish_conversation_reply", {
+        p_conversation_message_id: conversationMessageId,
+        p_outcome: outcome,
+        p_provider_message_id: providerMessageId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("finish conversation reply", error);
+    },
+
+    async recordTicketReplyText(input) {
+      const { error } = await supabase.rpc("desk_record_ticket_reply_text", {
+        p_outbound_id: input.outboundId,
+        p_provider_message_id: input.providerMessageId,
+        p_ticket_id: input.ticketId,
+        p_ticket_message_id: input.ticketMessageId,
+        p_organization_id: input.organizationId,
+        p_body: input.body,
+        p_author_id: input.authorId,
+        p_at: input.at,
+        p_from_number: input.fromNumber,
+      });
+      if (error) throw safeOperationError("record ticket reply text", error);
+    },
+
+    async recordTicketReplyEmailFallback(input) {
+      const { error } = await supabase.rpc("desk_record_ticket_reply_email_fallback", {
+        p_ticket_id: input.ticketId,
+        p_ticket_message_id: input.ticketMessageId,
+        p_organization_id: input.organizationId,
+        p_body: input.body,
+        p_author_id: input.authorId,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("record ticket reply email fallback", error);
+    },
+
+    async applyTextDeliveryStatus({ providerMessageId, status, errorCode, at }) {
+      const { data, error } = await supabase.rpc("desk_record_text_delivery", {
+        p_provider_message_id: providerMessageId,
+        p_status: status,
+        p_error_code: errorCode,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("record text delivery", error);
+      if (data === "applied" || data === "stale" || data === "staged") return data;
+      throw safeOperationError("record text delivery", null);
+    },
+
+    async deleteStagedTextDeliveriesBefore(cutoff) {
+      const { count, error } = await supabase
+        .from("text_delivery_early_statuses")
+        .delete({ count: "exact" })
+        .lt("created_at", cutoff);
+      if (error) throw safeOperationError("delete staged text deliveries", error);
+      return count ?? 0;
+    },
+
+    async startTextRetry({ organizationId, conversationMessageId, authorId, fromNumber, at }) {
+      const { data, error } = await supabase.rpc("desk_start_text_retry", {
+        p_organization_id: organizationId,
+        p_conversation_message_id: conversationMessageId,
+        p_author_id: authorId,
+        p_at: at,
+        p_from_number: fromNumber,
+      });
+      if (error) throw safeOperationError("start text retry", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_conversation_message_id?: string | null;
+          out_to_number?: string | null;
+          out_body?: string | null;
+          out_send_state?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "claimed":
+          if (row.out_conversation_message_id && row.out_to_number && row.out_body != null) {
+            return {
+              status: "claimed",
+              conversationMessageId: row.out_conversation_message_id,
+              to: row.out_to_number,
+              body: row.out_body,
+            };
+          }
+          break;
+        case "duplicate": {
+          const sendState = claimSendState(row.out_send_state);
+          if (row.out_conversation_message_id && sendState) {
+            return { status: "duplicate", conversationMessageId: row.out_conversation_message_id, sendState };
+          }
+          break;
+        }
+        case "not_found":
+        case "not_failed":
+        case "no_number":
+          return { status: row.out_status };
+        case "opted_out":
+        case "texting_off":
+          if (row.out_to_number) return { status: row.out_status, to: row.out_to_number };
+          break;
+      }
+      throw safeOperationError("start text retry", null);
+    },
+
+    async confirmConversationText({ conversationMessageId, organizationId }) {
+      const { data, error } = await supabase.rpc("desk_confirm_conversation_text", {
+        p_conversation_message_id: conversationMessageId,
+        p_organization_id: organizationId,
+      });
+      if (error) throw safeOperationError("confirm conversation text", error);
+      const row = ((data ?? []) as Array<{ out_status: string; out_to_number: string | null }>)[0];
+      switch (row?.out_status) {
+        case "confirmed":
+          if (!row.out_to_number) break;
+          return { status: "confirmed", to: row.out_to_number };
+        case "no_number":
+        case "texting_off":
+        case "opted_out":
+        case "not_found":
+        case "not_retryable":
+          return { status: row.out_status };
+      }
+      throw safeOperationError("confirm conversation text", null);
+    },
+
+    async archivePendingGroup({ organizationId, pendingGroupId }) {
+      const { data, error } = await supabase.rpc("desk_archive_pending_group", {
+        p_organization_id: organizationId,
+        p_pending_group_id: pendingGroupId,
+      });
+      if (error) throw safeOperationError("archive pending group", error);
+      if (data === "archived" || data === "already_handled" || data === "not_found") return data;
+      throw safeOperationError("archive pending group", null);
+    },
+
+    async listPendingGroupTexts({ organizationId, pendingGroupId }) {
+      const { data, error } = await supabase
+        .from("text_conversation_messages")
+        .select(conversationMessageColumns)
+        .eq("organization_id", organizationId)
+        .eq("pending_group_id", pendingGroupId)
+        .eq("direction", "in")
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true });
+      if (error) throw safeOperationError("list pending group texts", error);
+      return (data ?? []).map((row) => toConversationMessage(row as Record<string, unknown>));
+    },
+
+    async convertPendingGroup({ organizationId, pendingGroupId, title, at }) {
+      const { data, error } = await supabase.rpc("desk_convert_pending_texts", {
+        p_organization_id: organizationId,
+        p_pending_group_id: pendingGroupId,
+        p_title: title,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("convert pending texts", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_ticket?: Record<string, unknown> | null;
+          out_ticket_id?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "converted":
+          // The RPC returns the new Ticket itself (no read after the commit).
+          if (row.out_ticket) return { status: "converted", ticket: toDeskTicket(row.out_ticket) };
+          break;
+        case "already_in_ticket":
+          if (row.out_ticket_id) return { status: "already_in_ticket", ticketId: row.out_ticket_id };
+          break;
+        case "not_found":
+          return { status: "not_found" };
+      }
+      throw safeOperationError("convert pending texts", null);
+    },
+
+    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
+      const { data, error } = await supabase.rpc("desk_attach_pending_texts", {
+        p_organization_id: organizationId,
+        p_pending_group_id: pendingGroupId,
+        p_ticket_id: ticketId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("attach pending texts", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_ticket?: Record<string, unknown> | null;
+          out_previous_status?: TicketStatus | null;
+          out_ticket_id?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "attached":
+          if (row.out_ticket && row.out_previous_status) {
+            return {
+              status: "attached",
+              ticket: toDeskTicket(row.out_ticket),
+              previousStatus: row.out_previous_status,
+            };
+          }
+          break;
+        case "already_in_ticket":
+          if (row.out_ticket_id) return { status: "already_in_ticket", ticketId: row.out_ticket_id };
+          break;
+        case "not_found":
+          return { status: "not_found" };
+        case "ticket_not_found":
+          return { status: "ticket_not_found" };
+      }
+      throw safeOperationError("attach pending texts", null);
     },
 
     async recordTextKeyword({ claim, consent }) {
@@ -291,33 +578,17 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data === true;
     },
 
-    async appendClientText({ claim, organizationId, ticketId, body }) {
-      const { data, error } = await supabase.rpc("desk_append_client_text", {
-        p_provider_message_id: claim.providerMessageId,
-        p_from_number: claim.fromNumber,
-        p_received_at: claim.receivedAt,
-        p_organization_id: organizationId,
-        p_ticket_id: ticketId,
-        p_body: body,
+    async claimKylePhoneText(claim) {
+      // The claim alone, linked to nothing: a retried webhook hits the
+      // unique MessageSid and answers nothing twice.
+      const { error } = await supabase.from("inbound_texts").insert({
+        provider_message_id: claim.providerMessageId,
+        from_number: claim.fromNumber,
+        received_at: claim.receivedAt,
       });
-      if (error) throw safeOperationError("append client text", error);
-      const row = (
-        (data ?? []) as Array<{
-          out_status: string;
-          out_message_id: string | null;
-          out_previous_status: TicketStatus | null;
-        }>
-      )[0];
-      if (row?.out_status === "appended" && row.out_message_id && row.out_previous_status) {
-        return {
-          status: "appended",
-          messageId: row.out_message_id,
-          previousStatus: row.out_previous_status,
-        };
-      }
-      if (row?.out_status === "duplicate") return { status: "duplicate" };
-      if (row?.out_status === "rerouted") return { status: "rerouted" };
-      throw safeOperationError("append client text", null);
+      if (!error) return true;
+      if (error.code === "23505") return false;
+      throw safeOperationError("claim Kyle's phone text", error);
     },
 
     async findTextNumberForTicket(ticketId) {
@@ -389,20 +660,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("record client text result", error);
     },
 
-    async findRelayReply(providerMessageId) {
-      const { data, error } = await supabase
-        .from("relay_replies")
-        .select("outcome, ticket_id")
-        .eq("provider_message_id", providerMessageId)
-        .maybeSingle();
-      if (error) throw safeOperationError("findRelayReply", error);
-      if (!data) return null;
-      return {
-        outcome: data.outcome as RelayReplyOutcome["outcome"],
-        ticketId: (data.ticket_id as string | null) ?? null,
-      };
-    },
-
     async claimTicketFollowUp(ticketId) {
       const { data, error } = await supabase.rpc("desk_claim_ticket_follow_up", {
         p_ticket_id: ticketId,
@@ -413,13 +670,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return {
         ticketId: row.ticket_id as string,
         kind: row.kind as TicketFollowUp["kind"],
-        splitFromTicketId: (row.split_from_ticket_id as string | null) ?? null,
-        replyMessageId: (row.reply_message_id as string | null) ?? null,
         welcomePhone: (row.welcome_phone as string | null) ?? null,
-        replyAttempted: row.reply_attempted_at != null,
-        replyDelivered: row.reply_delivered_at != null,
-        kyleAlertAttempted: row.kyle_alert_attempted_at != null,
-        kyleAlerted: row.kyle_alerted_at != null,
         triage: toFollowUpTriage(row.triage),
       };
     },
@@ -439,6 +690,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       const { data, error } = await supabase
         .from("ticket_follow_ups")
         .select("ticket_id")
+        // Assignments and converts: a `split` (the retired Relay `#new`) is never resumed.
+        .in("kind", ["assignment", "convert"])
         .is("done_at", null)
         .gte("created_at", createdCutoff)
         .or(`claimed_at.is.null,claimed_at.lt.${leaseCutoff}`)
@@ -446,40 +699,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .limit(50);
       if (error) throw safeOperationError("listUnfinishedTicketFollowUps", error);
       return (data ?? []).map((row) => row.ticket_id as string);
-    },
-
-    async getMessage(messageId) {
-      const { data, error } = await supabase
-        .from("ticket_messages")
-        .select(messageColumns)
-        .eq("id", messageId)
-        .maybeSingle();
-      if (error) throw safeOperationError("getMessage", error);
-      return data ? toDeskMessage(data) : null;
-    },
-
-    async startTicketFollowUpSend(ticketId, send) {
-      const { attempted, delivered } = followUpSendColumns[send];
-      const { data, error } = await supabase
-        .from("ticket_follow_ups")
-        .update({ [attempted]: new Date().toISOString() })
-        .eq("ticket_id", ticketId)
-        .is(attempted, null)
-        .is(delivered, null)
-        .select("ticket_id")
-        .maybeSingle();
-      if (error) throw safeOperationError("startTicketFollowUpSend", error);
-      return Boolean(data);
-    },
-
-    async settleTicketFollowUpSend(ticketId, send, outcome) {
-      const { attempted, delivered } = followUpSendColumns[send];
-      const { error } = await supabase
-        .from("ticket_follow_ups")
-        .update(outcome === "sent" ? { [delivered]: new Date().toISOString() } : { [attempted]: null })
-        .eq("ticket_id", ticketId)
-        .is(delivered, null);
-      if (error) throw safeOperationError("settleTicketFollowUpSend", error);
     },
 
     async markTicketFollowUpDone(ticketId) {
@@ -615,6 +834,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .insert({
           ticket_id: alert.ticketId,
           unmatched_text_id: alert.unmatchedTextId ?? null,
+          conversation_message_id: alert.conversationMessageId ?? null,
           message_id: alert.messageId,
           body: alert.body,
           sent_at: alert.sentAt,
@@ -639,162 +859,6 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async discardRelayAlert(alertId) {
       const { error } = await supabase.from("relay_alerts").delete().eq("id", alertId).eq("pending", true);
       if (error) throw safeOperationError("discardRelayAlert", error);
-    },
-
-    async findLatestRelayAlert({ since, ticketId }): Promise<RelayAlert | null> {
-      // Alerts Twilio accepted (a provider SID) or still pending (outcome
-      // never recorded) can be answered; one known not to have gone can't.
-      let query = supabase
-        .from("relay_alerts")
-        .select("ticket_id, unmatched_text_id, message_id, body, sent_at, provider_message_id, pending")
-        .or("provider_message_id.not.is.null,pending.is.true")
-        .gte("sent_at", since);
-      if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
-      const { data, error } = await query
-        .order("sent_at", { ascending: false })
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (error) throw safeOperationError("findLatestRelayAlert", error);
-      if (!data) return null;
-      return {
-        ticketId: (data.ticket_id as string | null) ?? null,
-        ...(data.unmatched_text_id ? { unmatchedTextId: data.unmatched_text_id as string } : {}),
-        messageId: (data.message_id as string | null) ?? null,
-        body: data.body as string,
-        sentAt: data.sent_at as string,
-        providerMessageId: (data.provider_message_id as string | null) ?? null,
-        ...(data.pending === true ? { pending: true } : {}),
-      };
-    },
-
-    async hasPendingRelayAlert({ since }) {
-      const { count, error } = await supabase
-        .from("relay_alerts")
-        .select("id", { count: "exact", head: true })
-        .eq("pending", true)
-        .gte("sent_at", since);
-      if (error) throw safeOperationError("hasPendingRelayAlert", error);
-      return (count ?? 0) > 0;
-    },
-
-    async findTicketByNumber(number) {
-      const { data, error } = await supabase
-        .from("tickets")
-        .select(ticketColumns)
-        .eq("number", number)
-        .maybeSingle();
-      if (error) throw safeOperationError("findTicketByNumber", error);
-      return data ? toDeskTicket(data) : null;
-    },
-
-    async findAdminAuthor() {
-      const { data, error } = await supabase
-        .from("profiles")
-        .select("id, email")
-        .eq("role", "admin")
-        .order("created_at", { ascending: true })
-        .limit(20);
-      if (error) throw safeOperationError("findAdminAuthor", error);
-      const admins = (data ?? []) as Array<{ id: string; email: string }>;
-      const kyleEmails = getAdminNotificationEmails();
-      const admin =
-        admins.find((profile) => kyleEmails.includes(profile.email.toLowerCase())) ?? admins[0];
-      return admin ? { id: admin.id, email: admin.email } : null;
-    },
-
-    async findLatestJoinedText(ticketId) {
-      // The inbound text's direct link to the message it became.
-      const { data, error } = await supabase
-        .from("inbound_texts")
-        .select("from_number, message_id, ticket_messages(id, body)")
-        .eq("ticket_id", ticketId)
-        .not("message_id", "is", null)
-        // Never the Ticket's opener, including a text already split off.
-        .eq("opens_ticket", false)
-        .order("received_at", { ascending: false })
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (error) throw safeOperationError("find joined text", error);
-      const message = data?.ticket_messages as unknown as { id: string; body: string } | null;
-      if (!data || !message) return null;
-      return { messageId: message.id, body: message.body, fromNumber: data.from_number as string };
-    },
-
-    async splitText({ claim, messageId, fromTicketId, title, reply, at }) {
-      const { data, error } = await supabase.rpc("desk_split_text", {
-        p_relay_provider_message_id: claim.providerMessageId,
-        p_reply_text: claim.body,
-        p_received_at: claim.receivedAt,
-        p_message_id: messageId,
-        p_from_ticket_id: fromTicketId,
-        p_title: title,
-        p_author_id: reply?.authorId ?? null,
-        p_reply_body: reply?.body ?? null,
-        p_at: at,
-      });
-      if (error) throw safeOperationError("split text", error);
-      // The RPC returns the new Ticket itself: a read after the commit could
-      // fail and leave the split's follow-up for a retry to find.
-      const row = (
-        (data ?? []) as Array<{ reply_message_id: string | null; out_ticket: Record<string, unknown> | null }>
-      )[0];
-      if (!row) return null;
-      if (!row.out_ticket) throw safeOperationError("split text", null);
-      return { ticket: toDeskTicket(row.out_ticket), replyMessageId: row.reply_message_id ?? null };
-    },
-
-    async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
-      const { data, error } = await supabase.rpc("desk_post_relay_reply", {
-        p_provider_message_id: claim.providerMessageId,
-        p_reply_text: claim.body,
-        p_received_at: claim.receivedAt,
-        p_ticket_id: ticketId,
-        p_author_id: authorId,
-        p_body: body,
-        p_at: at,
-      });
-      if (error) throw safeOperationError("post relay reply", error);
-      return (data as string | null) ?? null;
-    },
-
-    async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {
-      const { data, error } = await supabase.rpc("desk_ignore_unmatched_text_by_relay", {
-        p_provider_message_id: claim.providerMessageId,
-        p_reply_text: claim.body,
-        p_received_at: claim.receivedAt,
-        p_unmatched_text_id: unmatchedTextId,
-        p_at: at,
-      });
-      if (error) throw safeOperationError("ignore unmatched text by relay", error);
-      switch (data) {
-        case "ignored":
-        case "already_assigned":
-        case "not_found":
-        case "duplicate":
-          return data;
-        default:
-          throw new SafeOperationError("ignore unmatched text by relay");
-      }
-    },
-
-    async recordRelayReply(claim, outcome) {
-      // The claim and its outcome in one insert: never a bare claim.
-      const { error } = await supabase.from("relay_replies").insert({
-        provider_message_id: claim.providerMessageId,
-        body: claim.body,
-        received_at: claim.receivedAt,
-        outcome: outcome.outcome,
-        reason: outcome.reason,
-        ticket_id: outcome.ticketId,
-        message_id: outcome.messageId,
-        unmatched_text_id: outcome.unmatchedTextId ?? null,
-      });
-      if (!error) return true;
-      // Unique violation on provider_message_id: a retried webhook.
-      if (error.code === "23505") return false;
-      throw safeOperationError("record relay reply", error);
     },
 
     async recordUnmatchedText(input) {
@@ -851,28 +915,28 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return Boolean(data);
     },
 
-    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, titles, at }) {
-      const { data, error } = await supabase.rpc("desk_assign_unmatched_texts", {
+    async assignUnmatchedTexts({ unmatchedTextId, organizationId, contactName, at }) {
+      const { data, error } = await supabase.rpc("desk_assign_unmatched_texts_to_conversation", {
         p_unmatched_text_id: unmatchedTextId,
         p_organization_id: organizationId,
         p_contact_name: contactName,
-        p_titles: titles,
         p_at: at,
       });
       if (error) throw safeOperationError("assign unmatched texts", error);
       const row = ((data ?? []) as Array<{
         out_status: string;
         out_saved_contact: boolean;
-        out_ticket: Record<string, unknown> | null;
+        out_moved: number;
+        out_pending_group_id: string | null;
       }>)[0];
       switch (row?.out_status) {
         case "assigned":
-          // The RPC returns the new Ticket itself (no read after the commit).
-          if (!row.out_ticket) throw new SafeOperationError("assign unmatched texts");
+          if (!row.out_pending_group_id) throw new SafeOperationError("assign unmatched texts");
           return {
             status: "assigned",
-            ticket: toDeskTicket(row.out_ticket),
             savedContact: row.out_saved_contact,
+            moved: row.out_moved,
+            pendingGroupId: row.out_pending_group_id,
           };
         case "assigned_already":
           return { status: "already_resolved", outcome: "assigned" };
@@ -947,6 +1011,33 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
   };
 }
 
+const conversationMessageColumns =
+  "id, conversation_id, organization_id, direction, body, from_number, to_number, provider_message_id, delivery_status, delivery_status_at, delivery_error_code, pending_state, pending_group_id, ticket_id, ticket_message_id, author_id, retry_of_id, created_at";
+
+function toConversationMessage(row: Record<string, unknown>): ConversationMessage {
+  const text = (key: string) => (row[key] as string | null) ?? null;
+  return {
+    id: row.id as string,
+    conversationId: row.conversation_id as string,
+    organizationId: row.organization_id as string,
+    direction: row.direction as ConversationMessage["direction"],
+    body: row.body as string,
+    fromNumber: text("from_number"),
+    toNumber: text("to_number"),
+    providerMessageId: text("provider_message_id"),
+    deliveryStatus: text("delivery_status") as ConversationMessage["deliveryStatus"],
+    deliveryStatusAt: text("delivery_status_at"),
+    deliveryErrorCode: text("delivery_error_code"),
+    pendingState: text("pending_state") as ConversationMessage["pendingState"],
+    pendingGroupId: text("pending_group_id"),
+    ticketId: text("ticket_id"),
+    ticketMessageId: text("ticket_message_id"),
+    authorId: text("author_id"),
+    retryOfId: text("retry_of_id"),
+    createdAt: row.created_at as string,
+  };
+}
+
 /** A follow-up's saved triage (`ticket_follow_ups.triage`), or null when unset or malformed. */
 function toFollowUpTriage(value: unknown): FollowUpTriage | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -957,11 +1048,6 @@ function toFollowUpTriage(value: unknown): FollowUpTriage | null {
     : [];
   return { summary, flags };
 }
-
-const followUpSendColumns: Record<TicketFollowUpSend, { attempted: string; delivered: string }> = {
-  reply: { attempted: "reply_attempted_at", delivered: "reply_delivered_at" },
-  kyle_alert: { attempted: "kyle_alert_attempted_at", delivered: "kyle_alerted_at" },
-};
 
 const unmatchedTextColumns =
   "id, provider_message_id, from_number, body, received_at, outcome, organization_id, ticket_id, resolved_at";
@@ -1057,6 +1143,8 @@ export function createProductionTicketDesk() {
     config: {
       adminEmails: getAdminNotificationEmails(),
       kylePersonalPhone: twilio?.kylePersonalPhone ?? null,
+      siteUrl: getSiteUrl(),
+      businessNumber: twilio?.businessNumber ?? SMS_BUSINESS_NUMBER_E164,
     },
   });
 }

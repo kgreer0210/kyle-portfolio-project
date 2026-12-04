@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { createTestDesk, testKylePhone } from "@/lib/ticketDesk/testing";
+import { describe, expect, it, vi } from "vitest";
+import { WELCOME_TEXT } from "@/lib/ticketDesk/desk";
+import { createTestDesk, testKylePhone, testSiteUrl } from "@/lib/ticketDesk/testing";
 
 const strangerPhone = "+14785550999";
 const janePhone = "+14785550101";
@@ -56,15 +57,15 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.sms.sent.filter((message) => message.to === strangerPhone)).toEqual([]);
   });
 
-  it("sends Kyle an [unknown] Relay alert for each new Unmatched text and logs it", async () => {
+  it("sends Kyle an [unknown] alert with the number and a link, never the words, and logs it", async () => {
     const world = setup();
 
     const first = await receiveUnmatched(world, "Hi, is this Kyle?");
     const second = await receiveUnmatched(world, "Need a quote");
 
     expect(alertsToKyle(world.sms)).toEqual([
-      `[unknown] ${strangerPhone}: Hi, is this Kyle?\nReply IGNORE to dismiss, or assign it in the admin.`,
-      `[unknown] ${strangerPhone}: Need a quote\nReply IGNORE to dismiss, or assign it in the admin.`,
+      `[unknown] ${strangerPhone}\n${testSiteUrl}/admin/tickets/unmatched`,
+      `[unknown] ${strangerPhone}\n${testSiteUrl}/admin/tickets/unmatched`,
     ]);
     expect(world.store.relayAlerts).toEqual([
       expect.objectContaining({ ticketId: null, unmatchedTextId: first.id }),
@@ -84,7 +85,7 @@ describe("ticket desk: Unmatched texts", () => {
     expect(alertsToKyle(world.sms)).toHaveLength(1);
   });
 
-  it("assigning one saves the number to the client and opens a Text Ticket from it", async () => {
+  it("assigning one saves the number and moves the text into the client's conversation as pending", async () => {
     const world = setup();
     const unmatched = await receiveUnmatched(world, "Hi it's Bob from Acme, the site is down");
     world.clock.set("2026-12-02T16:00:00.000Z");
@@ -97,32 +98,41 @@ describe("ticket desk: Unmatched texts", () => {
     if (result.status !== "assigned") throw new Error(`expected assigned, got ${result.status}`);
     await result.followUp();
 
+    expect(result).toMatchObject({ organizationId: "org-1", moved: 1 });
     expect(world.store.contactPhones).toContainEqual({
       organizationId: "org-1",
       contactName: "Bob",
       phoneE164: strangerPhone,
     });
-    expect(world.store.tickets.get(result.ticket.id)).toMatchObject({
-      organizationId: "org-1",
-      channel: "text",
-      status: "open",
-      createdBy: null,
-      title: "Hi it's Bob from Acme, the site is down",
-      description: "Hi it's Bob from Acme, the site is down",
-      priority: "high",
-    });
+    expect(world.store.conversationFor("org-1")).toEqual([
+      expect.objectContaining({
+        direction: "in",
+        body: "Hi it's Bob from Acme, the site is down",
+        fromNumber: strangerPhone,
+        providerMessageId: unmatched.providerMessageId,
+        pendingState: "pending",
+        ticketId: null,
+        createdAt: unmatched.receivedAt,
+      }),
+    ]);
     expect(world.store.unmatchedTexts[0]).toMatchObject({
       outcome: "assigned",
       organizationId: "org-1",
-      ticketId: result.ticket.id,
+      ticketId: null,
       resolvedAt: "2026-12-02T16:00:00.000Z",
     });
-    // Triaged and given a Notion task like any new Ticket; the new contact is welcomed.
-    expect(world.notion.taskFor(result.ticket.id)).not.toBeNull();
-    expect(world.sms.sent.filter((message) => message.to === strangerPhone)).toHaveLength(1);
+    // No Ticket, no triage, no Notion task until Kyle converts; no alert.
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.triage.requests).toHaveLength(0);
+    expect(world.notion.tasks.size).toBe(0);
+    expect(alertsToKyle(world.sms).filter((body) => !body.startsWith("[unknown]"))).toEqual([]);
+    // The new contact is welcomed.
+    expect(world.sms.sent.filter((message) => message.to === strangerPhone)).toEqual([
+      { to: strangerPhone, body: WELCOME_TEXT },
+    ]);
   });
 
-  it("matches the next text from an assigned number automatically", async () => {
+  it("puts the next text from an assigned number in the same pending group", async () => {
     const world = setup();
     const unmatched = await receiveUnmatched(world, "Site is down");
     const assigned = await world.desk.assignUnmatchedText({
@@ -134,13 +144,20 @@ describe("ticket desk: Unmatched texts", () => {
 
     const next = await world.desk.receiveClientText(text("Still down"));
 
-    expect(next).toMatchObject({ status: "joined", ticket: { id: assigned.ticket.id } });
+    expect(next).toMatchObject({ status: "pending", organizationId: "org-1" });
+    const conversation = world.store.conversationFor("org-1");
+    expect(conversation.map((entry) => entry.body)).toEqual(["Site is down", "Still down"]);
+    expect(new Set(conversation.map((entry) => entry.pendingGroupId)).size).toBe(1);
     expect(world.store.unmatchedTexts).toHaveLength(1);
+    expect(world.store.tickets.size).toBe(0);
   });
 
-  it("sends Kyle's replies on the assigned Ticket back to that number by text", async () => {
+  it("joins the client's existing pending group", async () => {
     const world = setup();
-    const unmatched = await receiveUnmatched(world, "Site is down");
+    world.store.addContactPhone({ organizationId: "org-1", contactName: "Jane", phoneE164: "+14785550102" });
+    await world.desk.receiveClientText(text("got it, thanks", "+14785550102"));
+    const unmatched = await receiveUnmatched(world, "Bob here, one more thing");
+
     const assigned = await world.desk.assignUnmatchedText({
       unmatchedTextId: unmatched.id,
       organization: acme,
@@ -148,47 +165,76 @@ describe("ticket desk: Unmatched texts", () => {
     });
     if (assigned.status !== "assigned") throw new Error("expected assigned");
 
-    // Kyle answers the [unknown] alert: it now reaches the assigned Ticket.
-    const reply = await world.desk.receiveRelayReply(kyleText("On it, Bob"));
-
-    expect(reply).toMatchObject({ status: "relayed", ticket: { id: assigned.ticket.id } });
-    expect(world.sms.sent).toContainEqual({ to: strangerPhone, body: "On it, Bob" });
+    const conversation = world.store.conversationFor("org-1");
+    expect(conversation.map((entry) => [entry.body, entry.pendingState])).toEqual([
+      ["got it, thanks", "pending"],
+      ["Bob here, one more thing", "pending"],
+    ]);
+    expect(conversation[1].pendingGroupId).toBe(conversation[0].pendingGroupId);
   });
 
-  it("routes a text that arrives while Kyle assigns the number as a client text", async () => {
+  it("leaves the client's open Ticket alone: held texts still go to pending", async () => {
+    const world = setup();
+    const open = world.store.seedTextTicket({
+      organizationId: "org-1",
+      fromNumber: "+14785550102",
+      title: "Fix the footer",
+      description: "Fix the footer",
+      createdAt: "2026-12-02T14:00:00.000Z",
+    });
+    const unmatched = await receiveUnmatched(world, "Bob here");
+
+    const assigned = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    if (assigned.status !== "assigned") throw new Error("expected assigned");
+
+    expect(world.store.messagesFor(open.id).map((message) => message.body)).not.toContain("Bob here");
+    expect(world.store.conversationFor("org-1").at(-1)).toMatchObject({
+      body: "Bob here",
+      pendingState: "pending",
+      ticketId: null,
+    });
+  });
+
+  it("routes a text that arrives while Kyle assigns the number as a client text, pending with the rest", async () => {
     const world = setup();
     const earlier = await receiveUnmatched(world, "Site is down");
     // The second text's lookup reads "not saved", then the assignment
     // commits (saving the number and moving the pending texts) before the
     // desk records it.
     const lookup = world.store.findContactByPhone.bind(world.store);
-    let assignedTicketId: string | null = null;
+    let assigned = false;
     world.store.findContactByPhone = async (phone) => {
       const found = await lookup(phone);
-      if (!assignedTicketId && phone === strangerPhone) {
-        const assigned = await world.desk.assignUnmatchedText({
+      if (!assigned && phone === strangerPhone) {
+        assigned = true;
+        const result = await world.desk.assignUnmatchedText({
           unmatchedTextId: earlier.id,
           organization: acme,
           contactName: "Bob",
         });
-        if (assigned.status !== "assigned") throw new Error("expected assigned");
-        assignedTicketId = assigned.ticket.id;
+        if (result.status !== "assigned") throw new Error("expected assigned");
       }
       return found;
     };
 
     const result = await world.desk.receiveClientText(text("Still down"));
 
-    expect(result).toMatchObject({ status: "joined", ticket: { id: assignedTicketId } });
+    expect(result).toMatchObject({ status: "pending", organizationId: "org-1" });
     // Nothing is left in the queue, and Kyle gets no "[unknown]" alert for it.
     expect(world.store.unmatchedTexts).toHaveLength(1);
     expect(world.store.unmatchedTexts[0].outcome).toBe("assigned");
     expect(alertsToKyle(world.sms).filter((body) => body.startsWith("[unknown]"))).toHaveLength(1);
-    expect(world.store.messagesFor(assignedTicketId!).map((message) => message.body)).toContain(
-      "Still down",
-    );
-    expect(world.store.inboundTexts.find((entry) => entry.ticketId === assignedTicketId && entry.messageId))
-      .toBeDefined();
+    const conversation = world.store.conversationFor("org-1");
+    expect(conversation.map((entry) => [entry.body, entry.pendingState])).toEqual([
+      ["Site is down", "pending"],
+      ["Still down", "pending"],
+    ]);
+    expect(conversation[1].pendingGroupId).toBe(conversation[0].pendingGroupId);
+    expect(world.store.tickets.size).toBe(0);
   });
 
   it("records nothing as Unmatched when the number is saved before the record, and a retry is a duplicate", async () => {
@@ -208,13 +254,13 @@ describe("ticket desk: Unmatched texts", () => {
     const result = await world.desk.receiveClientText(input);
     const retry = await world.desk.receiveClientText(input);
 
-    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-1", channel: "text" } });
+    expect(result).toMatchObject({ status: "pending", organizationId: "org-1" });
     expect(retry).toEqual({ status: "duplicate" });
     expect(world.store.unmatchedTexts).toEqual([]);
-    expect(world.store.tickets.size).toBe(1);
+    expect(world.store.conversationFor("org-1").map((entry) => entry.body)).toEqual(["Hi it's Bob, new number"]);
   });
 
-  it("folds the number's other pending texts into the same Ticket", async () => {
+  it("moves the number's other held texts too, oldest first, in one pending group", async () => {
     const world = setup();
     const first = await receiveUnmatched(world, "Hi it's Bob");
     world.clock.set("2026-12-02T15:05:00.000Z");
@@ -228,11 +274,12 @@ describe("ticket desk: Unmatched texts", () => {
     });
     if (assigned.status !== "assigned") throw new Error("expected assigned");
 
-    expect(world.store.tickets.size).toBe(1);
-    expect(assigned.ticket.description).toBe("Hi it's Bob");
-    expect(world.store.messagesFor(assigned.ticket.id).map((message) => message.body)).toEqual([
-      "the contact form is broken",
-    ]);
+    expect(assigned.moved).toBe(2);
+    expect(world.store.tickets.size).toBe(0);
+    const conversation = world.store.conversationFor("org-1");
+    expect(conversation.map((entry) => entry.body)).toEqual(["Hi it's Bob", "the contact form is broken"]);
+    expect(conversation.every((entry) => entry.pendingState === "pending")).toBe(true);
+    expect(conversation[1].pendingGroupId).toBe(conversation[0].pendingGroupId);
     const outcomes = Object.fromEntries(
       world.store.unmatchedTexts.map((entry) => [entry.id, entry.outcome]),
     );
@@ -267,7 +314,7 @@ describe("ticket desk: Unmatched texts", () => {
     await expect(
       world.desk.assignUnmatchedText({ unmatchedTextId: unmatched.id, organization: acme, contactName: "Bob" }),
     ).rejects.toThrow();
-    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.conversationFor("org-1")).toEqual([]);
     expect(world.store.contactPhones.some((p) => p.phoneE164 === strangerPhone)).toBe(false);
     expect(world.store.unmatchedTexts[0].outcome).toBe("pending");
 
@@ -278,10 +325,10 @@ describe("ticket desk: Unmatched texts", () => {
       contactName: "Bob",
     });
     expect(retry.status).toBe("assigned");
-    expect(world.store.tickets.size).toBe(1);
+    expect(world.store.conversationFor("org-1")).toHaveLength(1);
   });
 
-  it("sends the welcome text only after the assignment commits, and never on a repeat", async () => {
+  it("sends the welcome text only after the assignment commits, and a repeat is safe", async () => {
     const world = setup();
     const unmatched = await receiveUnmatched(world, "hello");
 
@@ -301,8 +348,77 @@ describe("ticket desk: Unmatched texts", () => {
       organization: acme,
       contactName: "Bob",
     });
-    expect(again).toEqual({ status: "already_resolved", outcome: "assigned" });
-    expect(world.store.tickets.size).toBe(1);
+    expect(again).toMatchObject({ status: "already_resolved", outcome: "assigned" });
+    if (again.status === "already_resolved") await again.followUp?.();
+    // Nothing moves, opens or is texted twice.
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toHaveLength(1);
+    expect(world.store.conversationFor("org-1")).toHaveLength(1);
+    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.contactPhones.filter((p) => p.phoneE164 === strangerPhone)).toHaveLength(1);
+  });
+
+  it("doesn't welcome a number Client setup removed before the welcome ran", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "hello");
+    const result = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    if (result.status !== "assigned") throw new Error(result.status);
+
+    world.store.removeContactPhone(strangerPhone);
+    await result.followUp();
+
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toEqual([]);
+  });
+
+  it("welcomes the number when Kyle assigns again after the response was lost", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "hello");
+
+    world.store.loseNextCommitResponse = true;
+    await expect(
+      world.desk.assignUnmatchedText({ unmatchedTextId: unmatched.id, organization: acme, contactName: "Bob" }),
+    ).rejects.toThrow();
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toEqual([]);
+
+    const again = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    if (again.status !== "already_resolved" || !again.followUp) throw new Error("expected a welcome to resume");
+    await again.followUp();
+
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toEqual([{ to: strangerPhone, body: WELCOME_TEXT }]);
+    expect(world.store.conversationFor("org-1")).toHaveLength(1);
+  });
+
+  it("sends a welcome text that failed when Kyle assigns again, once", async () => {
+    const world = setup();
+    const unmatched = await receiveUnmatched(world, "hello");
+    world.sms.failing = true;
+    const first = await world.desk.assignUnmatchedText({
+      unmatchedTextId: unmatched.id,
+      organization: acme,
+      contactName: "Bob",
+    });
+    if (first.status !== "assigned") throw new Error(first.status);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await first.followUp();
+    world.sms.failing = false;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const again = await world.desk.assignUnmatchedText({
+        unmatchedTextId: unmatched.id,
+        organization: acme,
+        contactName: "Bob",
+      });
+      if (again.status === "already_resolved") await again.followUp?.();
+    }
+
+    expect(world.sms.sent.filter((m) => m.to === strangerPhone)).toEqual([{ to: strangerPhone, body: WELCOME_TEXT }]);
   });
 
   it("can't assign or ignore one twice", async () => {
@@ -346,105 +462,21 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.notion.tasks.size).toBe(0);
   });
 
-  it("Kyle can ignore one by replying IGNORE to its alert", async () => {
-    const world = setup();
-    const unmatched = await receiveUnmatched(world, "Buy cheap followers");
-    const textsBefore = world.sms.sent.length;
+  it.each(["IGNORE", "Yes, who's this?"])(
+    "never dismisses one or answers the stranger when Kyle texts %j from his phone",
+    async (body) => {
+      const world = setup();
+      await receiveUnmatched(world, "Is this Kyle?");
 
-    const reply = await world.desk.receiveRelayReply(kyleText(" Ignore "));
+      const reply = await world.desk.receiveKylePhoneText(kyleText(body));
 
-    expect(reply).toEqual({ status: "ignored", unmatchedTextId: unmatched.id });
-    expect(world.store.unmatchedTexts[0].outcome).toBe("ignored");
-    expect(world.store.relayReplies.at(-1)).toMatchObject({
-      outcome: "ignored",
-      unmatchedTextId: unmatched.id,
-      ticketId: null,
-    });
-    expect(world.store.tickets.size).toBe(0);
-    expect(world.sms.sent).toHaveLength(textsBefore);
-  });
-
-  it("logs IGNORE once when it is interrupted after the dismissal and the webhook replayed", async () => {
-    const world = setup();
-    const unmatched = await receiveUnmatched(world, "Buy cheap followers");
-    const reply = kyleText("IGNORE");
-
-    // The dismissal and the log row are one transaction: both roll back.
-    world.store.interruptNextIntake = true;
-    await expect(world.desk.receiveRelayReply(reply)).rejects.toThrow();
-    expect(world.store.relayReplies).toEqual([]);
-    expect(world.store.unmatchedTexts[0].outcome).toBe("pending");
-
-    const retry = await world.desk.receiveRelayReply(reply);
-    const again = await world.desk.receiveRelayReply(reply);
-
-    expect(retry).toEqual({ status: "ignored", unmatchedTextId: unmatched.id });
-    expect(again).toEqual({ status: "duplicate" });
-    expect(world.store.unmatchedTexts[0].outcome).toBe("ignored");
-    expect(world.store.relayReplies).toEqual([
-      expect.objectContaining({ outcome: "ignored", unmatchedTextId: unmatched.id }),
-    ]);
-  });
-
-  it("a replayed IGNORE dismisses nothing after a newer [unknown] alert arrived", async () => {
-    const world = setup();
-    const first = await receiveUnmatched(world, "Buy cheap followers");
-    const reply = kyleText("IGNORE");
-    expect(await world.desk.receiveRelayReply(reply)).toEqual({
-      status: "ignored",
-      unmatchedTextId: first.id,
-    });
-
-    // A new stranger texts, so the latest alert is now about them.
-    const second = await receiveUnmatched(world, "Is this Kyle?", "+14785550998");
-    const textsBefore = world.sms.sent.length;
-
-    // Twilio retries Kyle's IGNORE: it is routed to the newer alert, but
-    // its MessageSid is checked before anything is dismissed.
-    const replay = await world.desk.receiveRelayReply(reply);
-
-    expect(replay).toEqual({ status: "duplicate" });
-    expect(world.store.unmatchedTexts.find((entry) => entry.id === second.id)?.outcome).toBe("pending");
-    expect(world.store.relayReplies).toEqual([
-      expect.objectContaining({ outcome: "ignored", unmatchedTextId: first.id }),
-    ]);
-    expect(world.sms.sent).toHaveLength(textsBefore);
-  });
-
-  it("rejects IGNORE once for a text Kyle already assigned, and changes nothing", async () => {
-    const world = setup();
-    const unmatched = await receiveUnmatched(world, "Need a quote");
-    const assigned = await world.desk.assignUnmatchedText({
-      unmatchedTextId: unmatched.id,
-      organization: acme,
-      contactName: "Bob",
-    });
-    if (assigned.status !== "assigned") throw new Error(assigned.status);
-    const reply = kyleText("IGNORE");
-
-    const first = await world.desk.receiveRelayReply(reply);
-    const replay = await world.desk.receiveRelayReply(reply);
-
-    expect(first).toEqual({ status: "rejected", reason: "already_assigned" });
-    expect(replay).toEqual({ status: "duplicate" });
-    expect(world.store.unmatchedTexts[0].outcome).toBe("assigned");
-    expect(world.store.relayReplies).toEqual([
-      expect.objectContaining({ outcome: "rejected", reason: "already_assigned", unmatchedTextId: unmatched.id }),
-    ]);
-    expect(alertsToKyle(world.sms).filter((body) => body.startsWith("Not ignored"))).toHaveLength(1);
-  });
-
-  it("rejects any other reply to an [unknown] alert, so nothing reaches the stranger", async () => {
-    const world = setup();
-    await receiveUnmatched(world, "Is this Kyle?");
-
-    const reply = await world.desk.receiveRelayReply(kyleText("Yes, who's this?"));
-
-    expect(reply).toEqual({ status: "rejected", reason: "unmatched_text" });
-    expect(world.store.unmatchedTexts[0].outcome).toBe("pending");
-    expect(world.sms.sent.filter((message) => message.to === strangerPhone)).toEqual([]);
-    expect(alertsToKyle(world.sms).at(-1)).toMatch(/^Not sent: that alert was a text from an unknown number/);
-  });
+      expect(reply).toEqual({ status: "auto_answered" });
+      expect(world.store.unmatchedTexts[0]).toMatchObject({ outcome: "pending", resolvedAt: null });
+      expect(world.store.tickets.size).toBe(0);
+      expect(world.sms.sent.filter((message) => message.to === strangerPhone)).toEqual([]);
+      expect(alertsToKyle(world.sms).at(-1)).toMatch(/^KYGR Solutions: Replies go out from the admin now/);
+    },
+  );
 
   it("still records the Unmatched text when the alert can't be sent", async () => {
     const world = setup();
