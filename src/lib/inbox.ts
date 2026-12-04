@@ -6,7 +6,10 @@
  * portal or client code.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { ticketStatusLabels } from "@/lib/crm";
 import type { PendingTextState } from "@/lib/ticketDesk/ports";
+import { textTicketTitle } from "@/lib/ticketDesk/rules";
+import type { TicketStatus } from "@/types/crm";
 
 /** The signed-in admin's connection (`requireAdminUser().supabase`). */
 type AdminReader = SupabaseClient;
@@ -34,6 +37,29 @@ export interface InboxText {
   ticket: { id: string; number: number } | null;
 }
 
+/**
+ * The client's latest pending group while any of it is in no Ticket: what
+ * Convert to Ticket and Add to Ticket act on. Answered and archived texts
+ * still count, so they can be converted later.
+ */
+export interface InboxTextGroup {
+  id: string;
+  /** Its texts in no Ticket yet. */
+  textCount: number;
+  /** Whether any of them is still pending (No reply needed applies). */
+  pending: boolean;
+  /** Convert's default title: the first text's first line. */
+  defaultTitle: string;
+}
+
+/** One of the client's Tickets, for Add to Ticket's picker. */
+export interface InboxTicketOption {
+  id: string;
+  number: number;
+  title: string;
+  statusLabel: string;
+}
+
 export interface InboxConversation {
   organizationId: string;
   organizationName: string;
@@ -46,6 +72,51 @@ export interface InboxConversation {
   replyNumber: string | null;
   /** The client's current pending group (No reply needed archives it), if any. */
   pendingGroupId: string | null;
+  /** The latest group still in no Ticket, for Convert and Add to Ticket. */
+  openGroup: InboxTextGroup | null;
+}
+
+/** States a text in no Ticket can be in, and still be converted or added. */
+const OPEN_STATES: ReadonlyArray<PendingTextState> = ["pending", "answered", "archived"];
+
+function openGroupOf(texts: InboxText[]): InboxTextGroup | null {
+  const isOpen = (text: InboxText) =>
+    text.direction === "in" && !text.ticket && text.pendingState !== null && OPEN_STATES.includes(text.pendingState);
+  const latest = texts.findLast((text) => text.pendingGroupId !== null);
+  if (!latest?.pendingGroupId) return null;
+  const open = texts.filter((text) => text.pendingGroupId === latest.pendingGroupId && isOpen(text));
+  if (open.length === 0) return null;
+  return {
+    id: latest.pendingGroupId,
+    textCount: open.length,
+    pending: open.some((text) => text.pendingState === "pending"),
+    defaultTitle: textTicketTitle(open[0].body),
+  };
+}
+
+/** The most Tickets Add to Ticket's picker lists (the most recently active). */
+export const TICKET_PICKER_LIMIT = 50;
+
+/** The client's Tickets, most recently active first, for Add to Ticket. */
+export async function listClientTicketOptions(
+  supabase: AdminReader,
+  organizationId: string,
+): Promise<InboxTicketOption[]> {
+  const { data, error } = await supabase
+    .from("tickets")
+    .select("id, number, title, status")
+    .eq("organization_id", organizationId)
+    .order("last_activity_at", { ascending: false })
+    .limit(TICKET_PICKER_LIMIT);
+  if (error) throw error;
+  return ((data ?? []) as Array<{ id: string; number: number; title: string; status: TicketStatus }>).map(
+    (row) => ({
+      id: row.id,
+      number: row.number,
+      title: row.title,
+      statusLabel: ticketStatusLabels[row.status] ?? row.status,
+    }),
+  );
 }
 
 /** The most texts a conversation page shows (the latest ones). */
@@ -158,6 +229,7 @@ export async function loadInboxConversation(
     texts: oldestFirst,
     replyNumber,
     pendingGroupId: oldestFirst.findLast((text) => text.pendingState === "pending")?.pendingGroupId ?? null,
+    openGroup: openGroupOf(oldestFirst),
   };
 }
 

@@ -282,6 +282,63 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     return latest ? !latest.consent : false;
   }
 
+  /** A client's pending group: its inbound texts, oldest first. */
+  function groupTexts(organizationId: string, pendingGroupId: string): ConversationMessage[] {
+    return conversationMessages.filter(
+      (entry) =>
+        entry.organizationId === organizationId &&
+        entry.pendingGroupId === pendingGroupId &&
+        entry.direction === "in",
+    );
+  }
+
+  /** A text Convert or Add to Ticket may still move: pending, answered or archived, in no Ticket. */
+  function inNoTicket(entry: ConversationMessage): boolean {
+    return (
+      entry.ticketId === null &&
+      (entry.pendingState === "pending" || entry.pendingState === "answered" || entry.pendingState === "archived")
+    );
+  }
+
+  /** The Ticket a fully handled group's latest text went to. */
+  function latestTicketOf(group: ConversationMessage[]): string {
+    const ticketId = group.findLast((entry) => entry.ticketId)?.ticketId;
+    if (!ticketId) throw new Error("A handled pending group with no Ticket");
+    return ticketId;
+  }
+
+  /**
+   * Move a group's texts into a Ticket: each becomes a public client
+   * message (except `opener`, the new Ticket's description), its claim
+   * links to the Ticket, and it is marked `state`.
+   */
+  function moveIntoTicket(
+    texts: ConversationMessage[],
+    ticketId: string,
+    state: "converted" | "attached",
+    opener: ConversationMessage | null,
+  ) {
+    const ticket = tickets.get(ticketId)!;
+    for (const text of texts) {
+      const message =
+        text === opener
+          ? null
+          : insertMessage({
+              ticketId,
+              organizationId: ticket.organizationId,
+              authorId: null,
+              visibility: "public",
+              channel: "text",
+              body: text.body,
+              isSystem: false,
+              createdAt: text.createdAt,
+            });
+      Object.assign(text, { ticketId, ticketMessageId: message?.id ?? null, pendingState: state });
+      const inbound = inboundTexts.find((entry) => entry.conversationMessageId === text.id);
+      if (inbound) Object.assign(inbound, { ticketId, messageId: message?.id ?? null, opensTicket: !message });
+    }
+  }
+
   /** An assignment committed: the caller loses the response. */
   function maybeLoseResponse() {
     if (store.loseNextCommitResponse) {
@@ -751,6 +808,57 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       const pending = group.filter((entry) => entry.pendingState === "pending");
       for (const entry of pending) entry.pendingState = "archived";
       return pending.length > 0 ? ("archived" as const) : ("already_handled" as const);
+    },
+
+    async listPendingGroupTexts({ organizationId, pendingGroupId }) {
+      return groupTexts(organizationId, pendingGroupId).map((entry) => ({ ...entry }));
+    },
+
+    async convertPendingGroup({ organizationId, pendingGroupId, title, at }) {
+      // One transaction under the client's intake lock, like desk_convert_pending_texts.
+      const group = groupTexts(organizationId, pendingGroupId);
+      if (group.length === 0) return { status: "not_found" as const };
+      const texts = group.filter(inNoTicket);
+      if (texts.length === 0) return { status: "already_in_ticket" as const, ticketId: latestTicketOf(group) };
+      const first = texts[0];
+      const ticket = insertTicket({
+        organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title,
+        description: first.body,
+        createdAt: at,
+      });
+      moveIntoTicket(texts, ticket.id, "converted", first);
+      followUps.set(ticket.id, {
+        ticketId: ticket.id,
+        kind: "convert",
+        welcomePhone: null,
+        claimed: false,
+        done: false,
+        triage: null,
+      });
+      maybeLoseResponse();
+      return { status: "converted" as const, ticket: { ...tickets.get(ticket.id)! } };
+    },
+
+    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
+      // One transaction under the client's intake lock, like desk_attach_pending_texts.
+      const group = groupTexts(organizationId, pendingGroupId);
+      if (group.length === 0) return { status: "not_found" as const };
+      const texts = group.filter(inNoTicket);
+      if (texts.length === 0) return { status: "already_in_ticket" as const, ticketId: latestTicketOf(group) };
+      const ticket = tickets.get(ticketId);
+      if (!ticket || ticket.organizationId !== organizationId) return { status: "ticket_not_found" as const };
+      moveIntoTicket(texts, ticket.id, "attached", null);
+      const reopen = statusAfterReply(ticket.status);
+      patchTicket(ticket.id, { lastActivityAt: at, ...(reopen ?? {}) });
+      if (reopen && ticket.status === "done") markNotionResetPending(ticket.id);
+      maybeLoseResponse();
+      return { status: "attached" as const, ticket: { ...ticket }, previousStatus: ticket.status };
     },
 
     async listUnfinishedTicketFollowUps() {

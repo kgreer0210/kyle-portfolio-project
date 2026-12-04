@@ -125,3 +125,6 @@ export interface ChatComposerMode {
 
 /** Twilio's limit for one message body: the quick reply box's maximum. */
 export const QUICK_REPLY_MAX_LENGTH = 1600;
+
+/** The longest Ticket title Convert to Ticket accepts. */
+export const TICKET_TITLE_MAX_LENGTH = 200;

@@ -53,6 +53,22 @@ describe("chat view on mobile Safari", () => {
     expect(textarea![1]).not.toMatch(/\btext-(xs|sm)\b/);
   });
 
+  it("uses 16px or larger full-width fields in the Inbox's convert and add dialogs", () => {
+    const inbox = source("InboxConversationChat.tsx");
+    const field = inbox.match(/const fieldClass =\s*"([^"]*)"/);
+    expect(field).not.toBeNull();
+    expect(field![1].split(/\s+/)).toEqual(expect.arrayContaining(["text-base", "w-full", "min-w-0"]));
+    expect(field![1]).not.toMatch(/\btext-(xs|sm)\b/);
+    for (const tag of ["input", "select"]) {
+      // Each field's own (first) className.
+      const classes = [...inbox.matchAll(new RegExp(`<${tag}\\b[\\s\\S]*?className=(\\S+)`, "g"))].map((m) => m[1]);
+      expect(classes.length, `no <${tag}>`).toBeGreaterThan(0);
+      for (const value of classes) expect(value).toBe("{fieldClass}");
+    }
+    // The action bar wraps instead of pushing buttons off a narrow screen.
+    expect(inbox).toContain("flex-wrap");
+  });
+
   it("depends on no :has() selector", () => {
     const chatRules = css.slice(css.indexOf("/* Chat view"));
     expect(chatRules).not.toContain(":has(");

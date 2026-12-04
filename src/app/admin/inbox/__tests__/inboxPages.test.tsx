@@ -3,7 +3,10 @@ import { renderToString } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** What each table read answers, by table name. */
-const tables = vi.hoisted(() => ({ rows: {} as Record<string, unknown> }));
+const tables = vi.hoisted(() => ({
+  rows: {} as Record<string, unknown>,
+  filters: [] as Array<[string, string, unknown]>,
+}));
 const auth = vi.hoisted(() => ({ requireAdminUser: vi.fn() }));
 
 vi.mock("@/lib/auth", () => auth);
@@ -17,7 +20,11 @@ vi.mock("next/navigation", () => ({
 /** A Supabase read: every filter returns itself; awaiting it answers the table's rows. */
 function query(table: string) {
   const builder: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "order", "limit"]) builder[method] = () => builder;
+  for (const method of ["select", "order", "limit"]) builder[method] = () => builder;
+  builder.eq = (column: string, value: unknown) => {
+    tables.filters.push([table, column, value]);
+    return builder;
+  };
   const answer = () => {
     const data = tables.rows[table] ?? [];
     return { data, error: null, count: Array.isArray(data) ? data.length : 0 };
@@ -41,6 +48,7 @@ function html(node: React.ReactNode) {
 
 beforeEach(() => {
   tables.rows = {};
+  tables.filters = [];
   auth.requireAdminUser.mockReset();
   auth.requireAdminUser.mockResolvedValue({ supabase: { from: query } });
 });
@@ -160,5 +168,38 @@ describe("/admin/inbox/[organizationId]", () => {
 
   it("is not found for an unknown client", async () => {
     await expect(ConversationPage({ params })).rejects.toThrow("NEXT_NOT_FOUND");
+  });
+
+  it("offers Convert and Add to Ticket for answered texts, with the client's own Tickets", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = [
+      { ...texts[0], body: "the form is broken\nsince Monday", pending_state: "answered" },
+      texts[1],
+    ];
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
+    tables.rows.tickets = [{ id: "ticket-12", number: 12, title: "Footer link", status: "done" }];
+
+    const page = html(await ConversationPage({ params }));
+
+    expect(page.textContent).toContain("1 text in no Ticket");
+    expect(page.textContent).toContain("Convert to Ticket");
+    expect(page.textContent).toContain("Add to Ticket");
+    expect(page.textContent).not.toContain("No reply needed");
+    expect(tables.filters).toContainEqual(["tickets", "organization_id", "org-1"]);
+  });
+
+  it("has no Convert or Add once the latest texts are in a Ticket", async () => {
+    tables.rows.organizations = [{ id: "org-1", name: "Acme" }];
+    tables.rows.text_conversation_messages = [
+      { ...texts[0], pending_state: "converted", ticket_id: "ticket-13", tickets: { number: 13 } },
+      texts[1],
+    ];
+    tables.rows.contact_phone_numbers = [{ phone_e164: "+14785550101", contact_name: "Jane Doe" }];
+
+    const page = html(await ConversationPage({ params }));
+
+    expect(page.textContent).not.toContain("Convert to Ticket");
+    const chips = [...page.querySelectorAll("[data-chat-item] a")].map((link) => link.textContent);
+    expect(chips).toEqual(["#12", "#13"]);
   });
 });

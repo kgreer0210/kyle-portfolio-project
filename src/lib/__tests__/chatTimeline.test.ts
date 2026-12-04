@@ -39,6 +39,7 @@ describe("inboxChatTimeline", () => {
     organizationName: "Acme",
     replyNumber: "+14785550101",
     pendingGroupId: "group-1",
+    openGroup: null,
     texts: [
       {
         id: "cm-1",
