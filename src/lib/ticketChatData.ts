@@ -17,7 +17,7 @@ import type { ChatTimelineItem } from "@/components/crm/chat/types";
 import { formatFileSize } from "@/lib/crm";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createSignedAttachmentUrls } from "@/lib/ticket-attachments";
-import { errorSummary } from "@/lib/safeError";
+import { errorSummary, safeOperationError } from "@/lib/safeError";
 import { resolveTicketAuthors, textMessageAuthorName } from "@/lib/ticket-authors";
 import {
   ticketChatTimeline,
@@ -92,8 +92,9 @@ export async function loadTicketChat(
       : Promise.resolve(null),
   ]);
 
-  // An empty thread must never pass for "no replies yet": fail loudly.
-  if (messages.error) throw new Error("Unable to load the Ticket's messages.", { cause: messages.error });
+  // An empty thread must never pass for "no replies yet": fail loudly,
+  // with only the error's code (its message can echo a number or a text).
+  if (messages.error) throw safeOperationError("load the Ticket's messages", messages.error);
   // Summaries only: a raw Supabase error can echo a phone number or a text.
   if (attachments.error) console.error("Ticket chat attachments error:", errorSummary(attachments.error));
   if (texts.error) console.error("Ticket chat texts error:", errorSummary(texts.error));
@@ -202,10 +203,11 @@ export async function loadTicketChat(
 /**
  * The number a Text ticket's reply would go to: the number that last
  * texted about it (as `desk_authorize_client_text` picks it), while still
- * saved to the Ticket's client with texting on. The desk checks again (and
- * opt-out) when it sends, and emails if it can't text. `inbound_texts` is
- * service-role only: read here on the server, after the admin check, and
- * only the masked number reaches the page.
+ * saved to the Ticket's client with texting on and not opted out. The desk
+ * checks all of it again when it sends, and emails if it can't text.
+ * `inbound_texts` and the opt-out record are service-role only: read here
+ * on the server, after the admin check, and only the masked number (or
+ * "Email client") reaches the page.
  */
 async function textReplyNumber(supabase: SupabaseClient, ticket: TicketChatTicket): Promise<string | null> {
   const latest = await createAdminSupabaseClient()
@@ -232,5 +234,11 @@ async function textReplyNumber(supabase: SupabaseClient, ticket: TicketChatTicke
     return null;
   }
   const row = data as { organization_id: string; texting_enabled: boolean } | null;
-  return row && row.organization_id === ticket.organization_id && row.texting_enabled ? number : null;
+  if (!row || row.organization_id !== ticket.organization_id || !row.texting_enabled) return null;
+  const optedOut = await createAdminSupabaseClient().rpc("sms_is_opted_out", { p_phone_e164: number });
+  if (optedOut.error) {
+    console.error("Ticket chat reply number error:", errorSummary(optedOut.error));
+    return null;
+  }
+  return optedOut.data === true ? null : number;
 }

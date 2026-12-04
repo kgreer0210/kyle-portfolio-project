@@ -11,9 +11,18 @@ interface RecordedQuery {
   filters: Array<[string, string, unknown]>;
 }
 
-function recordingClient(rowsByTable: Record<string, unknown[]>, errorsByTable: Record<string, unknown> = {}) {
+function recordingClient(
+  rowsByTable: Record<string, unknown[]>,
+  errorsByTable: Record<string, unknown> = {},
+  rpcAnswers: Record<string, unknown> = {},
+) {
   const queries: RecordedQuery[] = [];
+  const rpcs: Array<{ name: string; args: unknown }> = [];
   const client = {
+    rpc(name: string, args: unknown) {
+      rpcs.push({ name, args });
+      return Promise.resolve({ data: rpcAnswers[name] ?? null, error: null });
+    },
     from(table: string) {
       const query: RecordedQuery = { table, select: null, filters: [] };
       queries.push(query);
@@ -48,13 +57,14 @@ function recordingClient(rowsByTable: Record<string, unknown[]>, errorsByTable: 
       }),
     },
   };
-  return { client, queries };
+  return { client, queries, rpcs };
 }
 
 const serviceRole = vi.hoisted(() => ({ current: null as unknown }));
 vi.mock("@/lib/supabase", () => ({ createAdminSupabaseClient: () => serviceRole.current }));
 
 import { loadTicketChat } from "@/lib/ticketChatData";
+import { SafeOperationError } from "@/lib/safeError";
 
 const ticket = {
   id: "ticket-12",
@@ -205,5 +215,56 @@ describe("loadTicketChat for the client", () => {
   it("the admin view does read the conversation texts (the recorder sees them)", async () => {
     await loadTicketChat(user.client as unknown as SupabaseClient, ticket, { audience: "admin", now });
     expect(user.queries.map((query) => query.table)).toContain("text_conversation_messages");
+  });
+});
+
+describe("loadTicketChat for the admin", () => {
+  const rows = {
+    ticket_messages: leakyMessages,
+    ticket_attachments: leakyAttachments,
+    text_conversation_messages: conversationRows,
+    profiles,
+    contact_phone_numbers: [{ organization_id: "org-1", texting_enabled: true }],
+  };
+
+  function serviceRoleWith(optedOut: boolean) {
+    const service = recordingClient(
+      { profiles, inbound_texts: [{ from_number: "+14785550101" }] },
+      {},
+      { sms_is_opted_out: optedOut },
+    );
+    serviceRole.current = service.client;
+    return service;
+  }
+
+  async function load() {
+    const user = recordingClient(rows);
+    return loadTicketChat(user.client as unknown as SupabaseClient, ticket, { audience: "admin", now });
+  }
+
+  it("offers to text the number that last texted, saved with texting on and not opted out", async () => {
+    serviceRoleWith(false);
+    expect((await load()).destination).toMatchObject({ label: "Text client", sendLabel: expect.stringMatching(/^Text /) });
+  });
+
+  it("says Email client when that number texted STOP, checked on the server's service role", async () => {
+    const service = serviceRoleWith(true);
+    expect((await load()).destination).toMatchObject({ sendLabel: "Email client" });
+    expect(service.rpcs).toEqual([{ name: "sms_is_opted_out", args: { p_phone_e164: "+14785550101" } }]);
+  });
+
+  it("fails with a content-free error when the messages can't be read", async () => {
+    const leaky = { message: "row for +14785550101", details: "+14785550101", code: "XX000" };
+    serviceRoleWith(false);
+    const user = recordingClient(rows, { ticket_messages: leaky });
+
+    const error = await loadTicketChat(user.client as unknown as SupabaseClient, ticket, {
+      audience: "admin",
+      now,
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(SafeOperationError);
+    expect((error as Error).cause).toBeUndefined();
+    expect(JSON.stringify({ ...(error as object), message: (error as Error).message })).not.toContain("+1478");
   });
 });
