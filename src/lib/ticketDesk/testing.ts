@@ -201,7 +201,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   /** Re-checked claims going out now, with their number (the reservation; the 60-second expiry isn't modeled). */
   const reservations = new Map<string, string>();
   /** Delivery statuses Twilio posted before the desk saved their MessageSid. */
-  const earlyDeliveries = new Map<string, { status: TextDeliveryStatus; errorCode: string | null; at: string }>();
+  const earlyDeliveries = new Map<
+    string,
+    { status: TextDeliveryStatus; errorCode: string | null; at: string; stagedAt: string }
+  >();
   /** Apply a status Twilio posted before the SID was saved, forward only. */
   const applyEarlyDelivery = (row: ConversationMessage) => {
     const early = row.providerMessageId ? earlyDeliveries.get(row.providerMessageId) : undefined;
@@ -1005,7 +1008,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         // Twilio posted before the desk saved the SID: kept, forward only.
         const early = earlyDeliveries.get(providerMessageId);
         if (!early || textDeliveryAdvances(early.status, status)) {
-          earlyDeliveries.set(providerMessageId, { status, errorCode, at });
+          earlyDeliveries.set(providerMessageId, { status, errorCode, at, stagedAt: early?.stagedAt ?? at });
         }
         return "staged" as const;
       }
@@ -1013,6 +1016,17 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (!textDeliveryAdvances(current, status)) return "stale" as const;
       Object.assign(row, { deliveryStatus: status, deliveryStatusAt: at, deliveryErrorCode: errorCode });
       return "applied" as const;
+    },
+
+    async deleteStagedTextDeliveriesBefore(cutoff) {
+      let removed = 0;
+      for (const [sid, early] of earlyDeliveries) {
+        if (Date.parse(early.stagedAt) < Date.parse(cutoff)) {
+          earlyDeliveries.delete(sid);
+          removed += 1;
+        }
+      }
+      return removed;
     },
 
     async archivePendingGroup({ organizationId, pendingGroupId }) {

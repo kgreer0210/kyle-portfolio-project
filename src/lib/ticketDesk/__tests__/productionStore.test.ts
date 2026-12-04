@@ -231,7 +231,7 @@ describe("welcomeContactNumbers", () => {
 /** A minimal PostgREST query chain: every filter returns itself; awaiting gives `result`. */
 function chain(result: { data: unknown; error: unknown }, record: Array<[string, unknown[]]> = []) {
   const query: Record<string, unknown> = {};
-  for (const method of ["insert", "update", "delete", "select", "eq", "in", "is", "or", "gte", "order", "limit"]) {
+  for (const method of ["insert", "update", "delete", "select", "eq", "in", "is", "or", "gte", "lt", "order", "limit"]) {
     query[method] = (...args: unknown[]) => {
       record.push([method, args]);
       return query;
@@ -448,7 +448,40 @@ describe("Supabase ticket store: listUnfinishedTicketFollowUps", () => {
   });
 });
 
+describe("Supabase ticket store: staged delivery statuses", () => {
+  it("deletes the statuses staged before the cutoff and counts them", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const from = vi.fn(() => chain({ data: null, error: null, count: 3 } as never, record));
+    const store = createSupabaseTicketStore({ from } as unknown as StoreClient);
+
+    expect(await store.deleteStagedTextDeliveriesBefore("2026-11-27T12:00:00.000Z")).toBe(3);
+    expect(from).toHaveBeenCalledWith("text_delivery_early_statuses");
+    expect(record).toContainEqual(["delete", [{ count: "exact" }]]);
+    expect(record).toContainEqual(["lt", ["created_at", "2026-11-27T12:00:00.000Z"]]);
+  });
+
+  it("throws on an error, carrying no database message", async () => {
+    const from = vi.fn(() => chain({ data: null, error: { message: "secret +14785550188", code: "XX000" } }));
+    const store = createSupabaseTicketStore({ from } as unknown as StoreClient);
+    await expect(store.deleteStagedTextDeliveriesBefore("2026-11-27T12:00:00.000Z")).rejects.not.toThrow(/secret/);
+  });
+});
+
 describe("Supabase ticket store: Convert to Ticket and Add to Ticket", () => {
+  it("lists a pending group's texts oldest first, ties broken by id", async () => {
+    const record: Array<[string, unknown[]]> = [];
+    const store = createSupabaseTicketStore({
+      from: vi.fn(() => chain({ data: [], error: null }, record)),
+    } as unknown as StoreClient);
+
+    await store.listPendingGroupTexts({ organizationId: "o", pendingGroupId: "g" });
+
+    expect(record.filter(([method]) => method === "order")).toEqual([
+      ["order", ["created_at", { ascending: true }]],
+      ["order", ["id", { ascending: true }]],
+    ]);
+  });
+
   const group = { organizationId: "o", pendingGroupId: "g" };
 
   it("converts a pending group in one RPC that returns the new Ticket", async () => {
@@ -625,6 +658,7 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
       [{ out_status: "texting_off", out_to_number: null }, { status: "texting_off" }],
       [{ out_status: "opted_out", out_to_number: null }, { status: "opted_out" }],
       [{ out_status: "not_found", out_to_number: null }, { status: "not_found" }],
+      [{ out_status: "not_retryable", out_to_number: null }, { status: "not_retryable" }],
     ] as const;
     for (const [row, expected] of answers) {
       const { store, rpc, from } = storeWith({ data: [row], error: null });

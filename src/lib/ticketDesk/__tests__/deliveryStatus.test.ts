@@ -175,6 +175,35 @@ describe("ticket desk: outbound text delivery status", () => {
   });
 });
 
+describe("ticket desk: the daily sweep of statuses no text got", () => {
+  /** Stage a delivered callback for the SID the next send will get, then reply after `days`. */
+  async function replyAfterStagedStatus(days: number) {
+    const world = setup();
+    world.clock.set("2026-12-01T12:00:00.000Z");
+    await world.desk.receiveClientText(text("is the site down?"));
+    const nextSid = `SM${world.sms.sent.length + 1}`;
+    await world.desk.recordTextDelivery(callback(nextSid, "delivered"));
+    world.clock.set(new Date(Date.parse("2026-12-01T12:00:00.000Z") + days * 86_400_000).toISOString());
+    const swept = await world.desk.sweepStagedTextDeliveries();
+    const result = await world.desk.replyInConversation(reply("On it."));
+    if (result.status !== "sent") throw new Error(`expected sent, got ${result.status}`);
+    const row = world.store.conversationMessages.find((entry) => entry.id === result.conversationMessageId)!;
+    return { swept, row };
+  }
+
+  it("removes a status staged more than 7 days ago, so no later text can pick it up", async () => {
+    const { swept, row } = await replyAfterStagedStatus(8);
+    expect(swept).toEqual({ removed: 1 });
+    expect(row.deliveryStatus).toBe("queued");
+  });
+
+  it("keeps a status staged within the last 7 days", async () => {
+    const { swept, row } = await replyAfterStagedStatus(6);
+    expect(swept).toEqual({ removed: 0 });
+    expect(row.deliveryStatus).toBe("delivered");
+  });
+});
+
 describe("ticket desk: Ticket replies in the client's conversation", () => {
   async function kyleReplies(
     world: ReturnType<typeof setup>,

@@ -370,6 +370,11 @@ export interface TicketStore {
     at: string;
   }): Promise<"applied" | "stale" | "staged">;
   /**
+   * Delete statuses staged (`text_delivery_early_statuses`) before
+   * `cutoff` that no text picked up. Returns how many were deleted.
+   */
+  deleteStagedTextDeliveriesBefore(cutoff: string): Promise<number>;
+  /**
    * Claim a Try again of a failed or undelivered outbound text, in one
    * transaction (`desk_start_text_retry`) under the client's intake lock
    * and the row's lock: a new outbound row with the same body, to the same

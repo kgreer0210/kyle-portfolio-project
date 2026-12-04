@@ -398,6 +398,15 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("record text delivery", null);
     },
 
+    async deleteStagedTextDeliveriesBefore(cutoff) {
+      const { count, error } = await supabase
+        .from("text_delivery_early_statuses")
+        .delete({ count: "exact" })
+        .lt("created_at", cutoff);
+      if (error) throw safeOperationError("delete staged text deliveries", error);
+      return count ?? 0;
+    },
+
     async startTextRetry({ organizationId, conversationMessageId, authorId, fromNumber, at }) {
       const { data, error } = await supabase.rpc("desk_start_text_retry", {
         p_organization_id: organizationId,
@@ -484,7 +493,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .eq("organization_id", organizationId)
         .eq("pending_group_id", pendingGroupId)
         .eq("direction", "in")
-        .order("created_at", { ascending: true });
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true });
       if (error) throw safeOperationError("list pending group texts", error);
       return (data ?? []).map((row) => toConversationMessage(row as Record<string, unknown>));
     },

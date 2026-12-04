@@ -174,6 +174,8 @@ const MAX_NOTION_RESET_ROUNDS = 3;
  * lease as follow-up and reset claims.
  */
 const NOTION_CREATE_LEASE_MS = 10 * 60 * 1000;
+/** How long a status no text got yet is kept: a SID is saved within seconds, or never. */
+const STAGED_TEXT_DELIVERY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /*
  * Every text a client can get from the Business number. Each names the
@@ -2035,6 +2037,21 @@ export function createTicketDesk(ports: DeskPorts) {
       if (plan.notifyClientDone) await notifyClientDone(ticket);
 
       return { status: "changed", from: ticket.status, to: next };
+    },
+
+    /**
+     * The daily sweep's cleanup: forget Twilio statuses staged for a
+     * MessageSid no text got within 7 days (its save failed, or it was
+     * never ours). Never throws.
+     */
+    async sweepStagedTextDeliveries(): Promise<{ removed: number }> {
+      try {
+        const cutoff = new Date(clock.now().getTime() - STAGED_TEXT_DELIVERY_TTL_MS).toISOString();
+        return { removed: await store.deleteStagedTextDeliveriesBefore(cutoff) };
+      } catch (error) {
+        logFailure("staged delivery status sweep failed")(error);
+        return { removed: 0 };
+      }
     },
 
     /**
