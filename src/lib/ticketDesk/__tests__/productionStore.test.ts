@@ -79,6 +79,7 @@ describe("Supabase ticket store: receiveClientTextIntake", () => {
       p_organization_id: ticketRow.organization_id,
       p_body: "Synthetic body",
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
   });
 
@@ -138,6 +139,7 @@ describe("Supabase ticket store: assignUnmatchedTexts", () => {
       p_contact_name: "Jane",
       p_at: claim.receivedAt,
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
   });
 
@@ -332,6 +334,7 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
       p_author_id: start.authorId,
       p_at: start.at,
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
   });
 
@@ -372,6 +375,7 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
       p_provider_message_id: "SM9",
       p_at: claim.receivedAt,
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
   });
 
   it.each(["archived", "already_handled", "not_found"] as const)("archives a pending group: %s", async (answer) => {
@@ -381,6 +385,7 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
       p_organization_id: "o",
       p_pending_group_id: "g",
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -449,6 +454,7 @@ describe("Supabase ticket store: Convert to Ticket and Add to Ticket", () => {
       p_title: "Form",
       p_at: claim.receivedAt,
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
   });
 
@@ -482,6 +488,7 @@ describe("Supabase ticket store: Convert to Ticket and Add to Ticket", () => {
       p_ticket_id: ticketRow.id,
       p_at: claim.receivedAt,
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
   });
 
   it("reads an attach's other answers", async () => {
@@ -514,6 +521,7 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
       p_error_code: "30003",
       p_at: claim.receivedAt,
     });
+    expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
   });
 
@@ -555,6 +563,7 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
       p_author_id: "a-1",
       p_at: claim.receivedAt,
     });
+    expect(rpc).toHaveBeenCalledTimes(2);
     expect(from).not.toHaveBeenCalled();
   });
 
@@ -581,6 +590,7 @@ describe("Supabase ticket store: delivery status and Try again (#189)", () => {
         p_author_id: "a-1",
         p_at: claim.receivedAt,
       });
+      expect(rpc).toHaveBeenCalledTimes(1);
     }
     const { store } = storeWith({ data: [], error: null });
     await expect(store.startTextRetry(input)).rejects.toThrow();
