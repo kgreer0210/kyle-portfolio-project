@@ -120,6 +120,19 @@ type OpenTextRow = {
   ticket_id: string | null;
 };
 
+/** Code-unit order, as Postgres compares uuids' text (never locale order). */
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Oldest first by the moment in time (not the timestamp's text, whose
+ * offset or precision can vary), ties broken by id as the database does.
+ */
+function byCreatedAt(a: { created_at: string; id: string }, b: { created_at: string; id: string }): number {
+  return Date.parse(a.created_at) - Date.parse(b.created_at) || compareIds(a.id, b.id);
+}
+
 /**
  * The client's current pending group: the group of its latest still-pending
  * text (`desk_receive_client_text`'s choice), read from every open text,
@@ -129,9 +142,7 @@ function currentPendingGroupId(rows: OpenTextRow[]): string | null {
   let latest: OpenTextRow | null = null;
   for (const row of rows) {
     if (row.direction !== "in" || row.pending_state !== "pending" || row.pending_group_id === null) continue;
-    if (!latest || row.created_at > latest.created_at || (row.created_at === latest.created_at && row.id > latest.id)) {
-      latest = row;
-    }
+    if (!latest || byCreatedAt(row, latest) > 0) latest = row;
   }
   return latest?.pending_group_id ?? null;
 }
@@ -156,23 +167,23 @@ function textGroupsOf(
         row.pending_state !== null &&
         OPEN_STATES.includes(row.pending_state),
     )
-    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
-  const groups = new Map<string, { group: InboxTextGroup; lastAt: string }>();
+    .sort(byCreatedAt);
+  const groups = new Map<string, { group: InboxTextGroup; last: OpenTextRow }>();
   for (const row of open) {
     const id = row.pending_group_id!;
     const entry = groups.get(id);
     if (entry) {
       entry.group.textCount += 1;
       entry.group.pending ||= row.pending_state === "pending";
-      entry.lastAt = row.created_at;
+      entry.last = row;
     } else {
       groups.set(id, {
         group: { id, textCount: 1, pending: row.pending_state === "pending", defaultTitle: textTicketTitle(row.body) },
-        lastAt: row.created_at,
+        last: row,
       });
     }
   }
-  const newestFirst = [...groups.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt)).map((entry) => entry.group);
+  const newestFirst = [...groups.values()].sort((a, b) => byCreatedAt(b.last, a.last)).map((entry) => entry.group);
   return {
     openGroup: newestFirst.find((group) => group.id === mainGroupId) ?? null,
     earlierGroups: newestFirst.filter((group) => group.id !== mainGroupId),
@@ -257,7 +268,7 @@ export async function loadInboxConversation(
   supabase: AdminReader,
   organizationId: string,
 ): Promise<InboxConversation | null> {
-  const [organization, texts, phones, openTexts] = await Promise.all([
+  const [organization, texts, phones, openTexts, latestFromClient] = await Promise.all([
     supabase.from("organizations").select("id, name").eq("id", organizationId).maybeSingle(),
     supabase
       .from("text_conversation_messages")
@@ -286,8 +297,21 @@ export async function loadInboxConversation(
         .order("id")
         .range(from, to),
     ),
+    // Where a quick reply goes: the number that last texted, read apart from
+    // the shown window, picked as desk_start_conversation_reply picks it.
+    supabase
+      .from("text_conversation_messages")
+      .select("from_number")
+      .eq("organization_id", organizationId)
+      .eq("direction", "in")
+      .not("from_number", "is", null)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
   ]);
   if (organization.error) throw organization.error;
+  if (latestFromClient.error) throw latestFromClient.error;
   if (texts.error) throw texts.error;
   if (phones.error) throw phones.error;
   if (!organization.data) return null;
@@ -335,9 +359,8 @@ export async function loadInboxConversation(
       };
     })
     .reverse();
-  const lastFromClient = oldestFirst.findLast((text) => text.direction === "in" && text.fromNumber);
-  const replyNumber =
-    lastFromClient?.fromNumber && contacts.has(lastFromClient.fromNumber) ? lastFromClient.fromNumber : null;
+  const lastFromNumber = (latestFromClient.data as { from_number: string } | null)?.from_number ?? null;
+  const replyNumber = lastFromNumber && contacts.has(lastFromNumber) ? lastFromNumber : null;
   // A still-pending group is always the action bar's (with No reply needed),
   // even when it is older than the texts shown or than a newer answered group.
   const pendingGroupId = currentPendingGroupId(openTexts);
