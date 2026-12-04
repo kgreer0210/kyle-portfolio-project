@@ -515,8 +515,9 @@ Kyle's text back to the Business number is a Relay reply:
   rejected plus the reason. The row is the claim and is only ever written
   with its outcome, never as a bare claim: with Kyle's message
   (`desk_post_relay_reply`), with the split (`desk_split_text`), with the
-  approval (`desk_approve_held_conversation`), with the
-  dismissal for IGNORE (`desk_ignore_unmatched_text_by_relay`), or as one
+  approval (`desk_approve_held_conversation`), with the answer
+  (`desk_answer_held_conversation`), with the dismissal for IGNORE
+  (`desk_ignore_unmatched_text_by_relay`, `desk_ignore_held_conversation`), or as one
   insert for a rejected reply. Routing before that only reads. So an
   interrupted request leaves nothing and the retry does the work; a retry
   after the commit finds the row. Delivery failures after the commit are logged, not retried. A rejected reply also texts Kyle a short notice (not an
@@ -593,10 +594,29 @@ Kyle's text back to the Business number is a Relay reply:
   `held_answered`). The desk's `approveHeldConversation` takes a null
   Relay claim for an admin approval (`settledBy` the admin): no reply
   row, and the follow-up owes no numbered alert.
-- Not built yet (spec #176): IGNORE and `#H7 IGNORE` on a held
-  conversation, and replies other than `#ok` to an approved, answered or
-  ignored conversation, are rejected (`held_not_supported`, logged with the
-  conversation) and nothing reaches the client.
+- Ignoring a held text (#180): IGNORE whose latest alert is a held-text
+  alert (with the pending-alert guard), or `#H7 IGNORE` (skips the guard,
+  needs a held-text alert about H7 from the last 7 days), marks the
+  conversation `ignored` and texts the client nothing (outcome `ignored`).
+  `desk_ignore_held_conversation` (the store's `ignoreHeldConversation`)
+  takes the client's intake lock, checks the MessageSid first (a retry
+  changes nothing, even when now routed to a newer alert), then writes the
+  reply's log row and the state in one transaction. Ignoring an ignored
+  conversation is harmless; an approved or answered one is left as it is
+  (rejected `held_settled`, with a notice naming H7). The admin's Ignore
+  calls the desk's `ignoreHeldConversation({ heldConversationId,
+  settledBy })` (same function, no Relay claim, no log row; records who
+  settled it). IGNORE on an "[unknown]" alert is unchanged.
+- Replies to a settled held conversation (plain, on its alert, or `#H7
+  words`): approved, they are posted to and delivered on its Ticket like a
+  reply to an assigned Unmatched text; answered, they answer again
+  (`answerHeldConversation`; it stays `answered`); ignored, nothing is sent
+  and the reply is rejected (`held_ignored`) with a notice to Kyle. If the
+  conversation is approved or ignored while an answer is being authorized,
+  the reply follows its new state. `#new` on any held-text alert is
+  `nothing_to_split`; `#ok` on a Ticket or "[unknown]" alert is
+  `not_held_alert`; `#ok` on an answered conversation is `held_answered`.
+  `held_not_supported` is no longer written (kept in the CHECK for old rows).
 
 ### Unmatched texts
 

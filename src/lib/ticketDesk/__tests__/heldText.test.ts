@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { relayRejectionNotices } from "@/lib/ticketDesk/desk";
 import { createTestDesk, testKylePhone } from "@/lib/ticketDesk/testing";
 
 // Held texts (GLOSSARY.md, ADR-0003): a saved client's text that would open
@@ -310,7 +309,7 @@ describe("ticket desk: two texts arriving together", () => {
   });
 });
 
-describe("ticket desk: Relay replies about held texts not yet settled by text (IGNORE)", () => {
+describe("ticket desk: Relay replies about held texts", () => {
   let replySid = 0;
   function kyleText(body: string) {
     replySid += 1;
@@ -325,26 +324,8 @@ describe("ticket desk: Relay replies about held texts not yet settled by text (I
     return { ...world, conversation: held.conversation };
   }
 
-  // `#ok` approves (heldApproval.test.ts); plain replies and `#H7 words` answer.
-  for (const reply of ["#H{n} IGNORE", "IGNORE"]) {
-    it(`rejects "${reply}" with a clear reason and changes nothing`, async () => {
-      const world = await heldWorld();
-      const body = reply.replace("{n}", String(world.conversation.number));
-
-      const result = await world.desk.receiveRelayReply(kyleText(body));
-
-      expect(result).toEqual({ status: "rejected", reason: "held_not_supported" });
-      expect(world.store.tickets.size).toBe(0);
-      expect(world.store.heldConversations[0].state).toBe("held");
-      // Nothing to the client; Kyle gets a notice, not an alert.
-      expect(world.sms.sent).toEqual([{ to: testKylePhone, body: relayRejectionNotices.held_not_supported }]);
-      expect(world.store.relayAlerts).toHaveLength(1);
-      expect(world.store.relayReplies).toEqual([
-        expect.objectContaining({ body, outcome: "rejected", reason: "held_not_supported" }),
-      ]);
-    });
-  }
-
+  // `#ok` approves (heldApproval.test.ts); plain replies and `#H7 words`
+  // answer (heldAnswer.test.ts); IGNORE ignores (heldIgnore.test.ts).
   it("rejects #new on a held-text alert: there's nothing to split", async () => {
     const world = await heldWorld();
 
@@ -354,7 +335,7 @@ describe("ticket desk: Relay replies about held texts not yet settled by text (I
     expect(world.store.tickets.size).toBe(0);
   });
 
-  it("links a rejected reply to the held conversation its alert was about", async () => {
+  it("links a reply to the held conversation its alert was about", async () => {
     const world = await heldWorld();
 
     await world.desk.receiveRelayReply(kyleText("IGNORE"));

@@ -2310,5 +2310,156 @@ begin
     'execute'), 'service_role approves held texts';
 end $$;
 
+-- 29. Ignoring a held conversation (#180): by a Relay reply, keyed by its
+--     MessageSid and checked first, or by the admin with no reply row. An
+--     approved or answered conversation is left as it is.
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c00d', 'Bluth', 'bluth'),
+  ('00000000-0000-0000-0000-00000000c00e', 'Dunder', 'dunder'),
+  ('00000000-0000-0000-0000-00000000c00f', 'Prestige', 'prestige');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c00d', 'Bill', '+14785551301'),
+  ('00000000-0000-0000-0000-00000000c00e', 'Gavin B', '+14785551401'),
+  ('00000000-0000-0000-0000-00000000c00f', 'Richard', '+14785551501');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c00d'::uuid;
+  r record;
+  v_conversation uuid;
+  v_result text;
+begin
+  perform public.desk_hold_client_text('SMign1', '+14785551301', '2026-12-03 09:00Z', v_org,
+    'got it, thanks', '2026-11-30 09:00Z');
+  select id into v_conversation from public.held_conversations where organization_id = v_org;
+
+  v_result := public.desk_ignore_held_conversation(
+    v_conversation, 'SMkyleign1', 'IGNORE', '2026-12-03 10:00Z', null, '2026-12-03 10:00Z');
+  assert v_result = 'ignored', 'ignore: ignored';
+  assert (select state = 'ignored' and ignored_at = '2026-12-03 10:00Z' and settled_by is null
+          from public.held_conversations where id = v_conversation), 'ignore: conversation ignored';
+  assert (select outcome = 'ignored' and reason is null and held_conversation_id = v_conversation
+            and ticket_id is null and body = 'IGNORE'
+          from public.relay_replies where provider_message_id = 'SMkyleign1'), 'ignore: reply logged';
+  assert (select count(*) from public.tickets where organization_id = v_org) = 0, 'ignore: no Ticket';
+
+  -- A retried MessageSid changes nothing, whatever it is routed to now.
+  v_result := public.desk_ignore_held_conversation(
+    v_conversation, 'SMkyleign1', 'IGNORE', '2026-12-03 10:00Z', null, '2026-12-03 10:05Z');
+  assert v_result = 'duplicate', 'ignore retry: duplicate';
+  assert (select ignored_at from public.held_conversations where id = v_conversation) = '2026-12-03 10:00Z',
+    'ignore retry: unchanged';
+  assert (select count(*) from public.relay_replies where provider_message_id = 'SMkyleign1') = 1,
+    'ignore retry: one row';
+
+  -- Ignoring again is harmless and keeps the first time.
+  v_result := public.desk_ignore_held_conversation(
+    v_conversation, 'SMkyleign2', '#H1 IGNORE', '2026-12-03 10:10Z', null, '2026-12-03 10:10Z');
+  assert v_result = 'ignored', 'ignore again: ignored';
+  assert (select ignored_at from public.held_conversations where id = v_conversation) = '2026-12-03 10:00Z',
+    'ignore again: keeps the first time';
+
+  -- A later text from the client starts a new held conversation.
+  select * into r from public.desk_hold_client_text('SMign2', '+14785551301', '2026-12-03 11:00Z', v_org,
+    'one more thing', '2026-11-30 11:00Z');
+  assert r.out_status = 'held' and r.out_is_new, 'after ignore: a new held conversation';
+  assert (r.out_conversation ->> 'id')::uuid <> v_conversation, 'after ignore: not the ignored one';
+
+  -- The admin's ignore: no reply row; who settled it is recorded.
+  v_conversation := (r.out_conversation ->> 'id')::uuid;
+  v_result := public.desk_ignore_held_conversation(
+    v_conversation, null, null, null, '00000000-0000-0000-0000-0000000000a1', '2026-12-03 12:00Z');
+  assert v_result = 'ignored', 'admin ignore: ignored';
+  assert (select state = 'ignored' and settled_by = '00000000-0000-0000-0000-0000000000a1'
+          from public.held_conversations where id = v_conversation), 'admin ignore: who settled it';
+  assert (select count(*) from public.relay_replies where held_conversation_id = v_conversation) = 0,
+    'admin ignore: no reply row';
+
+  -- No such conversation: rejected, logged once.
+  v_result := public.desk_ignore_held_conversation(
+    gen_random_uuid(), 'SMkyleign3', 'IGNORE', '2026-12-03 13:00Z', null, '2026-12-03 13:00Z');
+  assert v_result = 'not_found', 'ignore missing: not_found';
+  assert (select outcome = 'rejected' and reason = 'unknown_held' and held_conversation_id is null
+          from public.relay_replies where provider_message_id = 'SMkyleign3'), 'ignore missing: logged';
+  v_result := public.desk_ignore_held_conversation(
+    gen_random_uuid(), null, null, null, '00000000-0000-0000-0000-0000000000a1', '2026-12-03 13:00Z');
+  assert v_result = 'not_found', 'admin ignore missing: not_found';
+end $$;
+reset role;
+
+-- 29b. Approved and answered conversations are left as they are.
+do $$
+declare
+  v_org uuid;
+  v_conversation uuid;
+  v_state text;
+  v_result text;
+  v_ticket uuid;
+begin
+  foreach v_state in array array['approved', 'answered'] loop
+    v_org := case v_state when 'approved' then '00000000-0000-0000-0000-00000000c00e'::uuid
+                          else '00000000-0000-0000-0000-00000000c00f'::uuid end;
+    set local role service_role;
+    perform public.desk_hold_client_text('SMign' || v_state, case v_state when 'approved'
+      then '+14785551401' else '+14785551501' end, '2026-12-03 09:00Z', v_org, 'hello', '2026-11-30 09:00Z');
+    reset role;
+    select id into v_conversation from public.held_conversations where organization_id = v_org;
+    v_ticket := null;
+    if v_state = 'approved' then
+      insert into public.tickets (organization_id, created_by, channel, title, description)
+      values (v_org, null, 'text', 'hello', 'hello') returning id into v_ticket;
+    end if;
+    update public.held_conversations
+    set state = v_state, ticket_id = v_ticket,
+        approved_at = case v_state when 'approved' then now() end,
+        answered_at = case v_state when 'answered' then now() end
+    where id = v_conversation;
+
+    set local role service_role;
+    v_result := public.desk_ignore_held_conversation(
+      v_conversation, 'SMkyleign' || v_state, 'IGNORE', '2026-12-03 10:00Z', null, '2026-12-03 10:00Z');
+    assert v_result = v_state, format('ignore %s: %s', v_state, v_state);
+    v_result := public.desk_ignore_held_conversation(
+      v_conversation, null, null, null, '00000000-0000-0000-0000-0000000000a1', '2026-12-03 10:00Z');
+    assert v_result = v_state, format('admin ignore %s: %s', v_state, v_state);
+    reset role;
+    assert (select state = v_state and ignored_at is null and settled_by is null
+            from public.held_conversations where id = v_conversation), format('ignore %s: unchanged', v_state);
+    assert (select outcome = 'rejected' and reason = 'held_settled' and held_conversation_id = v_conversation
+              and ticket_id is not distinct from v_ticket
+            from public.relay_replies where provider_message_id = 'SMkyleign' || v_state),
+      format('ignore %s: logged rejected', v_state);
+  end loop;
+end $$;
+
+-- 29c. A Relay ignore needs its reply text; only the service role ignores.
+set role service_role;
+do $$
+begin
+  begin
+    perform public.desk_ignore_held_conversation(
+      gen_random_uuid(), 'SMkyleign9', null, '2026-12-03 10:00Z', null, '2026-12-03 10:00Z');
+    raise exception 'expected an error';
+  exception when null_value_not_allowed then
+    null;
+  end;
+end $$;
+reset role;
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_ignore_held_conversation(uuid, text, text, timestamptz, uuid, timestamptz)', 'execute'),
+    'authenticated cannot ignore held texts';
+  assert not has_function_privilege('anon',
+    'public.desk_ignore_held_conversation(uuid, text, text, timestamptz, uuid, timestamptz)', 'execute'),
+    'anon cannot ignore held texts';
+  assert has_function_privilege('service_role',
+    'public.desk_ignore_held_conversation(uuid, text, text, timestamptz, uuid, timestamptz)', 'execute'),
+    'service_role ignores held texts';
+end $$;
+
 \o
 select 'ticket_desk database tests passed';

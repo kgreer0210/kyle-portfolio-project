@@ -38,6 +38,8 @@ import {
   formatHeldAlert,
   formatHeldAnswerNotSentNotice,
   formatHeldAnswerUncertainNotice,
+  formatHeldIgnoredNotice,
+  formatHeldNotIgnoredNotice,
   formatRelayAlert,
   formatUnmatchedAlert,
   heldLabel,
@@ -292,6 +294,8 @@ export type RelayReplyResult =
     }
   /** IGNORE answering an "[unknown]" alert: the Unmatched text is dismissed. */
   | { status: "ignored"; unmatchedTextId: string }
+  /** IGNORE or `#H7 IGNORE`: the held conversation is ignored; nothing reaches the client. */
+  | { status: "ignored"; heldConversationId: string }
   /**
    * Kyle's words were texted to a held conversation's client (a plain
    * reply to its alert, or `#H7 …`): no Ticket, the conversation is
@@ -319,8 +323,7 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
   already_assigned: "Not ignored: that text was already assigned to a client.",
   unconfirmed_alert:
     "Not sent: your latest alert may not have gone through, so this reply could answer the wrong ticket. Start it with the ticket number, like #12.",
-  held_not_supported:
-    "Not sent: held texts can't be settled by text yet, so nothing went to the client and no ticket was made.",
+  held_settled: "Not ignored: that held text was already settled, so I left it as it was.",
   unknown_held: "Not sent: there's no held text with that H number.",
   held_not_sendable: "Not sent: I couldn't text your answer, so nothing went to the client. It's still waiting.",
   not_held_alert:
@@ -379,6 +382,18 @@ export type IgnoreUnmatchedTextResult =
   | { status: "ignored" }
   | { status: "not_found" }
   | { status: "already_resolved"; outcome: Exclude<UnmatchedTextOutcome, "pending"> };
+
+export type IgnoreHeldConversationResult =
+  | { status: "ignored" }
+  | { status: "not_found" }
+  | { status: "already_settled"; state: "approved" | "answered" };
+
+/** Input to the admin's Ignore on a held conversation (#181). */
+export interface IgnoreHeldConversationInput {
+  heldConversationId: string;
+  /** The admin's profile ID, for the admin record. */
+  settledBy: string;
+}
 
 /** What one Notion sync run did (no Ticket content). */
 export interface NotionSyncResult {
@@ -1470,9 +1485,14 @@ export function createTicketDesk(ports: DeskPorts) {
           return notSent("not_sent");
         }
         break;
-      case "settled":
-        // Approved or ignored since routing read it (#180 settles those).
-        return { status: "rejected", reason: "held_not_supported", ticketId: null, heldConversationId };
+      case "settled": {
+        // Approved or ignored since routing read it: reply as its new state says.
+        const settled = await store.getHeldConversation(heldConversationId);
+        if (settled?.state === "approved" || settled?.state === "ignored") {
+          return replyToHeldConversation(settled, body, false, claim);
+        }
+        return { status: "rejected", reason: "unknown_held", ticketId: null };
+      }
       case "opted_out":
       case "texting_off":
         return notSent(authorization.status);
@@ -1670,11 +1690,7 @@ export function createTicketDesk(ports: DeskPorts) {
       const heldConversationId = conversation.id;
       const alert = await store.findLatestRelayAlert({ since, heldConversationId });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null, heldConversationId };
-      if (!route.ignore && conversation.state === "held") {
-        return answerHeldConversation(conversation, route.body, claim);
-      }
-      // IGNORE and settled conversations: spec #176, ticket 4.
-      return { status: "rejected", reason: "held_not_supported", ticketId: null, heldConversationId };
+      return replyToHeldConversation(conversation, route.body, route.ignore, claim);
     }
 
     let ticket: DeskTicket | null;
@@ -1705,11 +1721,8 @@ export function createTicketDesk(ports: DeskPorts) {
           return { status: "rejected", reason: "nothing_to_split", ticketId: null, heldConversationId };
         }
         const conversation = await store.getHeldConversation(heldConversationId);
-        if (conversation?.state === "held" && !isIgnoreReply(route.body)) {
-          return answerHeldConversation(conversation, route.body, claim);
-        }
-        // IGNORE and settled conversations: spec #176, ticket 4.
-        return { status: "rejected", reason: "held_not_supported", ticketId: null, heldConversationId };
+        if (!conversation) return { status: "rejected", reason: "unknown_held", ticketId: null };
+        return replyToHeldConversation(conversation, route.body, isIgnoreReply(route.body), claim);
       }
       let ticketId = alert.ticketId;
       if (ticketId === null) {
@@ -1725,17 +1738,91 @@ export function createTicketDesk(ports: DeskPorts) {
       if (!ticket) return { status: "rejected", reason: "unknown_ticket", ticketId: null };
     }
 
-    if (route.kind !== "new" && !route.body) {
-      return { status: "rejected", reason: "empty", ticketId: ticket.id };
+    if (route.kind === "new") {
+      const author = await store.findAdminAuthor();
+      if (!author) return { status: "rejected", reason: "no_admin_profile", ticketId: ticket.id };
+      return splitLatestText(ticket, author, route.body, claim);
     }
+    return relayToTicket(ticket, route.body, claim);
+  }
+
+  /** Post Kyle's reply on `ticket` and deliver it on the Ticket's Channel. */
+  async function relayToTicket(ticket: DeskTicket, body: string, claim: RelayReplyClaim): Promise<RoutedReply> {
+    if (!body) return { status: "rejected", reason: "empty", ticketId: ticket.id };
     const author = await store.findAdminAuthor();
     if (!author) return { status: "rejected", reason: "no_admin_profile", ticketId: ticket.id };
-
-    if (route.kind === "new") return splitLatestText(ticket, author, route.body, claim);
-
-    const messageId = await postRelayReply(ticket, author, route.body, claim);
+    const messageId = await postRelayReply(ticket, author, body, claim);
     if (!messageId) return { status: "duplicate" };
     return { status: "relayed", ticket, messageId };
+  }
+
+  /**
+   * A reply (other than `#ok` or `#new`) about a held conversation: its
+   * latest alert's, or the one `#H7` names. IGNORE ignores it while it is
+   * held. Otherwise the conversation's state decides: held or answered,
+   * Kyle's words answer the client; approved, they go to its Ticket like a
+   * reply to an assigned Unmatched text; ignored, nothing is sent and Kyle
+   * gets a notice.
+   */
+  async function replyToHeldConversation(
+    conversation: HeldConversation,
+    body: string,
+    ignore: boolean,
+    claim: RelayReplyClaim,
+  ): Promise<RoutedReply> {
+    const heldConversationId = conversation.id;
+    if (ignore) return ignoreHeldByRelay(conversation, claim);
+    switch (conversation.state) {
+      case "held":
+      case "answered":
+        return answerHeldConversation(conversation, body, claim);
+      case "approved": {
+        const ticket = conversation.ticketId ? await store.getTicket(conversation.ticketId) : null;
+        if (!ticket) return { status: "rejected", reason: "unknown_ticket", ticketId: null, heldConversationId };
+        return relayToTicket(ticket, body, claim);
+      }
+      case "ignored":
+        return {
+          status: "rejected",
+          reason: "held_ignored",
+          ticketId: null,
+          heldConversationId,
+          notice: formatHeldIgnoredNotice(conversation),
+        };
+    }
+  }
+
+  /**
+   * IGNORE or `#H7 IGNORE`: one transaction keyed by the reply's MessageSid,
+   * checked first, so a retried IGNORE now routed to a newer alert changes
+   * nothing. An approved or answered conversation is left as it is.
+   */
+  async function ignoreHeldByRelay(conversation: HeldConversation, claim: RelayReplyClaim): Promise<RoutedReply> {
+    const heldConversationId = conversation.id;
+    const ignored = await store.ignoreHeldConversation({
+      heldConversationId,
+      claim,
+      settledBy: null,
+      at: nowIso(),
+    });
+    switch (ignored) {
+      case "duplicate":
+        return { status: "duplicate" };
+      case "ignored":
+        return { status: "ignored", heldConversationId };
+      case "approved":
+      case "answered":
+        return {
+          status: "rejected",
+          reason: "held_settled",
+          ticketId: conversation.ticketId,
+          heldConversationId,
+          logged: true,
+          notice: formatHeldNotIgnoredNotice(conversation, ignored),
+        };
+      case "not_found":
+        return { status: "rejected", reason: "unknown_held", ticketId: null, logged: true };
+    }
   }
 
   /** Text Kyle an "[unknown]" Relay alert and log it. Never throws. */
@@ -2115,6 +2202,31 @@ export function createTicketDesk(ports: DeskPorts) {
         return { status: "already_resolved", outcome: await resolvedOutcome(unmatchedTextId) };
       }
       return { status: "ignored" };
+    },
+
+    /**
+     * Kyle ignored a held conversation from the admin (#181): nothing is
+     * sent to anyone, and there is no Relay reply to log. Ignoring one
+     * already ignored is harmless; an approved or answered one is left as
+     * it is.
+     */
+    async ignoreHeldConversation(input: IgnoreHeldConversationInput): Promise<IgnoreHeldConversationResult> {
+      const ignored = await store.ignoreHeldConversation({
+        heldConversationId: input.heldConversationId,
+        claim: null,
+        settledBy: input.settledBy,
+        at: nowIso(),
+      });
+      switch (ignored) {
+        case "ignored":
+          return { status: "ignored" };
+        case "approved":
+        case "answered":
+          return { status: "already_settled", state: ignored };
+        case "not_found":
+        case "duplicate":
+          return { status: "not_found" };
+      }
     },
 
     /** Kyle replied (admin screen or email), publicly or as an internal note. */

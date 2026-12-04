@@ -210,6 +210,9 @@ export type ApproveHeldConversationResult =
   | { status: "answered" }
   | { status: "ignored" };
 
+/** `TicketStore.ignoreHeldConversation`'s outcome. */
+export type IgnoreHeldConversationOutcome = "ignored" | "approved" | "answered" | "not_found" | "duplicate";
+
 /** `TicketStore.appendClientText`'s outcome. */
 export type AppendClientTextResult =
   | { status: "appended"; messageId: string; previousStatus: TicketStatus }
@@ -407,6 +410,23 @@ export interface TicketStore {
     outboundId: string;
     at: string;
   }): Promise<boolean>;
+  /**
+   * Ignore a held conversation, in one transaction. With a Relay `claim`
+   * (IGNORE or `#H7 IGNORE`) it is keyed by the reply's provider message ID,
+   * checked first: `duplicate` when it is already logged (nothing changes,
+   * whatever conversation the retry was routed to). Otherwise the reply's
+   * log row is written with the outcome. Without a claim (the admin,
+   * `settledBy`) there is no log row. A `held` conversation becomes
+   * `ignored` (`ignored`; also when it already was). An `approved` or
+   * `answered` one is left as it is (logged `rejected`, `held_settled`), and
+   * so is a missing one (`not_found`; logged `rejected`, `unknown_held`).
+   */
+  ignoreHeldConversation(input: {
+    heldConversationId: string;
+    claim: RelayReplyClaim | null;
+    settledBy: string | null;
+    at: string;
+  }): Promise<IgnoreHeldConversationOutcome>;
   /** A held conversation by ID. Admin-only data. */
   getHeldConversation(id: string): Promise<HeldConversation | null>;
   /** A held conversation by its `H` number (`#H7`, `#ok H7`). */
@@ -841,10 +861,10 @@ export type RelayReplyRejection =
    */
   | "unconfirmed_alert"
   /**
-   * A held-text command not built yet (spec #176): IGNORE or `#H7 IGNORE`,
-   * or a reply other than `#ok` to a settled conversation. Nothing is done.
+   * IGNORE (or `#H7 IGNORE`) on a held conversation already approved or
+   * answered: it is left as it is.
    */
-  | "held_not_supported"
+  | "held_settled"
   /** `#ok` whose alert isn't a held-text alert (a Ticket or "[unknown]" alert). */
   | "not_held_alert"
   /** `#H7` or `#ok H7` naming no held conversation. */

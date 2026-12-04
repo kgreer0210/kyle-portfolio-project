@@ -542,6 +542,28 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data === true;
     },
 
+    async ignoreHeldConversation({ heldConversationId, claim, settledBy, at }) {
+      const { data, error } = await supabase.rpc("desk_ignore_held_conversation", {
+        p_held_conversation_id: heldConversationId,
+        p_relay_provider_message_id: claim?.providerMessageId ?? null,
+        p_reply_text: claim?.body ?? null,
+        p_received_at: claim?.receivedAt ?? null,
+        p_settled_by: settledBy,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("ignore held conversation", error);
+      switch (data) {
+        case "ignored":
+        case "approved":
+        case "answered":
+        case "not_found":
+        case "duplicate":
+          return data;
+        default:
+          throw new SafeOperationError("ignore held conversation");
+      }
+    },
+
     async getHeldConversation(id) {
       const { data, error } = await supabase
         .from("held_conversations")

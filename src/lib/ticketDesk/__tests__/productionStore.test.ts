@@ -302,6 +302,56 @@ describe("Supabase ticket store: approveHeldConversation", () => {
   });
 });
 
+describe("Supabase ticket store: ignoreHeldConversation", () => {
+  const input = {
+    heldConversationId: heldConversationRow.id,
+    claim: { providerMessageId: "SMkyleignore", body: "IGNORE", receivedAt: claim.receivedAt },
+    settledBy: null,
+    at: claim.receivedAt,
+  };
+
+  it("ignores in one RPC keyed by the reply's MessageSid, with no table read", async () => {
+    const { store, rpc, from } = storeWith({ data: "ignored", error: null });
+
+    expect(await store.ignoreHeldConversation(input)).toBe("ignored");
+    expect(rpc).toHaveBeenCalledWith("desk_ignore_held_conversation", {
+      p_held_conversation_id: heldConversationRow.id,
+      p_relay_provider_message_id: "SMkyleignore",
+      p_reply_text: "IGNORE",
+      p_received_at: claim.receivedAt,
+      p_settled_by: null,
+      p_at: claim.receivedAt,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("passes no Relay reply for an admin ignore", async () => {
+    const { store, rpc } = storeWith({ data: "ignored", error: null });
+
+    await store.ignoreHeldConversation({ ...input, claim: null, settledBy: "admin-1" });
+
+    expect(rpc).toHaveBeenCalledWith(
+      "desk_ignore_held_conversation",
+      expect.objectContaining({
+        p_relay_provider_message_id: null,
+        p_reply_text: null,
+        p_received_at: null,
+        p_settled_by: "admin-1",
+      }),
+    );
+  });
+
+  it.each(["approved", "answered", "not_found", "duplicate"] as const)("maps %s", async (status) => {
+    const { store } = storeWith({ data: status, error: null });
+    expect(await store.ignoreHeldConversation(input)).toBe(status);
+  });
+
+  it("throws on an unexpected answer, without its content", async () => {
+    const { store } = storeWith({ data: "held", error: null });
+    await expect(store.ignoreHeldConversation(input)).rejects.toThrow("ignore held conversation");
+  });
+});
+
 describe("Supabase ticket store: authorizeClientText", () => {
   it("authorizes in one RPC with the expected client, and no table read", async () => {
     const { store, rpc, from } = storeWith({

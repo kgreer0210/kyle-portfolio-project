@@ -898,6 +898,35 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return true;
     },
 
+    async ignoreHeldConversation({ heldConversationId, claim, settledBy }) {
+      // One transaction, like desk_ignore_held_conversation: the MessageSid
+      // is checked before anything changes.
+      if (claim && relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return "duplicate";
+      }
+      const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
+      const result = !conversation
+        ? "not_found"
+        : conversation.state === "approved" || conversation.state === "answered"
+          ? conversation.state
+          : "ignored";
+      if (claim) {
+        // With `interruptNextIntake`, this throws before anything changes.
+        claimRelayInTransaction(claim, {
+          outcome: result === "ignored" ? "ignored" : "rejected",
+          reason: result === "ignored" ? null : result === "not_found" ? "unknown_held" : "held_settled",
+          ticketId: conversation?.ticketId ?? null,
+          messageId: null,
+          heldConversationId: conversation ? heldConversationId : null,
+        });
+      }
+      if (conversation?.state === "held") {
+        conversation.state = "ignored";
+        heldSettledBy.set(conversation.id, settledBy);
+      }
+      return result;
+    },
+
     async getHeldConversation(id) {
       const conversation = heldConversations.find((entry) => entry.id === id);
       return conversation ? { ...conversation } : null;

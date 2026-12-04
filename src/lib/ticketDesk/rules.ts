@@ -245,6 +245,22 @@ export function formatHeldAnswerUncertainNotice(conversation: {
   return `Check ${heldLabel(conversation.number)}: your answer to ${conversation.organizationName} may not have arrived. I won't send it again, so text them yourself if they don't reply.`;
 }
 
+/** Texted to Kyle when he replies about a held conversation he ignored: nothing was sent. */
+export function formatHeldIgnoredNotice(conversation: { number: number }): string {
+  return `Not sent: you dismissed ${heldLabel(conversation.number)}, so nothing went to the client.`;
+}
+
+/** Texted to Kyle when IGNORE names a held conversation already approved or answered. */
+export function formatHeldNotIgnoredNotice(
+  conversation: { number: number },
+  state: "approved" | "answered",
+): string {
+  const label = heldLabel(conversation.number);
+  return state === "approved"
+    ? `Not ignored: ${label} is already a ticket, so I left it open. Close it in the admin if you don't need it.`
+    : `Not ignored: you already answered ${label}, so I left it as it was.`;
+}
+
 /** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */
 export function isIgnoreReply(text: string): boolean {
   return /^ignore[.!]?$/i.test(text.trim());
