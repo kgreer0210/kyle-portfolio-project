@@ -17,6 +17,8 @@ import type {
   DeskEmail,
   DeskMessage,
   DeskTicket,
+  HeldConversation,
+  HeldText,
   InboundTextClaim,
   Mailer,
   NewMessage,
@@ -38,7 +40,7 @@ import type {
   UnmatchedText,
   TextKeywordConsent,
 } from "@/lib/ticketDesk/ports";
-import { statusAfterReply } from "@/lib/ticketDesk/rules";
+import { formatRelayAlert, statusAfterReply, textJoinsTicket, textTicketTitle } from "@/lib/ticketDesk/rules";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type { BillingType } from "@/types/crm";
 
@@ -75,8 +77,18 @@ export interface InMemoryTicketStore extends TicketStore {
    * linked to, and whether it opened that Ticket (never split).
    */
   readonly inboundTexts: Array<
-    InboundTextClaim & { ticketId: string | null; messageId: string | null; opensTicket: boolean }
+    InboundTextClaim & {
+      ticketId: string | null;
+      messageId: string | null;
+      opensTicket: boolean;
+    }
   >;
+  /** Held conversations (admin-only), oldest first. */
+  readonly heldConversations: HeldConversation[];
+  /** Held texts (admin-only), oldest first. */
+  readonly heldTexts: HeldText[];
+  /** A held conversation's texts, oldest first. */
+  heldTextsFor(heldConversationId: string): HeldText[];
   /**
    * Make the next text intake (opening a Ticket, a keyword, an Unmatched
    * text, or a Relay reply's log row) fail after its claim is written, as
@@ -127,6 +139,24 @@ export interface InMemoryTicketStore extends TicketStore {
   removeContactPhone(phoneE164: string): void;
   /** Seed an existing Ticket; unspecified fields get sensible defaults. */
   seedTicket(ticket: Partial<DeskTicket> & { organizationId: string }): DeskTicket;
+  /**
+   * Seed a Text Ticket opened from a client's text, as Kyle's approval of a
+   * held text leaves it: the Ticket (Channel text, no author) and the
+   * text's inbound link as its opener, so replies text that number.
+   */
+  seedTextTicket(seed: {
+    organizationId: string;
+    fromNumber: string;
+    body: string;
+    /** When the text arrived; defaults to the test clock's default now. */
+    at?: string;
+    providerMessageId?: string;
+  }): DeskTicket;
+  /**
+   * Seed a Relay alert Twilio accepted, as if it was texted to Kyle's phone
+   * (by default about a Ticket, at the test clock's default now).
+   */
+  seedRelayAlert(alert: Partial<Omit<RelayAlert, "pending">> & { body: string }): RelayAlert;
   messagesFor(ticketId: string): DeskMessage[];
 }
 
@@ -154,6 +184,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const pendingAlerts = new Set<RelayAlert>();
   let alertSeq = 0;
   const unmatchedTexts: UnmatchedText[] = [];
+  const heldConversations: HeldConversation[] = [];
+  const heldTexts: HeldText[] = [];
+  // Stands in for held_conversations_number_seq: only the store assigns it.
+  let heldNumberSeq = 0;
+  let heldTextSeq = 0;
   const outboundTexts: InMemoryTicketStore["outboundTexts"] = [];
   const followUps: InMemoryTicketStore["followUps"] = new Map();
   let ticketSeq = 0;
@@ -349,6 +384,14 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     notionTasks,
     notionTaskCreates,
     unmatchedTexts,
+    heldConversations,
+    heldTexts,
+
+    heldTextsFor(heldConversationId) {
+      return heldTexts
+        .filter((entry) => entry.heldConversationId === heldConversationId)
+        .map((entry) => ({ ...entry }));
+    },
 
     addOrganization(organization) {
       organizations.set(organization.id, organization);
@@ -381,6 +424,43 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         },
         seed,
       );
+    },
+
+    seedTextTicket({ organizationId, fromNumber, body, at = "2026-12-02T15:00:00.000Z", providerMessageId }) {
+      const ticket = insertTicket({
+        organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title: textTicketTitle(body),
+        description: body,
+        createdAt: at,
+      });
+      inboundTexts.push({
+        providerMessageId: providerMessageId ?? `SMseed-${ticket.id}`,
+        fromNumber,
+        receivedAt: at,
+        ticketId: ticket.id,
+        messageId: null,
+        opensTicket: true,
+      });
+      return ticket;
+    },
+
+    seedRelayAlert(alert) {
+      alertSeq += 1;
+      const row: RelayAlert = {
+        ticketId: null,
+        messageId: null,
+        sentAt: "2026-12-02T15:00:00.000Z",
+        providerMessageId: `SMalert-seed-${alertSeq}`,
+        ...alert,
+      };
+      relayAlerts.push(row);
+      alertsById.set(`alert-${alertSeq}`, row);
+      return { ...row };
     },
 
     messagesFor(ticketId) {
@@ -482,29 +562,49 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return latest ? { ...latest } : null;
     },
 
-    async openTextTicket({ claim, organizationId, title, description, joinSince }) {
-      // One transaction, like desk_open_text_ticket: all or nothing.
+    async holdClientText({ claim, organizationId, body, joinSince }) {
+      // One transaction, like desk_hold_client_text: all or nothing.
       if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
         return { status: "duplicate" as const };
       }
       if (!numberSavedTo(claim.fromNumber, organizationId)) return { status: "rerouted" as const };
-      // The join decision, re-made under the client's intake lock.
+      // The decision, re-made under the client's intake lock: an active
+      // Ticket first, then a waiting held conversation, then a new one.
       const latest = latestTicketOf(organizationId);
       if (latest && latest.lastActivityAt >= joinSince) return { status: "join" as const, ticket: { ...latest } };
-      if (!claimInTransaction(claim, true)) return { status: "duplicate" as const };
-      const ticket = insertTicket({
-        organizationId,
-        createdBy: null,
-        type: "request",
-        channel: "text",
-        priority: "normal",
-        category: null,
-        title,
-        description,
-        createdAt: claim.receivedAt,
-      });
-      inboundTexts[inboundTexts.length - 1].ticketId = ticket.id;
-      return { status: "opened" as const, ticket: { ...ticket } };
+      if (!claimInTransaction(claim)) return { status: "duplicate" as const };
+      let conversation = heldConversations.find(
+        (entry) => entry.organizationId === organizationId && entry.state === "held",
+      );
+      const isNew = !conversation;
+      if (!conversation) {
+        heldNumberSeq += 1;
+        conversation = {
+          id: `held-${heldNumberSeq}`,
+          number: heldNumberSeq,
+          organizationId,
+          organizationName: organizationName(organizationId),
+          state: "held",
+          ticketId: null,
+          heldAt: claim.receivedAt,
+        };
+        heldConversations.push(conversation);
+      }
+      heldTextSeq += 1;
+      const heldText: HeldText = {
+        id: `held-text-${heldTextSeq}`,
+        heldConversationId: conversation.id,
+        fromNumber: claim.fromNumber,
+        body,
+        receivedAt: claim.receivedAt,
+      };
+      heldTexts.push(heldText);
+      return {
+        status: "held" as const,
+        conversation: { ...conversation },
+        isNew,
+        heldText: { ...heldText },
+      };
     },
 
     async recordTextKeyword({ claim, consent }) {
@@ -1329,4 +1429,33 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
     config: { adminEmails: [testAdminEmail], kylePersonalPhone: testKylePhone, ...config },
   };
   return { ...ports, desk: createTicketDesk(ports) };
+}
+
+/**
+ * A saved client's text, for tests that need it on a Text Ticket. A text
+ * that joins the client's Ticket active in the last 3 days goes through the
+ * desk. One that would open a Ticket is now held for Kyle (ADR-0003), so it
+ * is seeded as his approval leaves it: the Text Ticket, opened from this
+ * text, and its numbered Relay alert. Returns the Ticket.
+ */
+export async function textOnTicket(
+  world: ReturnType<typeof createTestDesk>,
+  input: { organizationId: string; from: string; body: string; providerMessageId: string },
+): Promise<DeskTicket> {
+  const latest = await world.store.findLatestTicket(input.organizationId);
+  if (latest && textJoinsTicket(latest, world.clock.now())) {
+    const result = await world.desk.receiveClientText({ ...input, mediaCount: 0 });
+    if (result.status !== "joined") throw new Error(`expected the text to join, got ${result.status}`);
+    return result.ticket;
+  }
+  const at = world.clock.now().toISOString();
+  const ticket = world.store.seedTextTicket({
+    organizationId: input.organizationId,
+    fromNumber: input.from,
+    body: input.body,
+    at,
+    providerMessageId: input.providerMessageId,
+  });
+  world.store.seedRelayAlert({ ticketId: ticket.id, body: formatRelayAlert(ticket, input.body), sentAt: at });
+  return ticket;
 }

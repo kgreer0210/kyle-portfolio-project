@@ -122,15 +122,50 @@ export interface InboundTextClaim {
 }
 
 /** Tickets, their messages and attachments, and who to tell about them. */
-/** `TicketStore.openTextTicket`'s outcome. */
-export type OpenTextTicketResult =
-  | { status: "opened"; ticket: DeskTicket }
+/** A held conversation's state (GLOSSARY.md, "Held text"). */
+export type HeldConversationState = "held" | "approved" | "answered" | "ignored";
+
+/**
+ * A client's held texts waiting together for Kyle's decision (ADR-0003).
+ * Admin-only: never shown to clients.
+ */
+export interface HeldConversation {
+  id: string;
+  /** Short number shown as `H7`. Assigned only by the database; never changes. */
+  number: number;
+  organizationId: string;
+  organizationName: string;
+  state: HeldConversationState;
+  /** The Ticket an approval opened. */
+  ticketId: string | null;
+  heldAt: string;
+}
+
+/** One held text: a client's text to the Business number in a held conversation. */
+export interface HeldText {
+  id: string;
+  heldConversationId: string;
+  fromNumber: string;
+  /** The text, with the media marker (`textBodyWithMedia`). */
+  body: string;
+  receivedAt: string;
+}
+
+/** `TicketStore.holdClientText`'s outcome. */
+export type HoldClientTextResult =
+  | {
+      status: "held";
+      conversation: HeldConversation;
+      /** Whether this text started the conversation. */
+      isNew: boolean;
+      heldText: HeldText;
+    }
   | { status: "duplicate" }
   /** The number is no longer saved to that client: nothing written; route again. */
   | { status: "rerouted" }
   /**
    * Re-checked under the client's intake lock, the client now has a Ticket
-   * active within the join window (another text opened or joined it since
+   * active within the join window (another text joined or opened it since
    * the caller's read): nothing written; join the text to `ticket`.
    */
   | { status: "join"; ticket: DeskTicket };
@@ -200,25 +235,23 @@ export interface TicketStore {
   /** The organization's Ticket with the most recent activity, any state. */
   findLatestTicket(organizationId: string): Promise<DeskTicket | null>;
   /**
-   * A client text opens a Text Ticket, in one transaction: claim its
-   * provider message ID, create the Ticket (no `createdBy`), and link the
-   * text to it as the Ticket's opener (never a `#new` split candidate).
-   * Under the number's lock it first checks the number is still saved to
-   * `organizationId`. Returns the created Ticket (no separate read), or
-   * `duplicate` (already claimed) or `rerouted` (the number was removed or
-   * moved to another client since the caller's lookup), writing nothing.
-   * The join decision is re-made under a per-client lock: if the client has
-   * a Ticket active since `joinSince` (the 3-day join rule), it writes
-   * nothing and returns `join` with that Ticket, so two texts arriving
-   * together (from one number or two of the client's) never both open one.
+   * A saved client's text that doesn't join a Ticket by the caller's read
+   * becomes a held text, in one transaction (`desk_hold_client_text`):
+   * claim its provider message ID, then add it to the client's waiting
+   * held conversation, or start one (its `H` number comes from the
+   * database). Under the number's lock it first checks the number is still
+   * saved to `organizationId` (`rerouted` otherwise), and under the
+   * client's intake lock it re-makes the decision: a Ticket active since
+   * `joinSince` means `join` (nothing written), then a conversation in
+   * state `held` is joined, else a new one starts. `duplicate` when the ID
+   * was already claimed. Opens no Ticket.
    */
-  openTextTicket(input: {
+  holdClientText(input: {
     claim: InboundTextClaim;
     organizationId: string;
-    title: string;
-    description: string;
+    body: string;
     joinSince: string;
-  }): Promise<OpenTextTicketResult>;
+  }): Promise<HoldClientTextResult>;
   /**
    * A carrier keyword, in one transaction: claim its provider message ID
    * and, unless `consent` is null (HELP), append its keyword row to the
@@ -691,14 +724,22 @@ export type RelayReplyRejection =
    * was never recorded): it may answer that alert, so it isn't routed by
    * an older one. A `#12` reply still works.
    */
-  | "unconfirmed_alert";
+  | "unconfirmed_alert"
+  /**
+   * `#ok`, `#H7 …`, or any reply to a held-text alert, until Kyle can
+   * settle held texts by text (spec #176, tickets 2–4): nothing is done.
+   */
+  | "held_not_supported";
 
 /** The Relay reply log's record of what happened to a reply. */
 export interface RelayReplyOutcome {
-  outcome: "relayed" | "split" | "ignored" | "rejected";
+  /** `approved` and `answered` settle a held conversation (ADR-0003). */
+  outcome: "relayed" | "split" | "ignored" | "approved" | "answered" | "rejected";
   reason: RelayReplyRejection | null;
   /** The Unmatched text it answered, if its alert was "[unknown]". */
   unmatchedTextId?: string | null;
+  /** The held conversation it answered, if its alert was a held-text alert. */
+  heldConversationId?: string | null;
   /** The Ticket it was routed to, when routing got that far. */
   ticketId: string | null;
   /** Kyle's message posted on the Ticket, if any. */
@@ -706,13 +747,16 @@ export interface RelayReplyOutcome {
 }
 
 /**
- * One Relay alert: a text to Kyle's personal phone about a Ticket event, or
- * an "[unknown]" alert about an Unmatched text (then `ticketId` is null).
+ * One Relay alert: a text to Kyle's personal phone about a Ticket event, an
+ * "[unknown]" alert about an Unmatched text, or a held-text alert (then
+ * `ticketId` is null). It is about exactly one of them.
  */
 export interface RelayAlert {
   ticketId: string | null;
   /** Set only on "[unknown]" alerts. */
   unmatchedTextId?: string;
+  /** Set only on held-text alerts (`[held H7 Acme] …`). */
+  heldConversationId?: string;
   /** The client message it was about; null for a new Ticket. */
   messageId: string | null;
   body: string;

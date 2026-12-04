@@ -21,6 +21,7 @@ import type {
   TextContact,
   ClientTextConfirmation,
   FollowUpTriage,
+  HeldConversation,
   NotionTaskCreateClaim,
   RelayAlert,
   TicketFollowUp,
@@ -32,6 +33,7 @@ import type {
 import {
   carrierKeyword,
   type CarrierKeyword,
+  formatHeldAlert,
   formatRelayAlert,
   formatUnmatchedAlert,
   isIgnoreReply,
@@ -237,7 +239,12 @@ export interface ClientTextInput {
 }
 
 export type ClientTextResult =
-  | { status: "opened"; ticket: DeskTicket; followUp: () => Promise<void> }
+  /**
+   * A Held text (ADR-0003): it would have opened a new Ticket, so it waits
+   * for Kyle. Nothing is sent to the client; Kyle gets a held-text alert.
+   * `isNew` when it started the conversation.
+   */
+  | { status: "held"; conversation: HeldConversation; isNew: boolean }
   | { status: "joined"; ticket: DeskTicket; messageId: string }
   | { status: "duplicate" }
   /** A number not saved to any client: an Unmatched text, not a Ticket. */
@@ -287,6 +294,8 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
   already_assigned: "Not ignored: that text was already assigned to a client.",
   unconfirmed_alert:
     "Not sent: your latest alert may not have gone through, so this reply could answer the wrong ticket. Start it with the ticket number, like #12.",
+  held_not_supported:
+    "Not sent: held texts can't be settled by text yet, so nothing went to the client and no ticket was made.",
 };
 
 /**
@@ -1204,42 +1213,49 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * A saved client's text opens a Text Ticket. The claim, the Ticket and the
-   * text's link to it commit together (`openTextTicket`), which returns the
-   * Ticket itself, so an interrupted request leaves nothing (the retry opens
-   * it) or a Ticket whose replies can be texted back; a retry after that
-   * finds the claim. `rerouted` as for `joinClientText`. The join decision
-   * that led here was made from an earlier read; the store makes it again
-   * under the client's intake lock, so when another text (from this number
-   * or another of the client's) opened or joined a Ticket in between, this
-   * text joins that Ticket instead of opening a second one.
+   * A saved client's text that would open a new Ticket becomes a Held text
+   * (ADR-0003). The claim and the held text commit together
+   * (`holdClientText`), so an interrupted request leaves nothing (the retry
+   * holds it) and a retry after the commit finds the claim and alerts
+   * nothing twice. The join decision that led here was made from an
+   * earlier read; the store makes it again under the client's intake lock,
+   * so when another text joined or opened a Ticket in between, this text
+   * joins that Ticket. Otherwise it joins the client's waiting held
+   * conversation or starts one. Nothing is sent to the client and no
+   * triage or Notion task runs: Kyle gets a held-text alert and decides.
+   * `rerouted` as for `joinClientText`.
    */
-  async function openTextTicket(
+  async function holdClientText(
     input: ClientTextInput,
     contact: TextContact,
     receivedAt: string,
   ): Promise<ClientTextResult | "rerouted"> {
-    const opened = await store.openTextTicket({
+    const held = await store.holdClientText({
       claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt },
       organizationId: contact.organizationId,
-      // Clients describe what they need; triage (and Kyle) set the rest.
-      title: textTicketTitle(input.body),
-      description: textBodyWithMedia(input.body, input.mediaCount),
+      body: textBodyWithMedia(input.body, input.mediaCount),
       joinSince: new Date(clock.now().getTime() - TEXT_JOIN_WINDOW_MS).toISOString(),
     });
-    if (opened.status === "rerouted") return "rerouted";
-    if (opened.status === "duplicate") return { status: "duplicate" };
-    if (opened.status === "join") return joinClientText(input, contact, opened.ticket, receivedAt);
-    const { ticket } = opened;
+    if (held.status === "rerouted") return "rerouted";
+    if (held.status === "duplicate") return { status: "duplicate" };
+    if (held.status === "join") return joinClientText(input, contact, held.ticket, receivedAt);
 
-    await sendText({ to: contact.phoneE164, body: TEXT_ACKNOWLEDGEMENT });
+    await relayHeldToKyle(held.conversation, held.heldText.body);
+    return { status: "held", conversation: held.conversation, isNew: held.isNew };
+  }
 
-    return {
-      status: "opened",
-      ticket,
-      followUp: () =>
-        announceNewTicket(ticket, contact.billingType, []),
-    };
+  /** Text Kyle a held-text Relay alert (`[held H7 Acme] …`) and log it. Never throws. */
+  async function relayHeldToKyle(conversation: HeldConversation, text: string) {
+    if (!config.kylePersonalPhone) {
+      console.warn("[ticket-desk] KYLE_PERSONAL_PHONE unset; no Relay alert for a held text");
+      return;
+    }
+    await sendRelayAlert({
+      ticketId: null,
+      heldConversationId: conversation.id,
+      messageId: null,
+      body: formatHeldAlert(conversation, text),
+    });
   }
 
   type RoutedReply =
@@ -1248,6 +1264,7 @@ export function createTicketDesk(ports: DeskPorts) {
         reason: RelayReplyRejection;
         ticketId: string | null;
         unmatchedTextId?: string;
+        heldConversationId?: string;
         /** Its log row is already written (an IGNORE's transaction). */
         logged?: boolean;
       }
@@ -1372,6 +1389,12 @@ export function createTicketDesk(ports: DeskPorts) {
     const route = parseRelayReply(text);
     const since = new Date(clock.now().getTime() - RELAY_REPLY_WINDOW_MS).toISOString();
 
+    // Settling a held conversation by text (#ok, #H7) isn't built yet:
+    // reject rather than guess (spec #176, tickets 2–4).
+    if (route.kind === "approve" || route.kind === "held") {
+      return { status: "rejected", reason: "held_not_supported", ticketId: null };
+    }
+
     let ticket: DeskTicket | null;
     if (route.kind === "number") {
       ticket = await store.findTicketByNumber(route.number);
@@ -1387,6 +1410,16 @@ export function createTicketDesk(ports: DeskPorts) {
       }
       const alert = await store.findLatestRelayAlert({ since });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
+      if (alert.heldConversationId) {
+        // A held text has no Ticket: nothing to split, and replies can't
+        // settle it by text yet.
+        return {
+          status: "rejected",
+          reason: route.kind === "new" ? "nothing_to_split" : "held_not_supported",
+          ticketId: null,
+          heldConversationId: alert.heldConversationId,
+        };
+      }
       let ticketId = alert.ticketId;
       if (ticketId === null) {
         const unmatched = alert.unmatchedTextId
@@ -1452,8 +1485,9 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Route a client's (non-keyword) text by its sender: a saved number joins
-   * or opens a Ticket; any other becomes an Unmatched text. Each write
+   * Route a client's (non-keyword) text by its sender: a saved number's
+   * text joins a Ticket or is held for Kyle; any other becomes an Unmatched
+   * text. Each write
    * re-checks the number's owner under its lock, so if an admin saves,
    * removes or moves the number between the lookup and the write, nothing
    * is written and the text is routed again from a fresh lookup (to the
@@ -1474,7 +1508,7 @@ export function createTicketDesk(ports: DeskPorts) {
       const routed =
         latest && textJoinsTicket(latest, clock.now())
           ? await joinClientText(input, contact, latest, receivedAt)
-          : await openTextTicket(input, contact, receivedAt);
+          : await holdClientText(input, contact, receivedAt);
       if (routed !== "rerouted") return routed;
     }
     throw new Error("Client text: sender's number changed while routing");
@@ -1576,8 +1610,9 @@ export function createTicketDesk(ports: DeskPorts) {
     /**
      * A text from a saved client number to the Business number. It joins the
      * client's latest Ticket if that changed in the last 3 days (reopening it
-     * if needed); otherwise it opens a Text Ticket and the client gets one
-     * acknowledgement. A number not saved to any client becomes an
+     * if needed); otherwise it is a Held text (ADR-0003): nothing goes to
+     * the client and Kyle gets a held-text alert. A number not saved to any
+     * client becomes an
      * Unmatched text and Kyle gets an "[unknown]" Relay alert.
      */
     async receiveClientText(input: ClientTextInput): Promise<ClientTextResult> {
@@ -1646,6 +1681,7 @@ export function createTicketDesk(ports: DeskPorts) {
             ticketId: routed.ticketId,
             messageId: null,
             ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
+            ...(routed.heldConversationId ? { heldConversationId: routed.heldConversationId } : {}),
           }));
         if (!recorded) return { status: "duplicate" };
         console.warn(`[ticket-desk] Relay reply rejected: ${routed.reason}`);

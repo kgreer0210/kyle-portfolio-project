@@ -208,10 +208,11 @@ describe("ticket desk: Unmatched texts", () => {
     const result = await world.desk.receiveClientText(input);
     const retry = await world.desk.receiveClientText(input);
 
-    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-1", channel: "text" } });
+    // Routed as the client's text instead: held for Kyle (ADR-0003).
+    expect(result).toMatchObject({ status: "held", conversation: { organizationId: "org-1" } });
     expect(retry).toEqual({ status: "duplicate" });
     expect(world.store.unmatchedTexts).toEqual([]);
-    expect(world.store.tickets.size).toBe(1);
+    expect(world.store.heldTexts).toHaveLength(1);
   });
 
   it("folds the number's other pending texts into the same Ticket", async () => {

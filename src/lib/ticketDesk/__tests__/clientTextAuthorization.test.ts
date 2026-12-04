@@ -23,14 +23,10 @@ function setup() {
 }
 
 async function textTicket(world: ReturnType<typeof setup>) {
-  const opened = await world.desk.receiveClientText({
-    from: janePhone,
-    body: "The form is broken",
-    providerMessageId: "SMopen",
-    mediaCount: 0,
-  });
-  if (opened.status !== "opened") throw new Error(opened.status);
-  await opened.followUp();
+  // As Kyle's approval of a held text leaves it.
+  const opened = {
+    ticket: world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The form is broken" }),
+  };
   world.sms.sent.length = 0;
   world.ownerAtSend.length = 0;
   return opened.ticket;

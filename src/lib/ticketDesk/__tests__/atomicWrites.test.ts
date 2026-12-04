@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TEXT_ACKNOWLEDGEMENT } from "@/lib/ticketDesk/desk";
 import { createTestDesk, testAdminEmail, testKylePhone, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
@@ -28,26 +27,26 @@ afterEach(() => {
 });
 
 describe("ticket desk: an interrupted text intake leaves nothing for the replay to skip", () => {
-  it("opens the Text Ticket on the replay, linked so replies are texted back", async () => {
+  it("holds the text on the replay, and alerts Kyle once", async () => {
     const world = setup();
     world.store.interruptNextIntake = true;
 
     await expect(world.desk.receiveClientText(text("The form is broken", "SMopen"))).rejects.toThrow();
     expect(world.store.inboundTexts).toEqual([]);
-    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.heldTexts).toEqual([]);
     expect(world.sms.sent).toEqual([]);
 
     const replay = await world.desk.receiveClientText(text("The form is broken", "SMopen"));
-    if (replay.status !== "opened") throw new Error(`expected a new Ticket, got ${replay.status}`);
-    expect(world.store.tickets.size).toBe(1);
-    expect(world.sms.sent).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
-    expect(await world.store.findTextNumberForTicket(replay.ticket.id)).toBe(janePhone);
+    expect(replay).toMatchObject({ status: "held", isNew: true });
+    expect(world.store.heldTexts).toHaveLength(1);
+    expect(world.sms.sent.map((message) => message.to)).toEqual([testKylePhone]);
 
-    // A second delivery after the commit is a duplicate, and opens nothing.
+    // A second delivery after the commit is a duplicate, and holds nothing.
     expect(await world.desk.receiveClientText(text("The form is broken", "SMopen"))).toEqual({
       status: "duplicate",
     });
-    expect(world.store.tickets.size).toBe(1);
+    expect(world.store.heldTexts).toHaveLength(1);
+    expect(world.store.tickets.size).toBe(0);
   });
 
   it("records a STOP on the replay", async () => {
@@ -90,8 +89,7 @@ describe("ticket desk: an interrupted text intake leaves nothing for the replay 
 describe("ticket desk: a failed text recipient lookup falls back to email", () => {
   it("emails Kyle's reply and the Done notice when the text authorization throws", async () => {
     const world = setup();
-    const opened = await world.desk.receiveClientText(text("The form is broken", "SMopen"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The form is broken" }) };
     world.sms.sent.length = 0;
     world.store.authorizeClientText = async () => {
       throw new Error("database went away");

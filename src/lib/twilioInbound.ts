@@ -77,7 +77,5 @@ export async function handleInboundSms(
     mediaCount: Number.isFinite(mediaCount) ? Math.min(Math.max(mediaCount, 0), MAX_MEDIA) : 0,
   });
 
-  if (result.status === "opened") deps.runAfter(result.followUp);
-
   return { status: 200, outcome: result.status };
 }

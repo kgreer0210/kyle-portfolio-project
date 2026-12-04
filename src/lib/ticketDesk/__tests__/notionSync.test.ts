@@ -456,31 +456,14 @@ describe("ticket desk: Notion tasks for Text Tickets", () => {
     return { from: janePhone, body, providerMessageId: `SMnotion${sid}`, mediaCount: 0 };
   }
 
-  it("creates one To do task for a Ticket opened by text", async () => {
-    const { desk, store, notion } = textSetup();
-
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
-    await opened.followUp();
-
-    expect([...notion.tasks.values()]).toEqual([
-      {
-        ticketId: opened.ticket.id,
-        title: "The contact form is broken again",
-        status: "To do",
-        clientPageId: "notion-client-acme",
-        triageSummary: "Client needs the contact form fixed.",
-      },
-    ]);
-    expect(store.notionTasks.get(opened.ticket.id)?.status).toBe("To do");
-  });
-
   it("sets the task back to To do when a client text reopens a Done Ticket", async () => {
     const { desk, store, notion } = textSetup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
-    await opened.followUp();
-    const taskId = notion.taskFor(opened.ticket.id)!.taskId;
+    // An approved Text Ticket with its Notion task (ADR-0003).
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
+    const created = await notion.createTask({ ticket: opened.ticket, triageSummary: null, clientPageId: null });
+    if (!created) throw new Error("expected a Notion task");
+    await store.saveTicketNotionTask({ ticketId: opened.ticket.id, organizationId: "org-1", taskId: created.taskId });
+    const taskId = created.taskId;
     notion.setStatusInNotion(taskId, "Done");
     await desk.syncNotionTasks();
     expect(store.tickets.get(opened.ticket.id)?.status).toBe("done");

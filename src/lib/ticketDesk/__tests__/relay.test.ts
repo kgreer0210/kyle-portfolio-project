@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { relayRejectionNotices } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testAdminEmail, testKylePhone, triageResult, created } from "@/lib/ticketDesk/testing";
+import {
+  createTestDesk,
+  created,
+  testAdminEmail,
+  testKylePhone,
+  textOnTicket,
+  triageResult,
+} from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const janePhone = "+14785550101";
@@ -60,18 +67,11 @@ describe("ticket desk: Relay alerts", () => {
     expect(mailer.sent).toEqual([]);
   });
 
-  it("alerts on a new Text Ticket and each client message after it, with flags in the first alert only", async () => {
-    const { desk, store, sms, triage } = setup();
-    triage.next = { triage: triageResult({ missing_info: ["Which page?"] }), hasScope: false };
-
-    const opened = await desk.receiveClientText({
-      from: janePhone,
-      body: "can you swap the hero image?",
-      providerMessageId: "SMin1",
-      mediaCount: 0,
-    });
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
-    await opened.followUp();
+  it("alerts on each client message on a Text Ticket, with no flags", async () => {
+    const { desk, store, sms } = setup();
+    const opened = {
+      ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "can you swap the hero image?" }),
+    };
     const n = opened.ticket.number;
 
     const joined = await desk.receiveClientText({
@@ -95,13 +95,11 @@ describe("ticket desk: Relay alerts", () => {
     });
 
     expect(alertsToKyle(sms)).toEqual([
-      `[#${n} Acme] can you swap the hero image?\n⚠ missing info`,
       `[#${n} Acme] the one on the home page`,
       `[#${n} Acme] Replying from email too`,
       `[#${n} Acme] And from the portal`,
     ]);
     expect(store.relayAlerts.map((alert) => alert.messageId)).toEqual([
-      null,
       joined.messageId,
       expect.any(String),
       expect.any(String),
@@ -164,16 +162,9 @@ function thread(world: ReturnType<typeof setup>, ticketId: string) {
 }
 
 
-async function textTicket(world: ReturnType<typeof setup>, body: string, sid: string) {
-  const result = await world.desk.receiveClientText({
-    from: janePhone,
-    body,
-    providerMessageId: sid,
-    mediaCount: 0,
-  });
-  if (result.status !== "opened" && result.status !== "joined") throw new Error(result.status);
-  if (result.status === "opened") await result.followUp();
-  return result.ticket;
+/** Jane texts the Business number: it joins a recent Ticket, or is on one Kyle approved. */
+function textTicket(world: ReturnType<typeof setup>, body: string, sid: string) {
+  return textOnTicket(world, { organizationId: "org-1", from: janePhone, body, providerMessageId: sid });
 }
 
 async function portalTicket(world: ReturnType<typeof setup>, title: string) {
@@ -405,7 +396,7 @@ describe("ticket desk: Kyle's Relay replies", () => {
     expect(plain).toEqual({ status: "rejected", reason: "no_recent_alert" });
     expect(numbered).toEqual({ status: "rejected", reason: "no_recent_alert" });
     expect(thread(world, ticket.id)).toEqual([]);
-    expect(world.sms.sent.filter((m) => m.to === janePhone)).toHaveLength(1); // the acknowledgement
+    expect(world.sms.sent.filter((m) => m.to === janePhone)).toEqual([]);
     expect(world.store.relayReplies).toEqual([
       expect.objectContaining({ outcome: "rejected", reason: "no_recent_alert", ticketId: null }),
       expect.objectContaining({ outcome: "rejected", reason: "no_recent_alert", ticketId: ticket.id }),
@@ -533,7 +524,7 @@ describe("ticket desk: alerts follow the incoming message", () => {
       occurredAt: world.clock.now().toISOString(),
     });
 
-    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    const ticket = await portalTicket(world, "can you swap the hero image?");
     await world.desk.receiveClientText({
       from: "+14785550199",
       body: "who is this?",
@@ -569,7 +560,7 @@ describe("ticket desk: only delivered alerts can be answered", () => {
   it("logs an alert the gateway didn't send, but a reply to it is rejected", async () => {
     const world = setup();
     world.sms.disabled = true;
-    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    const ticket = await portalTicket(world, "can you swap the hero image?");
     world.sms.disabled = false;
 
     expect(world.store.relayAlerts).toEqual([

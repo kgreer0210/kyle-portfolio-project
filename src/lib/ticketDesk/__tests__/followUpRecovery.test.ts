@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WELCOME_TEXT } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testKylePhone, triageResult } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testKylePhone, textOnTicket, triageResult } from "@/lib/ticketDesk/testing";
 
 const janePhone = "+14785550101";
 const strangerPhone = "+14785550999";
@@ -15,10 +15,9 @@ function setup() {
 
 type World = ReturnType<typeof setup>;
 
-async function clientText(world: World, body: string, sid: string, from = janePhone) {
-  const result = await world.desk.receiveClientText({ from, body, providerMessageId: sid, mediaCount: 0 });
-  if (result.status === "opened") await result.followUp();
-  return result;
+/** A client text that joins a recent Ticket, or is on one Kyle approved. */
+function clientText(world: World, body: string, sid: string, from = janePhone) {
+  return textOnTicket(world, { organizationId: "org-1", from, body, providerMessageId: sid });
 }
 
 /** A Text Ticket, then a second text that joins it (the one `#new` splits off). */
@@ -74,8 +73,8 @@ describe("ticket desk: a `#new` whose request fails after the commit", () => {
     expect(again).toEqual({ status: "duplicate" });
     expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(1);
     expect(splitAlerts(world)).toHaveLength(1);
-    expect(world.notion.tasks.size).toBe(2);
-    expect(world.triage.requests).toHaveLength(2);
+    expect(world.notion.tasks.size).toBe(1);
+    expect(world.triage.requests).toHaveLength(1);
   });
 
   it("resumes only what is left after the request died mid-follow-up, once its claim expires", async () => {
@@ -109,7 +108,12 @@ describe("ticket desk: a `#new` whose request fails after the commit", () => {
 describe("ticket desk: an Unmatched assignment whose request fails after the commit", () => {
   it("is finished by assigning again: triage, the Notion task and the welcome text, each once", async () => {
     const world = setup();
-    const recorded = await clientText(world, "hi, this is Bob, the site is down", "SMbob", strangerPhone);
+    const recorded = await world.desk.receiveClientText({
+      from: strangerPhone,
+      body: "hi, this is Bob, the site is down",
+      providerMessageId: "SMbob",
+      mediaCount: 0,
+    });
     if (recorded.status !== "unmatched") throw new Error(recorded.status);
     vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -218,7 +222,7 @@ describe("ticket desk: follow-up steps that fail are retried, never marked done"
     expect(world.notion.taskFor(first.ticket.id)?.triageSummary).toBe("Domain renewal next week.");
     expect(world.store.followUps.get(first.ticket.id)?.done).toBe(true);
     expect(splitAlerts(world)).toHaveLength(1);
-    expect(world.triage.requests).toHaveLength(2);
+    expect(world.triage.requests).toHaveLength(1);
   });
 
   it("gives a resumed split alert the saved triage flags", async () => {
@@ -237,7 +241,7 @@ describe("ticket desk: follow-up steps that fail are retried, never marked done"
     expect(splitAlerts(world)).toHaveLength(1);
     expect(splitAlerts(world)[0].body).toContain("⚠ urgent");
     expect(world.notion.taskFor(first.ticket.id)?.triageSummary).toBe("saved summary");
-    expect(world.triage.requests).toHaveLength(1);
+    expect(world.triage.requests).toHaveLength(0);
   });
 });
 

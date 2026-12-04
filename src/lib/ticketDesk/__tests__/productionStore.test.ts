@@ -39,61 +39,96 @@ const claim = {
   receivedAt: "2026-12-02T15:00:00.000Z",
 };
 
-describe("Supabase ticket store: openTextTicket", () => {
-  it("returns the Ticket the RPC created, with no separate read", async () => {
+const heldConversationRow = {
+  id: "33333333-3333-4333-8333-333333333333",
+  number: 7,
+  organization_id: ticketRow.organization_id,
+  state: "held",
+  ticket_id: null,
+  held_at: "2026-12-02T15:00:00+00:00",
+  organizations: { name: "Acme" },
+};
+
+const heldTextRow = {
+  id: "44444444-4444-4444-8444-444444444444",
+  held_conversation_id: heldConversationRow.id,
+  from_number: claim.fromNumber,
+  body: "Synthetic thanks",
+  received_at: "2026-12-02T15:00:00+00:00",
+};
+
+describe("Supabase ticket store: holdClientText", () => {
+  const input = {
+    claim,
+    organizationId: ticketRow.organization_id,
+    body: "Synthetic thanks",
+    joinSince: "2026-11-29T15:00:00.000Z",
+  };
+
+  it("returns the held conversation and text the RPC wrote, with no separate read", async () => {
     const { store, rpc, from } = storeWith({
-      data: [{ out_status: "opened", out_ticket: ticketRow }],
+      data: [
+        {
+          out_status: "held",
+          out_ticket: null,
+          out_conversation: heldConversationRow,
+          out_is_new: true,
+          out_held_text: heldTextRow,
+        },
+      ],
       error: null,
     });
 
-    const result = await store.openTextTicket({
-      claim,
-      organizationId: ticketRow.organization_id,
-      title: "Synthetic title",
-      description: "Synthetic description",
-      joinSince: "2026-11-29T15:00:00.000Z",
-    });
+    const result = await store.holdClientText(input);
 
     expect(result).toEqual({
-      status: "opened",
-      ticket: expect.objectContaining({
-        id: ticketRow.id,
-        number: 42,
+      status: "held",
+      isNew: true,
+      conversation: {
+        id: heldConversationRow.id,
+        number: 7,
+        organizationId: ticketRow.organization_id,
         organizationName: "Acme",
-        channel: "text",
-        revision: ticketRow.updated_at,
-      }),
+        state: "held",
+        ticketId: null,
+        heldAt: heldConversationRow.held_at,
+      },
+      heldText: {
+        id: heldTextRow.id,
+        heldConversationId: heldConversationRow.id,
+        fromNumber: claim.fromNumber,
+        body: "Synthetic thanks",
+        receivedAt: heldTextRow.received_at,
+      },
     });
-    expect(rpc).toHaveBeenCalledWith(
-      "desk_open_text_ticket",
-      expect.objectContaining({ p_join_since: "2026-11-29T15:00:00.000Z" }),
-    );
+    expect(rpc).toHaveBeenCalledWith("desk_hold_client_text", {
+      p_provider_message_id: claim.providerMessageId,
+      p_from_number: claim.fromNumber,
+      p_received_at: claim.receivedAt,
+      p_organization_id: ticketRow.organization_id,
+      p_body: "Synthetic thanks",
+      p_join_since: "2026-11-29T15:00:00.000Z",
+    });
     expect(from).not.toHaveBeenCalled();
   });
 
   it.each(["duplicate", "rerouted"] as const)("maps %s", async (status) => {
-    const { store } = storeWith({ data: [{ out_status: status, out_ticket: null }], error: null });
-    const result = await store.openTextTicket({
-      claim,
-      organizationId: ticketRow.organization_id,
-      title: "t",
-      description: "d",
-      joinSince: "2026-11-29T15:00:00.000Z",
-    });
-    expect(result).toEqual({ status });
+    const { store } = storeWith({ data: [{ out_status: status }], error: null });
+    expect(await store.holdClientText(input)).toEqual({ status });
   });
 
   it("maps join to the Ticket the re-check found, with no separate read", async () => {
     const { store, from } = storeWith({ data: [{ out_status: "join", out_ticket: ticketRow }], error: null });
-    const result = await store.openTextTicket({
-      claim,
-      organizationId: ticketRow.organization_id,
-      title: "t",
-      description: "d",
-      joinSince: "2026-11-29T15:00:00.000Z",
+    expect(await store.holdClientText(input)).toEqual({
+      status: "join",
+      ticket: expect.objectContaining({ id: ticketRow.id, number: 42 }),
     });
-    expect(result).toEqual({ status: "join", ticket: expect.objectContaining({ id: ticketRow.id, number: 42 }) });
     expect(from).not.toHaveBeenCalled();
+  });
+
+  it("throws on an unexpected answer, without its content", async () => {
+    const { store } = storeWith({ data: [{ out_status: "held", out_conversation: null }], error: null });
+    await expect(store.holdClientText(input)).rejects.toThrow();
   });
 });
 

@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { TEXT_ACKNOWLEDGEMENT } from "@/lib/ticketDesk/desk";
 import { createTestDesk, testAdminEmail, testKylePhone } from "@/lib/ticketDesk/testing";
 
 const janePhone = "+14785550101";
@@ -33,30 +32,9 @@ function text(body: string, overrides: { from?: string; providerMessageId?: stri
 }
 
 describe("ticket desk: client text to the Business number", () => {
-  it("opens a Text Ticket from a first text and sends one acknowledgement", async () => {
-    const { desk, store, sms, clock } = setup();
-
-    const result = await desk.receiveClientText(text("The contact form is broken again"));
-
-    expect(result.status).toBe("opened");
-    const tickets = [...store.tickets.values()];
-    expect(tickets).toHaveLength(1);
-    expect(tickets[0]).toMatchObject({
-      organizationId: "org-1",
-      channel: "text",
-      status: "open",
-      createdBy: null,
-      title: "The contact form is broken again",
-      description: "The contact form is broken again",
-      lastActivityAt: clock.now().toISOString(),
-    });
-    expect(sms.sent).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
-  });
-
   it("joins a follow-up within 3 days to the Ticket, with no acknowledgement", async () => {
     const { desk, store, sms, clock, mailer } = setup();
-    const first = await desk.receiveClientText(text("The contact form is broken again"));
-    if (first.status !== "opened") throw new Error("expected a new Ticket");
+    const first = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
 
     clock.set("2026-12-04T14:00:00.000Z"); // 47 hours later
     const result = await desk.receiveClientText(text("Also the footer link is wrong"));
@@ -73,8 +51,8 @@ describe("ticket desk: client text to the Business number", () => {
       }),
     ]);
     expect(store.tickets.get(first.ticket.id)?.lastActivityAt).toBe("2026-12-04T14:00:00.000Z");
-    // One acknowledgement to the client; Kyle's phone hears about the new message.
-    expect(sms.sent.filter((message) => message.to === janePhone)).toHaveLength(1);
+    // No acknowledgement to the client; Kyle's phone hears about the new message.
+    expect(sms.sent.filter((message) => message.to === janePhone)).toHaveLength(0);
     expect(sms.sent.at(-1)).toEqual({
       to: testKylePhone,
       body: `[#${first.ticket.number} Acme] Also the footer link is wrong`,
@@ -100,23 +78,6 @@ describe("ticket desk: client text to the Business number", () => {
     });
   });
 
-  it("opens a new Ticket when the latest one has been quiet for over 3 days", async () => {
-    const { desk, store, sms } = setup();
-    const old = store.seedTicket({
-      organizationId: "org-1",
-      channel: "text",
-      status: "open",
-      lastActivityAt: "2026-11-29T14:59:00.000Z", // 3 days and a minute ago
-    });
-
-    const result = await desk.receiveClientText(text("New thing: update the hours"));
-
-    expect(result.status).toBe("opened");
-    expect(store.tickets.size).toBe(2);
-    expect(store.messagesFor(old.id)).toEqual([]);
-    expect(sms.sent).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
-  });
-
   it("reopens a Done Ticket when the client texts within 3 days", async () => {
     const { desk, store, sms } = setup();
     const done = store.seedTicket({
@@ -136,27 +97,14 @@ describe("ticket desk: client text to the Business number", () => {
     expect(sms.sent.map((message) => message.to)).toEqual([testKylePhone]);
   });
 
-  it("ignores a retried webhook with the same provider message ID", async () => {
-    const { desk, store, sms } = setup();
-    const first = text("The contact form is broken again", { providerMessageId: "SMdup" });
-
-    await desk.receiveClientText(first);
-    const retry = await desk.receiveClientText(first);
-
-    expect(retry.status).toBe("duplicate");
-    expect(store.tickets.size).toBe(1);
-    expect(sms.sent).toHaveLength(1);
-  });
-
   it("ignores a retried follow-up so it joins only once", async () => {
     const { desk, store } = setup();
-    const opened = await desk.receiveClientText(text("Form broken"));
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "Form broken" }) };
     const followUp = text("Also the footer", { providerMessageId: "SMdup2" });
 
     await desk.receiveClientText(followUp);
     expect(await desk.receiveClientText(followUp)).toEqual({ status: "duplicate" });
 
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
     expect(store.messagesFor(opened.ticket.id)).toHaveLength(1);
   });
 
@@ -185,44 +133,12 @@ describe("ticket desk: client text to the Business number", () => {
     expect(sms.sent.filter((message) => message.to === "+14785550999")).toEqual([]);
   });
 
-  it("triages a Text Ticket and alerts Kyle, as for a Portal Ticket", async () => {
-    const { desk, store, sms, triage } = setup();
-
-    const result = await desk.receiveClientText(text("The contact form is broken again"));
-    if (result.status !== "opened") throw new Error("expected a new Ticket");
-    await result.followUp();
-
-    expect(triage.requests).toEqual([
-      expect.objectContaining({ billingType: "monthly_plan", attachmentNames: [] }),
-    ]);
-    expect(store.tickets.get(result.ticket.id)).toMatchObject({
-      priority: "high",
-      category: "website",
-    });
-    expect(sms.sent.at(-1)).toEqual({
-      to: testKylePhone,
-      body: `[#${result.ticket.number} Acme] The contact form is broken again`,
-    });
-  });
-
-  it("notes an image texted with the message", async () => {
-    const { desk, store } = setup();
-
-    const result = await desk.receiveClientText({ ...text(""), mediaCount: 1 });
-
-    if (result.status !== "opened") throw new Error("expected a new Ticket");
-    expect(store.tickets.get(result.ticket.id)).toMatchObject({
-      title: "Text message",
-      description: "[image received]",
-    });
-  });
 });
 
 describe("ticket desk: Kyle replies to a Text Ticket", () => {
   it("sends Kyle's public reply to the client as a text, not an email", async () => {
-    const { desk, sms, mailer } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const { desk, store, sms, mailer } = setup();
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     sms.sent.length = 0;
 
     const result = await desk.recordKyleReply({
@@ -241,8 +157,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
   it("texts the number that most recently wrote about the Ticket", async () => {
     const { desk, store, sms } = setup();
     store.addContactPhone({ organizationId: "org-1", contactName: "Bob", phoneE164: "+14785550102" });
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     await desk.receiveClientText(text("Jane asked me to follow up", { from: "+14785550102" }));
     sms.sent.length = 0;
 
@@ -258,9 +173,8 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
   });
 
   it("never texts internal notes", async () => {
-    const { desk, sms } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const { desk, store, sms } = setup();
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     sms.sent.length = 0;
 
     await desk.recordKyleReply({
@@ -276,8 +190,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
 
   it("keeps the reply when the text fails to send", async () => {
     const { desk, sms, store } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     sms.failing = true;
 
     const result = await desk.recordKyleReply({
@@ -294,8 +207,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
 
   it("emails instead when the number that texted is no longer saved to the client", async () => {
     const { desk, store, sms, mailer } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     // Jane leaves Acme; Kyle removes her number in Client setup.
     store.contactPhones.splice(store.contactPhones.findIndex((p) => p.phoneE164 === janePhone), 1);
     sms.sent.length = 0;
@@ -317,8 +229,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
   it("never texts a number that is now saved to another client", async () => {
     const { desk, store, sms, mailer } = setup();
     store.addOrganization({ id: "org-2", name: "Globex", memberEmails: ["ops@globex.com"] });
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     // The number now belongs to a Globex contact.
     const saved = store.contactPhones.find((p) => p.phoneE164 === janePhone);
     if (!saved) throw new Error("expected Jane's number");
@@ -341,8 +252,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
 
   it("emails instead when texting is turned off for the number", async () => {
     const { desk, store, sms, mailer } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     const saved = store.contactPhones.find((p) => p.phoneE164 === janePhone);
     if (!saved) throw new Error("expected Jane's number");
     saved.textingEnabled = false;
@@ -402,8 +312,7 @@ describe("ticket desk: a number removed or moved while its text is routed", () =
 
   it("a joining text whose number was removed becomes an Unmatched text, not Acme's message", async () => {
     const world = withGlobex();
-    const first = await world.desk.receiveClientText(text("The contact form is broken again"));
-    if (first.status !== "opened") throw new Error("expected a new Ticket");
+    const first = { ticket: world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     afterLookup(world, () => world.store.removeContactPhone(janePhone));
 
     const result = await world.desk.receiveClientText(text("Synthetic private follow-up"));
@@ -417,8 +326,7 @@ describe("ticket desk: a number removed or moved while its text is routed", () =
 
   it("a joining text whose number moved to another client goes to that client", async () => {
     const world = withGlobex();
-    const first = await world.desk.receiveClientText(text("The contact form is broken again"));
-    if (first.status !== "opened") throw new Error("expected a new Ticket");
+    const first = { ticket: world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     afterLookup(world, () => {
       world.store.removeContactPhone(janePhone);
       world.store.addContactPhone({ organizationId: "org-2", contactName: "Jane", phoneE164: janePhone });
@@ -426,23 +334,9 @@ describe("ticket desk: a number removed or moved while its text is routed", () =
 
     const result = await world.desk.receiveClientText(text("Synthetic private follow-up"));
 
-    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-2" } });
+    expect(result).toMatchObject({ status: "held", conversation: { organizationId: "org-2" } });
     expect(world.store.messagesFor(first.ticket.id)).toEqual([]);
     expect(world.store.unmatchedTexts).toEqual([]);
-  });
-
-  it("an opening text whose number moved opens the Ticket for the new client only", async () => {
-    const world = withGlobex();
-    afterLookup(world, () => {
-      world.store.removeContactPhone(janePhone);
-      world.store.addContactPhone({ organizationId: "org-2", contactName: "Jane", phoneE164: janePhone });
-    });
-
-    const result = await world.desk.receiveClientText(text("Synthetic new request"));
-
-    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-2" } });
-    expect([...world.store.tickets.values()].map((t) => t.organizationId)).toEqual(["org-2"]);
-    expect(world.store.inboundTexts).toHaveLength(1);
   });
 
   it("an opening text whose number was removed becomes an Unmatched text", async () => {
@@ -475,46 +369,3 @@ describe("ticket desk: a number removed or moved while its text is routed", () =
   });
 });
 
-describe("ticket desk: two texts arriving together open one Ticket", () => {
-  /**
-   * Text A reads the client's latest Ticket (none recent), then, before it
-   * writes, text B is routed all the way through. A then decides from its
-   * stale read.
-   */
-  async function race(secondFrom: string) {
-    const world = setup();
-    world.store.addContactPhone({ organizationId: "org-1", contactName: "Sam", phoneE164: "+14785550102" });
-    const read = world.store.findLatestTicket.bind(world.store);
-    let interleaved = false;
-    world.store.findLatestTicket = async (organizationId) => {
-      const latest = await read(organizationId);
-      if (!interleaved) {
-        interleaved = true;
-        const second = await world.desk.receiveClientText(text("Also the footer link is dead", { from: secondFrom }));
-        expect(second.status).toBe("opened");
-      }
-      return latest;
-    };
-
-    const first = await world.desk.receiveClientText(text("The contact form is broken"));
-    return { world, first };
-  }
-
-  for (const [label, from] of [
-    ["the same number", janePhone],
-    ["another of the client's numbers", "+14785550102"],
-  ] as const) {
-    it(`joins the Ticket the other text opened, from ${label}`, async () => {
-      const { world, first } = await race(from);
-
-      const tickets = [...world.store.tickets.values()];
-      expect(tickets).toHaveLength(1);
-      expect(first).toMatchObject({ status: "joined", ticket: { id: tickets[0].id } });
-      expect(world.store.messagesFor(tickets[0].id).map((message) => message.body)).toContain(
-        "The contact form is broken",
-      );
-      // One acknowledgement, for the one Ticket.
-      expect(world.sms.sent.filter((message) => message.body === TEXT_ACKNOWLEDGEMENT)).toHaveLength(1);
-    });
-  }
-});

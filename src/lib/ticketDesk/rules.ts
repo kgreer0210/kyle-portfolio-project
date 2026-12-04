@@ -145,18 +145,37 @@ export function newTicketAlertText(ticket: { title: string; description: string 
 
 /**
  * How Kyle's text reply is routed: plain (the Ticket in his latest alert),
- * `#12 …` (Ticket 12), or `#new …` (split the client's latest text into a
- * new Ticket). `body` is the reply without the prefix; it may be empty.
+ * `#12 …` (Ticket 12), `#new …` (split the client's latest text into a
+ * new Ticket), `#ok` or `#ok H7 …` (approve a held conversation, with
+ * optional words for the client), or `#H7 …` (answer held conversation 7;
+ * `#H7 IGNORE` dismisses it). `body` is the reply without the prefix; it
+ * may be empty. Matching is case-insensitive.
  */
 export type RelayReplyRoute =
   | { kind: "latest"; body: string }
   | { kind: "number"; number: number; body: string }
-  | { kind: "new"; body: string };
+  | { kind: "new"; body: string }
+  /** `heldNumber` is null for a bare `#ok`: the latest held-text alert. */
+  | { kind: "approve"; heldNumber: number | null; body: string }
+  | { kind: "held"; heldNumber: number; body: string; ignore: boolean };
 
 export function parseRelayReply(text: string): RelayReplyRoute {
   const trimmed = text.trim();
   const split = /^#new\b[\s:,-]*/i.exec(trimmed);
   if (split) return { kind: "new", body: trimmed.slice(split[0].length).trim() };
+  const approve = /^#ok\b[\s:,-]*(?:h(\d{1,9})\b[\s:,-]*)?/i.exec(trimmed);
+  if (approve) {
+    return {
+      kind: "approve",
+      heldNumber: approve[1] ? Number.parseInt(approve[1], 10) : null,
+      body: trimmed.slice(approve[0].length).trim(),
+    };
+  }
+  const held = /^#h(\d{1,9})\b[\s:,-]*/i.exec(trimmed);
+  if (held) {
+    const body = trimmed.slice(held[0].length).trim();
+    return { kind: "held", heldNumber: Number.parseInt(held[1], 10), body, ignore: isIgnoreReply(body) };
+  }
   const numbered = /^#(\d{1,9})\b[\s:,-]*/.exec(trimmed);
   if (numbered) {
     return {
@@ -178,6 +197,19 @@ function relayExcerpt(text: string): string {
 /** An "[unknown]" Relay alert about an Unmatched text. */
 export function formatUnmatchedAlert(fromNumber: string, text: string): string {
   return `[unknown] ${fromNumber}: ${relayExcerpt(text)}\nReply IGNORE to dismiss, or assign it in the admin.`;
+}
+
+/** How a held conversation is named in alerts and replies: `H7`. */
+export function heldLabel(number: number): string {
+  return `H${number}`;
+}
+
+/** A held-text Relay alert, e.g. "[held H7 Acme] got the announcement, thanks". */
+export function formatHeldAlert(
+  conversation: { number: number; organizationName: string },
+  text: string,
+): string {
+  return `[held ${heldLabel(conversation.number)} ${conversation.organizationName}] ${relayExcerpt(text)}\n#ok to make a ticket, IGNORE to dismiss, or reply to answer`;
 }
 
 /** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */

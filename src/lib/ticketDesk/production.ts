@@ -25,6 +25,9 @@ import type {
   TextContact,
   TicketFollowUp,
   FollowUpTriage,
+  HeldConversation,
+  HeldConversationState,
+  HeldText,
   TicketFollowUpSend,
   TicketNotionTask,
   TicketPatch,
@@ -74,6 +77,29 @@ function toDeskTicket(row: Record<string, unknown>): DeskTicket {
     aiTriagedAt: (row.ai_triaged_at as string | null) ?? null,
     createdAt: row.created_at as string,
     revision: row.updated_at as string,
+  };
+}
+
+function toHeldConversation(row: Record<string, unknown>): HeldConversation {
+  return {
+    id: row.id as string,
+    number: row.number as number,
+    organizationId: row.organization_id as string,
+    organizationName:
+      (row.organizations as { name?: string | null } | null)?.name || "Unknown organization",
+    state: row.state as HeldConversationState,
+    ticketId: (row.ticket_id as string | null) ?? null,
+    heldAt: row.held_at as string,
+  };
+}
+
+function toHeldText(row: Record<string, unknown>): HeldText {
+  return {
+    id: row.id as string,
+    heldConversationId: row.held_conversation_id as string,
+    fromNumber: row.from_number as string,
+    body: row.body as string,
+    receivedAt: row.received_at as string,
   };
 }
 
@@ -252,30 +278,41 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data ? toDeskTicket(data) : null;
     },
 
-    async openTextTicket({ claim, organizationId, title, description, joinSince }) {
-      const { data, error } = await supabase.rpc("desk_open_text_ticket", {
+    async holdClientText({ claim, organizationId, body, joinSince }) {
+      const { data, error } = await supabase.rpc("desk_hold_client_text", {
         p_provider_message_id: claim.providerMessageId,
         p_from_number: claim.fromNumber,
         p_received_at: claim.receivedAt,
         p_organization_id: organizationId,
-        p_title: title,
-        p_description: description,
+        p_body: body,
         p_join_since: joinSince,
       });
-      if (error) throw safeOperationError("open text ticket", error);
-      // The RPC returns the created Ticket itself: a separate read could fail
-      // after the commit, and the retry would then be a duplicate that skips
-      // the acknowledgement and follow-up.
-      const row = ((data ?? []) as Array<{ out_status: string; out_ticket: Record<string, unknown> | null }>)[0];
-      if (row?.out_status === "opened" && row.out_ticket) {
-        return { status: "opened", ticket: toDeskTicket(row.out_ticket) };
+      if (error) throw safeOperationError("hold client text", error);
+      // The RPC returns what it wrote: a separate read could fail after the
+      // commit, and the retry would then be a duplicate that never alerts.
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_ticket?: Record<string, unknown> | null;
+          out_conversation?: Record<string, unknown> | null;
+          out_is_new?: boolean | null;
+          out_held_text?: Record<string, unknown> | null;
+        }>
+      )[0];
+      if (row?.out_status === "held" && row.out_conversation && row.out_held_text) {
+        return {
+          status: "held",
+          conversation: toHeldConversation(row.out_conversation),
+          isNew: row.out_is_new === true,
+          heldText: toHeldText(row.out_held_text),
+        };
       }
       if (row?.out_status === "duplicate") return { status: "duplicate" };
       if (row?.out_status === "rerouted") return { status: "rerouted" };
       if (row?.out_status === "join" && row.out_ticket) {
         return { status: "join", ticket: toDeskTicket(row.out_ticket) };
       }
-      throw safeOperationError("open text ticket", null);
+      throw safeOperationError("hold client text", null);
     },
 
     async recordTextKeyword({ claim, consent }) {
@@ -615,6 +652,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .insert({
           ticket_id: alert.ticketId,
           unmatched_text_id: alert.unmatchedTextId ?? null,
+          held_conversation_id: alert.heldConversationId ?? null,
           message_id: alert.messageId,
           body: alert.body,
           sent_at: alert.sentAt,
@@ -646,7 +684,9 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       // never recorded) can be answered; one known not to have gone can't.
       let query = supabase
         .from("relay_alerts")
-        .select("ticket_id, unmatched_text_id, message_id, body, sent_at, provider_message_id, pending")
+        .select(
+          "ticket_id, unmatched_text_id, held_conversation_id, message_id, body, sent_at, provider_message_id, pending",
+        )
         .or("provider_message_id.not.is.null,pending.is.true")
         .gte("sent_at", since);
       if (ticketId !== undefined) query = query.eq("ticket_id", ticketId);
@@ -660,6 +700,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return {
         ticketId: (data.ticket_id as string | null) ?? null,
         ...(data.unmatched_text_id ? { unmatchedTextId: data.unmatched_text_id as string } : {}),
+        ...(data.held_conversation_id ? { heldConversationId: data.held_conversation_id as string } : {}),
         messageId: (data.message_id as string | null) ?? null,
         body: data.body as string,
         sentAt: data.sent_at as string,
@@ -790,6 +831,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         ticket_id: outcome.ticketId,
         message_id: outcome.messageId,
         unmatched_text_id: outcome.unmatchedTextId ?? null,
+        held_conversation_id: outcome.heldConversationId ?? null,
       });
       if (!error) return true;
       // Unique violation on provider_message_id: a retried webhook.

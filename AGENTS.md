@@ -357,13 +357,15 @@ retries" below assumes this override. It then calls the desk's
   to it as the Ticket's opener, `inbound_texts.opens_ticket`; it returns the
   new Ticket's row, so no read after the commit can fail and turn the retry
   into a duplicate that skips the acknowledgement and follow-up), and so are a
+  held text (`desk_hold_client_text`, below), a
   carrier keyword (`desk_record_text_keyword`: the claim and its
   `sms_consents` row) and an Unmatched text (`desk_record_unmatched_text`).
   An interrupted request leaves nothing behind, so the replay does the work;
   never claim a text in one write and act on it in another.
 - The desk looks the sender up before it writes, and an admin can remove
   the number or move it to another client in between. So both
-  `desk_append_client_text` and `desk_open_text_ticket` take the per-number
+  `desk_append_client_text`, `desk_open_text_ticket` and
+  `desk_hold_client_text` take the per-number
   advisory lock the assignment uses, lock the number's
   `contact_phone_numbers` row (`for update`, which `replace_contact_phones`
   waits on) and check it is still saved to the expected client (and that
@@ -373,16 +375,34 @@ retries" below assumes this override. It then calls the desk's
   Twilio retries.
 - The 3-day join rule: a text joins the organization's most recently active
   Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
-  reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
-  client gets one acknowledgement (`TEXT_ACKNOWLEDGEMENT`),
-  and triage plus Kyle's Relay alert run after the response, as for Portal
-  Tickets. The desk decides from a read made before the write, so
-  `desk_open_text_ticket` re-makes the decision under a per-client intake
-  lock (`'text_intake:' || organization_id`, taken after the number's
-  lock) with `p_join_since` (now minus `TEXT_JOIN_WINDOW_MS`). If the
-  client now has a Ticket active since then (two texts close together,
-  from one number or two numbers of the same client), it writes nothing
-  and returns `join` with that Ticket, and the desk joins the text to it.
+  reopens to Open). Otherwise it becomes a Held text (GLOSSARY.md,
+  ADR-0003), never a Ticket: it joins the client's waiting held
+  conversation (state `held`), from any of its saved numbers, or starts
+  one. Nothing is sent to the client and no triage or Notion task runs;
+  Kyle gets a held-text Relay alert for every held text
+  (`formatHeldAlert`: `[held H7 Acme] got it, thanks` and the hint line
+  `#ok to make a ticket, IGNORE to dismiss, or reply to answer`). Held
+  texts never expire. One transaction writes it
+  (`desk_hold_client_text`: the claim, the held text with its
+  `inbound_text_id`, and the conversation). The desk decides from a read
+  made before the write, so the function re-makes the decision under a
+  per-client intake lock (`'text_intake:' || organization_id`, taken after
+  the number's lock) with `p_join_since` (now minus `TEXT_JOIN_WINDOW_MS`):
+  a Ticket active since then means `join` (nothing written; the desk joins
+  the text to it), then a waiting held conversation is joined, else a new
+  one starts. It returns what it wrote, and `rerouted` and `duplicate` as
+  above. `desk_open_text_ticket` is no longer called by the desk.
+- Held texts are admin-only: `held_conversations` (the client, its `H`
+  number, state `held`/`approved`/`answered`/`ignored` with the time each
+  was reached, the Ticket an approval opened, who settled it; at most one
+  `held` per client) and `held_texts` (sender, body with the media marker,
+  time received). Admins read them, only the service role writes, and no
+  portal or client code may touch them
+  (`src/app/__tests__/heldTextsAdminOnly.test.ts`). The `H` number works
+  like `tickets.number`: a trigger and `held_conversations_number_seq`
+  assign it on insert, a trigger rejects any change, and nobody has UPDATE
+  on the column (a column added later needs its own
+  `grant update (col) ... to service_role`).
 - Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
   number, instead of a client email. The number must still be saved to the
@@ -510,6 +530,19 @@ Kyle's text back to the Business number is a Relay reply:
   other reply is rejected
   (`unmatched_text`) so nothing reaches an unknown number, unless Kyle has
   already assigned it, in which case the reply goes to its Ticket.
+- Held-text alerts (`[held H7 Acme] …`) are logged in `relay_alerts` with
+  `held_conversation_id` (an alert is about exactly one of a Ticket, an
+  Unmatched text or a held conversation). `parseRelayReply` recognises
+  `#ok`, `#ok H7 …` (kind `approve`, `heldNumber` null for a bare `#ok`)
+  and `#H7 …` (kind `held`, with `ignore` for `#H7 IGNORE`),
+  case-insensitively. Until settling held texts by text is built (spec
+  #176), every `#ok` and `#H7` reply, and any plain or IGNORE reply whose
+  latest alert is a held-text alert, is rejected (`held_not_supported`,
+  logged with the conversation) and nothing reaches the client; `#new` on
+  a held-text alert is `nothing_to_split`. The schema already accepts the
+  outcomes `approved` and `answered`, the reasons `held_ignored`,
+  `held_not_sendable`, `not_held_alert` and `unknown_held`, and the
+  follow-up kind `approval`.
 
 ### Unmatched texts
 
@@ -540,7 +573,7 @@ to the sender.
   takes the same per-number lock as the assignment and checks
   `contact_phone_numbers` again under it. If the number is now saved it
   writes nothing and returns `matched`, and the desk routes the text as a
-  client text (the 3-day join rule, or a new Text Ticket).
+  client text (the 3-day join rule, or a Held text).
 - Ignoring one (the admin list's Ignore button,
   `POST /api/admin/unmatched-texts/[id]/ignore`, or an IGNORE Relay reply)
   only marks it `ignored`; nothing else happens.
@@ -613,7 +646,7 @@ keyword replies, the Advanced Opt-Out settings.
 | Text | Constant | Sent by |
 | --- | --- | --- |
 | Welcome (Client setup) | `WELCOME_TEXT` | the desk |
-| New-Ticket acknowledgement | `TEXT_ACKNOWLEDGEMENT` | the desk |
+| New-Ticket acknowledgement | `TEXT_ACKNOWLEDGEMENT` | the desk, on approving a held text (spec #176); never at intake |
 | Done notice on a Text Ticket | `doneText(number)` | the desk |
 | Kyle's replies on a Text Ticket | his own words | the desk |
 | STOP confirmation | `TEXT_STOP_REPLY` | Twilio Advanced Opt-Out |

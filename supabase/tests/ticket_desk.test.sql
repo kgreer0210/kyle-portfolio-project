@@ -1683,5 +1683,264 @@ begin
 end $$;
 reset role;
 
+-- 26. Held texts (ADR-0003). A saved client's text that would open a
+--     Ticket is held in one call, keyed by its MessageSid: the claim, the
+--     held text, and its conversation. Under the per-client intake lock the
+--     decision is made again: an active Ticket wins, then a waiting held
+--     conversation, then a new one. Nothing opens a Ticket.
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c005', 'Umbrella', 'umbrella'),
+  ('00000000-0000-0000-0000-00000000c006', 'Soylent', 'soylent');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c005', 'Alice', '+14785550501'),
+  ('00000000-0000-0000-0000-00000000c005', 'Bert', '+14785550502'),
+  ('00000000-0000-0000-0000-00000000c006', 'Sol', '+14785550601'),
+  ('00000000-0000-0000-0000-00000000c006', 'Lent', '+14785550602');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c005'::uuid;
+  r record;
+  v_conversation uuid;
+  v_number bigint;
+begin
+  select * into r from public.desk_hold_client_text(
+    'SMhold1', '+14785550501', '2026-12-02 17:00Z', v_org, 'got it, thanks', '2026-11-29 17:00Z');
+  assert r.out_status = 'held', 'hold: held, got ' || coalesce(r.out_status, 'null');
+  assert r.out_is_new, 'hold: the first text starts a conversation';
+  v_conversation := (r.out_conversation ->> 'id')::uuid;
+  v_number := (r.out_conversation ->> 'number')::bigint;
+  assert v_number is not null, 'hold: the database assigns the H number';
+  assert r.out_conversation ->> 'state' = 'held', 'hold: state held';
+  assert r.out_conversation -> 'organizations' ->> 'name' = 'Umbrella', 'hold: with the client''s name';
+  assert r.out_held_text ->> 'body' = 'got it, thanks', 'hold: returns the held text';
+  assert r.out_held_text ->> 'from_number' = '+14785550501', 'hold: with its sender';
+  assert (select h.held_conversation_id from public.held_texts h
+          join public.inbound_texts i on i.id = h.inbound_text_id
+          where i.provider_message_id = 'SMhold1') = v_conversation,
+    'hold: the held text links its inbound text claim';
+  assert not exists (select 1 from public.tickets where organization_id = v_org), 'hold: no Ticket opened';
+
+  -- A later text from another of the client's numbers joins it.
+  select * into r from public.desk_hold_client_text(
+    'SMhold2', '+14785550502', '2026-12-05 09:00Z', v_org, 'Bert: also the hours', '2026-12-02 09:00Z');
+  assert r.out_status = 'held' and not r.out_is_new, 'hold: a later text joins the conversation';
+  assert (r.out_conversation ->> 'id')::uuid = v_conversation, 'hold: the same conversation';
+  assert (r.out_conversation ->> 'number')::bigint = v_number, 'hold: the same H number';
+  assert (select array_agg(body order by received_at) from public.held_texts where held_conversation_id = v_conversation)
+    = array['got it, thanks', 'Bert: also the hours'], 'hold: both texts, in order';
+
+  -- A retried MessageSid records nothing.
+  select * into r from public.desk_hold_client_text(
+    'SMhold2', '+14785550502', '2026-12-05 09:00:05Z', v_org, 'Bert: also the hours', '2026-12-02 09:00:05Z');
+  assert r.out_status = 'duplicate', 'hold retry: duplicate';
+  assert (select count(*) from public.held_texts where held_conversation_id = v_conversation) = 2,
+    'hold retry: nothing new';
+
+  -- A number no longer saved to the client: rerouted, nothing written.
+  select * into r from public.desk_hold_client_text(
+    'SMhold3', '+14785550601', '2026-12-05 09:01Z', v_org, 'wrong client', '2026-12-02 09:01Z');
+  assert r.out_status = 'rerouted', 'hold: rerouted when the number is another client''s';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMhold3'),
+    'hold rerouted: nothing claimed';
+end $$;
+reset role;
+
+-- An active Ticket wins over a waiting held conversation.
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description, last_activity_at)
+values ('00000000-0000-0000-0000-0000000000e1'::uuid, '00000000-0000-0000-0000-00000000c005', null,
+  'text', 'open', 'Active', 'active', '2026-12-05 08:00Z');
+set role service_role;
+do $$
+declare
+  r record;
+begin
+  select * into r from public.desk_hold_client_text(
+    'SMhold4', '+14785550501', '2026-12-05 10:00Z', '00000000-0000-0000-0000-00000000c005',
+    'about the active one', '2026-12-02 10:00Z');
+  assert r.out_status = 'join', 'hold: an active Ticket wins, got ' || coalesce(r.out_status, 'null');
+  assert (r.out_ticket ->> 'id')::uuid = '00000000-0000-0000-0000-0000000000e1', 'hold: joins that Ticket';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMhold4'),
+    'hold join: nothing claimed';
+end $$;
+reset role;
+delete from public.tickets where id = '00000000-0000-0000-0000-0000000000e1';
+
+-- A settled conversation isn't joined: the next text starts a new one.
+update public.held_conversations set state = 'ignored', ignored_at = '2026-12-05 11:00Z'
+where organization_id = '00000000-0000-0000-0000-00000000c005';
+set role service_role;
+do $$
+declare
+  r record;
+begin
+  select * into r from public.desk_hold_client_text(
+    'SMhold5', '+14785550501', '2026-12-05 12:00Z', '00000000-0000-0000-0000-00000000c005',
+    'one more thing', '2026-12-02 12:00Z');
+  assert r.out_status = 'held' and r.out_is_new, 'hold: after a settled one, a new conversation';
+  assert (select count(*) from public.held_conversations
+          where organization_id = '00000000-0000-0000-0000-00000000c005') = 2, 'hold: two conversations';
+end $$;
+reset role;
+
+-- At most one waiting conversation per client.
+do $$
+begin
+  insert into public.held_conversations (organization_id) values ('00000000-0000-0000-0000-00000000c005');
+  assert false, 'held: a second waiting conversation for one client must be refused';
+exception when unique_violation then null;
+end $$;
+
+-- 26b. The H number is assigned only by the database and never changes.
+set role service_role;
+do $$
+declare
+  v_id uuid;
+  v_number bigint;
+begin
+  insert into public.held_conversations (organization_id, number)
+  values ('00000000-0000-0000-0000-00000000c006', 999999)
+  returning id, number into v_id, v_number;
+  assert v_number <> 999999, 'held number: a supplied number is overwritten';
+  begin
+    update public.held_conversations set number = 999999 where id = v_id;
+    assert false, 'held number: a change must be refused';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform nextval('public.held_conversations_number_seq');
+    assert false, 'held number: the service role can''t use the sequence';
+  exception when insufficient_privilege then null;
+  end;
+  delete from public.held_conversations where id = v_id;
+end $$;
+reset role;
+do $$
+declare
+  v_id uuid;
+begin
+  -- Even the owner (no privilege check) is stopped by the trigger.
+  insert into public.held_conversations (organization_id)
+  values ('00000000-0000-0000-0000-00000000c006') returning id into v_id;
+  begin
+    update public.held_conversations set number = number + 1000 where id = v_id;
+    assert false, 'held number: the trigger refuses a change';
+  exception when insufficient_privilege then null;
+  end;
+  delete from public.held_conversations where id = v_id;
+end $$;
+
+-- 26c. Held texts are admin-only: admins read, only the service role
+--      writes, clients and anon read nothing.
+set role authenticated;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000a1","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000a1';
+do $$
+begin
+  assert (select count(*) from public.held_conversations) >= 2, 'held RLS: an admin reads conversations';
+  assert (select count(*) from public.held_texts) >= 3, 'held RLS: an admin reads held texts';
+end $$;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000b1","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000b1';
+do $$
+begin
+  assert (select count(*) from public.held_conversations) = 0, 'held RLS: a client reads no conversations';
+  assert (select count(*) from public.held_texts) = 0, 'held RLS: a client reads no held texts';
+end $$;
+reset role;
+do $$
+begin
+  assert not has_table_privilege('authenticated', 'public.held_conversations', 'insert'),
+    'authenticated cannot insert held conversations';
+  assert not has_table_privilege('authenticated', 'public.held_conversations', 'update'),
+    'authenticated cannot update held conversations';
+  assert not has_table_privilege('authenticated', 'public.held_texts', 'insert'),
+    'authenticated cannot insert held texts';
+  assert not has_table_privilege('anon', 'public.held_conversations', 'select'),
+    'anon cannot read held conversations';
+  assert not has_table_privilege('anon', 'public.held_texts', 'select'),
+    'anon cannot read held texts';
+  assert has_table_privilege('service_role', 'public.held_texts', 'insert'),
+    'service_role writes held texts';
+  assert not has_function_privilege('authenticated',
+    'public.desk_hold_client_text(text, text, timestamptz, uuid, text, timestamptz)', 'execute'),
+    'authenticated cannot hold texts';
+  assert not has_function_privilege('anon',
+    'public.desk_hold_client_text(text, text, timestamptz, uuid, text, timestamptz)', 'execute'),
+    'anon cannot hold texts';
+  assert has_function_privilege('service_role',
+    'public.desk_hold_client_text(text, text, timestamptz, uuid, text, timestamptz)', 'execute'),
+    'service_role can hold texts';
+end $$;
+
+-- 26d. The shared schema later held-text work builds on: an alert is about
+--      exactly one subject, the reply log takes the new outcomes and
+--      reasons, and follow-ups take the approval kind.
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+values ('00000000-0000-0000-0000-0000000000e2'::uuid, '00000000-0000-0000-0000-00000000c005', null,
+  'text', 'open', 'Approved', 'approved');
+set role service_role;
+do $$
+declare
+  v_conversation uuid := (select id from public.held_conversations
+                          where organization_id = '00000000-0000-0000-0000-00000000c005' and state = 'held');
+begin
+  insert into public.relay_alerts (held_conversation_id, body, provider_message_id)
+  values (v_conversation, '[held H1 Umbrella] one more thing', 'SMheldalert1');
+  begin
+    insert into public.relay_alerts (ticket_id, held_conversation_id, body)
+    values ('00000000-0000-0000-0000-0000000000f6', v_conversation, 'two subjects');
+    assert false, 'relay alert: two subjects must be refused';
+  exception when check_violation then null;
+  end;
+  insert into public.relay_replies (provider_message_id, body, outcome, held_conversation_id)
+  values ('SMheldok', '#ok', 'approved', v_conversation),
+         ('SMheldanswer', 'open till 5', 'answered', v_conversation);
+  insert into public.relay_replies (provider_message_id, body, outcome, reason, held_conversation_id)
+  values ('SMheldno1', 'hi', 'rejected', 'held_ignored', v_conversation),
+         ('SMheldno2', 'hi', 'rejected', 'held_not_sendable', v_conversation),
+         ('SMheldno3', '#ok', 'rejected', 'not_held_alert', null),
+         ('SMheldno4', '#H999 hi', 'rejected', 'unknown_held', null),
+         ('SMheldno5', '#ok', 'rejected', 'held_not_supported', v_conversation);
+  insert into public.ticket_follow_ups (ticket_id, kind)
+  values ('00000000-0000-0000-0000-0000000000e2', 'approval');
+end $$;
+reset role;
+
+-- 26e. The race itself: two texts from two numbers of one client, the
+--      first's transaction still open (it holds the intake lock); the
+--      second waits for it and joins the same conversation.
+begin;
+set local role service_role;
+select out_status from public.desk_hold_client_text(
+  'SMholdrace1', '+14785550601', '2026-12-02 18:00Z',
+  '00000000-0000-0000-0000-00000000c006', 'Sol: thanks', '2026-11-29 18:00Z') \g /dev/null
+select dblink_connect('racer6', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer6', $q$
+  select out_status, out_is_new from public.desk_hold_client_text(
+    'SMholdrace2', '+14785550602', '2026-12-02 18:00:01Z',
+    '00000000-0000-0000-0000-00000000c006'::uuid, 'Lent: thanks too', '2026-11-29 18:00:01Z')
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer6') = 1, 'hold race: the second text waits for the client''s intake lock';
+end $$;
+commit;
+do $$
+declare
+  v_status text;
+  v_new boolean;
+begin
+  select s, n into v_status, v_new from dblink_get_result('racer6') as x(s text, n boolean);
+  assert v_status = 'held' and not v_new, 'hold race: the second text joins the first''s conversation';
+  assert (select count(*) from public.held_conversations
+          where organization_id = '00000000-0000-0000-0000-00000000c006') = 1, 'hold race: one conversation';
+end $$;
+select dblink_disconnect('racer6') \g /dev/null
+
 \o
 select 'ticket_desk database tests passed';

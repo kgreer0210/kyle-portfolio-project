@@ -7,6 +7,7 @@ import {
   providerRefusal,
   providerTimeout,
   testKylePhone,
+  textOnTicket,
   triageResult,
 } from "@/lib/ticketDesk/testing";
 
@@ -27,10 +28,9 @@ function setup() {
 
 type World = ReturnType<typeof setup>;
 
-async function clientText(world: World, body: string, sid: string) {
-  const result = await world.desk.receiveClientText({ from: janePhone, body, providerMessageId: sid, mediaCount: 0 });
-  if (result.status === "opened") await result.followUp();
-  return result;
+/** A client text that joins a recent Ticket, or is on one Kyle approved. */
+function clientText(world: World, body: string, sid: string) {
+  return textOnTicket(world, { organizationId: "org-1", from: janePhone, body, providerMessageId: sid });
 }
 
 /** A Text Ticket, then a second text that joins it, then Kyle's `#new` (not followed up yet). */

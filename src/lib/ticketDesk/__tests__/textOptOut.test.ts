@@ -71,21 +71,20 @@ describe("ticket desk: STOP, START and HELP", () => {
     expect(sms.sent).toEqual([]);
   });
 
-  it("sends no acknowledgement to an opted-out number, but still keeps the Ticket", async () => {
+  it("still holds an opted-out client's text for Kyle, and texts the client nothing", async () => {
     const { desk, store, sms } = setup();
     await desk.receiveClientText(text("STOP"));
 
     const result = await desk.receiveClientText(text("The contact form is broken again"));
 
-    expect(result.status).toBe("opened");
-    expect(store.tickets.size).toBe(1);
-    expect(sms.sent).toEqual([]);
+    expect(result.status).toBe("held");
+    expect(store.heldTexts).toHaveLength(1);
+    expect(sms.sent.filter((message) => message.to === janePhone)).toEqual([]);
   });
 
   it("emails Kyle's reply instead of texting an opted-out client", async () => {
-    const { desk, sms, mailer } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const { desk, store, sms, mailer } = setup();
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     await desk.receiveClientText(text("unsubscribe"));
     sms.sent.length = 0;
 
@@ -121,7 +120,7 @@ describe("ticket desk: STOP, START and HELP", () => {
     clock.set("2026-12-02T15:05:00.000Z");
 
     const result = await desk.receiveClientText(text("start"));
-    await desk.receiveClientText(text("The contact form is broken again"));
+    const sent = await desk.sendText({ to: janePhone, body: "Ticket #1 is Done." });
 
     expect(result).toEqual({ status: "carrier_keyword", keyword: "start" });
     // Append-only: START adds a row; the STOP row stays as history.
@@ -130,8 +129,8 @@ describe("ticket desk: STOP, START and HELP", () => {
       ["START", true],
     ]);
     expect(await store.isTextOptedOut(janePhone)).toBe(false);
-    expect(store.tickets.size).toBe(1);
-    expect(sms.sent).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
+    expect(sent).toEqual({ status: "sent" });
+    expect(sms.sent).toEqual([{ to: janePhone, body: "Ticket #1 is Done." }]);
   });
 
   it("sends no keyword replies itself: Twilio answers STOP, START and HELP", async () => {
@@ -183,8 +182,7 @@ describe("ticket desk: STOP, START and HELP", () => {
 
   it("doesn't join a recent Ticket with a keyword", async () => {
     const { desk, store } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
 
     await desk.receiveClientText(text("STOP"));
     await desk.receiveClientText(text("START"));
@@ -265,9 +263,8 @@ describe("ticket desk: a number saved with texting turned off", () => {
   });
 
   it("gets Kyle's replies by email instead of text, and no acknowledgement", async () => {
-    const { desk, sms, mailer } = setupTextingOff();
-    const opened = await desk.receiveClientText(text("The form is broken", "+14785550102"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const { desk, store, sms, mailer } = setupTextingOff();
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: "+14785550102", body: "The form is broken" }) };
 
     await desk.recordKyleReply({
       ticketId: opened.ticket.id,
@@ -286,9 +283,8 @@ describe("ticket desk: a number saved with texting turned off", () => {
 
 describe("ticket desk: the Done notice on a Text Ticket", () => {
   it("is a text to the number that texted, not an email", async () => {
-    const { desk, sms, mailer } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const { desk, store, sms, mailer } = setup();
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     sms.sent.length = 0;
 
     await desk.setTicketState({ ticketId: opened.ticket.id, status: "done", actorId: kyle.id });
@@ -298,9 +294,8 @@ describe("ticket desk: the Done notice on a Text Ticket", () => {
   });
 
   it("is emailed instead when the client opted out", async () => {
-    const { desk, sms, mailer } = setup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const { desk, store, sms, mailer } = setup();
+    const opened = { ticket: store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone, body: "The contact form is broken again" }) };
     await desk.receiveClientText(text("STOP"));
     sms.sent.length = 0;
 
