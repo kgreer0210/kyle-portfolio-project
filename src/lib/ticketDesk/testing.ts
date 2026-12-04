@@ -91,6 +91,8 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly heldTexts: HeldText[];
   /** A held conversation's texts, oldest first. */
   heldTextsFor(heldConversationId: string): HeldText[];
+  /** The admin who settled a held conversation (null for SMS or unsettled). */
+  heldSettledBy(heldConversationId: string): string | null;
   /**
    * Make the next text intake (opening a Ticket, a keyword, an Unmatched
    * text, or a Relay reply's log row) fail after its claim is written, as
@@ -203,6 +205,16 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   let heldNumberSeq = 0;
   let heldTextSeq = 0;
   let heldAnswerSeq = 0;
+  // Each held text's inbound claim (held_texts.inbound_text_id), by MessageSid.
+  const heldInboundIds = new Map<string, string>();
+  // Who settled each held conversation (null for SMS).
+  const heldSettledBy = new Map<string, string | null>();
+  function heldTextsOf(heldConversationId: string): HeldText[] {
+    return heldTexts
+      .filter((entry) => entry.heldConversationId === heldConversationId)
+      .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
+      .map((entry) => ({ ...entry }));
+  }
   const outboundTexts: InMemoryTicketStore["outboundTexts"] = [];
   const followUps: InMemoryTicketStore["followUps"] = new Map();
   let ticketSeq = 0;
@@ -409,9 +421,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     heldTextsFor(heldConversationId) {
-      return heldTexts
-        .filter((entry) => entry.heldConversationId === heldConversationId)
-        .map((entry) => ({ ...entry }));
+      return heldTextsOf(heldConversationId);
+    },
+
+    heldSettledBy(heldConversationId) {
+      return heldSettledBy.get(heldConversationId) ?? null;
     },
 
     addOrganization(organization) {
@@ -620,11 +634,113 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         receivedAt: claim.receivedAt,
       };
       heldTexts.push(heldText);
+      heldInboundIds.set(heldText.id, claim.providerMessageId);
       return {
         status: "held" as const,
         conversation: { ...conversation },
         isNew,
         heldText: { ...heldText },
+      };
+    },
+
+    async listHeldTexts(heldConversationId) {
+      return heldTextsOf(heldConversationId);
+    },
+
+    async approveHeldConversation({ heldConversationId, claim, settledBy, titles, reply, at }) {
+      // One transaction, like desk_approve_held_conversation: all or nothing.
+      const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
+      if (!conversation) return { status: "not_found" as const };
+      if (claim && relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+        return { status: "duplicate" as const };
+      }
+      if (conversation.state === "answered" || conversation.state === "ignored") {
+        return { status: conversation.state };
+      }
+      if (conversation.state === "approved") {
+        const ticket = tickets.get(conversation.ticketId ?? "");
+        if (!ticket) return { status: "not_found" as const };
+        if (claim) {
+          claimRelayInTransaction(claim, {
+            outcome: "approved",
+            reason: null,
+            ticketId: ticket.id,
+            messageId: null,
+            heldConversationId,
+          });
+        }
+        return { status: "already_approved" as const, ticket: { ...ticket } };
+      }
+      // The claim first: an interrupted call writes nothing.
+      const row = claim
+        ? claimRelayInTransaction(claim, { outcome: "approved", reason: null, heldConversationId })
+        : null;
+      const texts = heldTextsOf(heldConversationId);
+      const [first, ...rest] = texts;
+      const ticket = insertTicket({
+        organizationId: conversation.organizationId,
+        createdBy: null,
+        type: "request",
+        channel: "text",
+        priority: "normal",
+        category: null,
+        title: titles[first.id] || "Text message",
+        description: first.body,
+        createdAt: at,
+      });
+      const link = (held: HeldText, messageId: string | null) => {
+        const inbound = inboundTexts.find((entry) => heldInboundIds.get(held.id) === entry.providerMessageId);
+        if (inbound) Object.assign(inbound, { ticketId: ticket.id, messageId, opensTicket: messageId === null });
+      };
+      link(first, null);
+      for (const held of rest) {
+        const message = insertMessage({
+          ticketId: ticket.id,
+          organizationId: conversation.organizationId,
+          authorId: null,
+          visibility: "public",
+          channel: "text",
+          body: held.body,
+          isSystem: false,
+          createdAt: held.receivedAt,
+        });
+        link(held, message.id);
+      }
+      const replyMessage = reply
+        ? insertMessage({
+            ticketId: ticket.id,
+            organizationId: conversation.organizationId,
+            authorId: reply.authorId,
+            visibility: "public",
+            channel: "text",
+            body: reply.body,
+            isSystem: false,
+            createdAt: at,
+          })
+        : null;
+      Object.assign(conversation, { state: "approved", ticketId: ticket.id });
+      heldSettledBy.set(conversation.id, settledBy);
+      if (row) Object.assign(row, { ticketId: ticket.id, messageId: replyMessage?.id ?? null });
+      followUps.set(ticket.id, {
+        ticketId: ticket.id,
+        kind: "approval",
+        splitFromTicketId: null,
+        replyMessageId: replyMessage?.id ?? null,
+        welcomePhone: null,
+        claimed: false,
+        replyAttempted: false,
+        replyDelivered: false,
+        kyleAlertAttempted: false,
+        // An admin approval owes Kyle no numbered alert.
+        kyleAlerted: claim === null,
+        done: false,
+        triage: null,
+      });
+      maybeLoseResponse();
+      return {
+        status: "approved" as const,
+        ticket: { ...tickets.get(ticket.id)! },
+        replyMessageId: replyMessage?.id ?? null,
       };
     },
 

@@ -184,7 +184,7 @@ const NOTION_CREATE_LEASE_MS = 10 * 60 * 1000;
  * them.
  */
 
-/** Sent once, when a client's text opens a new Ticket. */
+/** Sent once, when Kyle approves a client's held texts into a new Ticket without words of his own. */
 export const TEXT_ACKNOWLEDGEMENT = "KYGR Solutions: Got it — I'll follow up shortly. — Kyle";
 
 /** Sent once to each contact number saved during Client setup. */
@@ -276,6 +276,20 @@ export type RelayReplyResult =
       /** Triage and the Notion task for the new Ticket; run it after the response. */
       followUp: () => Promise<void>;
     }
+  /**
+   * `#ok`: a held conversation became one Text Ticket. The client already
+   * got the acknowledgement or Kyle's words (`messageId`, if he wrote
+   * any). `followUp` runs triage, Kyle's numbered alert and the Notion
+   * task; run it after the response. A second `#ok` on an approved
+   * conversation opens nothing and resumes an unfinished follow-up.
+   */
+  | {
+      status: "approved";
+      ticket: DeskTicket;
+      heldConversationId: string;
+      messageId: string | null;
+      followUp: () => Promise<void>;
+    }
   /** IGNORE answering an "[unknown]" alert: the Unmatched text is dismissed. */
   | { status: "ignored"; unmatchedTextId: string }
   /**
@@ -309,6 +323,10 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
     "Not sent: held texts can't be settled by text yet, so nothing went to the client and no ticket was made.",
   unknown_held: "Not sent: there's no held text with that H number.",
   held_not_sendable: "Not sent: I couldn't text your answer, so nothing went to the client. It's still waiting.",
+  not_held_alert:
+    "Not approved: your latest alert isn't a held text. Name the held text, like #ok H7.",
+  held_ignored: "Not sent: you dismissed that held text, so nothing went to the client.",
+  held_answered: "Not approved: you already answered that held text, so I didn't make a ticket.",
 };
 
 /**
@@ -971,7 +989,9 @@ export function createTicketDesk(ports: DeskPorts) {
     followUp: TicketFollowUp,
     reply?: { author: DeskAuthor; body: string },
   ): Promise<boolean> {
-    if (!followUp.replyMessageId || followUp.replyDelivered) return true;
+    // An approval owes the client the acknowledgement when Kyle wrote nothing.
+    const owesAcknowledgement = followUp.kind === "approval" && !followUp.replyMessageId;
+    if ((!followUp.replyMessageId && !owesAcknowledgement) || followUp.replyDelivered) return true;
     try {
       if (followUp.replyAttempted) {
         await store.settleTicketFollowUpSend(ticket.id, "reply", "sent");
@@ -981,7 +1001,9 @@ export function createTicketDesk(ports: DeskPorts) {
       let delivery = reply;
       if (!delivery) {
         const [message, author] = await Promise.all([
-          store.getMessage(followUp.replyMessageId),
+          followUp.replyMessageId
+            ? store.getMessage(followUp.replyMessageId)
+            : Promise.resolve({ body: TEXT_ACKNOWLEDGEMENT }),
           store.findAdminAuthor(),
         ]);
         if (!message || !author) {
@@ -1007,49 +1029,51 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Kyle's confirming alert for a split, like the reply: the attempt is
+   * Kyle's confirming alert for a split, or the numbered new-Ticket alert
+   * (`[#12 Acme] …` with triage flags) for an approval by SMS, like the
+   * reply: the attempt is
    * recorded before the send and the alert marked sent only after the
    * gateway took it; a refused send clears the attempt (still owed). A
    * timeout, or an attempt with no outcome, may have gone out and is not
    * sent again. Returns whether it is settled. Never throws.
    */
-  async function alertKyleAboutSplit(
+  async function alertKyleAboutNewTicket(
     ticket: DeskTicket,
     followUp: TicketFollowUp,
     flags: string[],
   ): Promise<boolean> {
-    if (followUp.kind !== "split" || followUp.kyleAlerted) return true;
+    if (followUp.kind === "assignment" || followUp.kyleAlerted) return true;
     try {
       if (followUp.kyleAlertAttempted) {
         await store.settleTicketFollowUpSend(ticket.id, "kyle_alert", "sent");
         return true;
       }
-      const from = followUp.splitFromTicketId ? await store.getTicket(followUp.splitFromTicketId) : null;
+      let text = newTicketAlertText(ticket);
+      if (followUp.kind === "split") {
+        const from = followUp.splitFromTicketId ? await store.getTicket(followUp.splitFromTicketId) : null;
+        text = `Split from #${from?.number ?? "?"}: ${ticket.description}`;
+      }
       // Someone else started it: not settled here (see deliverFollowUpReply).
       if (!(await store.startTicketFollowUpSend(ticket.id, "kyle_alert"))) return false;
       // Confirms the new number to Kyle; plain replies now reach the new Ticket.
-      const outcome = await relayToKyle(
-        ticket,
-        `Split from #${from?.number ?? "?"}: ${ticket.description}`,
-        null,
-        flags,
-      );
+      const outcome = await relayToKyle(ticket, text, null, flags);
       // An uncertain alert may be on Kyle's phone: never sent twice.
       const settled = outcome !== "failed";
       await store.settleTicketFollowUpSend(ticket.id, "kyle_alert", settled ? "sent" : "failed");
       return settled;
     } catch (error) {
-      logFailure("split alert failed")(error);
+      logFailure("new Ticket alert failed")(error);
       return false;
     }
   }
 
   /**
-   * The rest of a new Ticket's follow-up (`#new` split or assignment), as
-   * the holder of its claim: triage (unless already triaged; what a resume
-   * needs from it is saved on the follow-up before the Ticket is marked
-   * triaged), Kyle's confirming alert for a split (marked sent only after
-   * it was), the Notion task (at most one per Ticket), the welcome text for
+   * The rest of a new Ticket's follow-up (`#new` split, assignment or
+   * approval), as the holder of its claim, in order: triage (unless
+   * already triaged; what a resume needs from it is saved on the follow-up
+   * before the Ticket is marked triaged), Kyle's alert for a split or an
+   * SMS approval, with triage's flags (marked sent only after it was),
+   * then the Notion task (at most one per Ticket), the welcome text for
    * an assignment that saved the number (once per number). The follow-up
    * is marked done only when a split's reply is settled, triage ran (or is
    * off) and nothing failed, and no other request is mid-send on one of
@@ -1087,10 +1111,8 @@ export function createTicketDesk(ports: DeskPorts) {
           triage = { summary: summary.summary ?? null, flags: relayTriageFlags(summary) };
         }
       }
-      const [alertSettled, notionOk] = await Promise.all([
-        alertKyleAboutSplit(ticket, followUp, triage?.flags ?? []),
-        startNotionTask(triaged, triage?.summary ?? null),
-      ]);
+      const alertSettled = await alertKyleAboutNewTicket(ticket, followUp, triage?.flags ?? []);
+      const notionOk = await startNotionTask(triaged, triage?.summary ?? null);
       let welcomeOk = true;
       if (followUp.welcomePhone) {
         try {
@@ -1111,7 +1133,8 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * A retry of the request that made a Ticket (`#new`, an assignment), or
+   * A retry of the request that made a Ticket (`#new`, an assignment, an
+   * approval), or
    * the daily sweep, found its follow-up unfinished: claim it if nobody
    * holds it, deliver a split's reply if that is still owed, and return the
    * rest to run after the response. Null when there is nothing to resume
@@ -1510,11 +1533,134 @@ export function createTicketDesk(ports: DeskPorts) {
     return { status: "answered", conversation: { ...conversation, state: "answered" }, uncertain };
   }
 
+  type ApproveHeldResult =
+    | {
+        status: "approved";
+        ticket: DeskTicket;
+        messageId: string | null;
+        /** Triage, Kyle's alert (SMS only) and the Notion task; run it after the response. */
+        followUp: () => Promise<void>;
+      }
+    | {
+        status: "already_approved";
+        ticket: DeskTicket;
+        /** Resumes the approval's unfinished follow-up; run it after the response. */
+        followUp: (() => Promise<void>) | null;
+      }
+    | { status: "duplicate" | "not_found" | "answered" | "ignored" };
+
+  /**
+   * Approve a held conversation into one Text Ticket (ADR-0003). The Ticket,
+   * its messages, Kyle's words (posted as his public reply), the approval's
+   * log row and its follow-up commit together (`approveHeldConversation`),
+   * so it happens once and an interrupted request leaves nothing. The
+   * client then gets Kyle's words, or `TEXT_ACKNOWLEDGEMENT` when he wrote
+   * none, through the guarded client-text path with its email fallback,
+   * at most once. Triage, Kyle's numbered alert (only with a Relay `claim`:
+   * an admin approval, `claim` null, owes none) and the Notion task run in
+   * the follow-up, after the response. `settledBy`: the approving admin,
+   * for the admin record (null by SMS).
+   */
+  async function approveHeldConversation(input: {
+    heldConversationId: string;
+    author: DeskAuthor;
+    words: string;
+    claim: RelayReplyClaim | null;
+    settledBy: string | null;
+  }): Promise<ApproveHeldResult> {
+    const { author, words } = input;
+    const titles: Record<string, string> = {};
+    for (const held of await store.listHeldTexts(input.heldConversationId)) {
+      titles[held.id] = textTicketTitle(held.body);
+    }
+    const approved = await store.approveHeldConversation({
+      heldConversationId: input.heldConversationId,
+      claim: input.claim,
+      settledBy: input.settledBy,
+      titles,
+      reply: words ? { authorId: author.id, body: words } : null,
+      at: nowIso(),
+    });
+    if (approved.status === "already_approved") {
+      return { ...approved, followUp: await resumeFollowUp(approved.ticket.id) };
+    }
+    if (approved.status !== "approved") return approved;
+    // The approval returns its new Ticket: no read after the commit. Its
+    // follow-up is claimed here; if this request dies before finishing it,
+    // a retry (or the daily sweep) resumes it.
+    const { ticket } = approved;
+    const followUp = await store.claimTicketFollowUp(ticket.id);
+    const replySettled = followUp
+      ? await deliverFollowUpReply(ticket, followUp, { author, body: words || TEXT_ACKNOWLEDGEMENT })
+      : true;
+    return {
+      status: "approved",
+      ticket,
+      messageId: approved.replyMessageId,
+      followUp: followUp ? () => finishFollowUp(ticket, followUp, undefined, replySettled) : async () => {},
+    };
+  }
+
+  /**
+   * `#ok` (Kyle's latest alert) or `#ok H7` (that held conversation, which
+   * needs a held-text alert about it in the window): approve it.
+   */
+  async function approveHeldByRelay(
+    heldConversationId: string,
+    words: string,
+    claim: RelayReplyClaim,
+  ): Promise<RoutedReply> {
+    const author = await store.findAdminAuthor();
+    if (!author) {
+      return { status: "rejected", reason: "no_admin_profile", ticketId: null, heldConversationId };
+    }
+    const approved = await approveHeldConversation({
+      heldConversationId,
+      author,
+      words,
+      claim,
+      settledBy: null,
+    });
+    switch (approved.status) {
+      case "approved":
+        return { ...approved, heldConversationId };
+      case "already_approved":
+        // A second `#ok`: nothing new; finish what the first left undone.
+        return {
+          status: "approved",
+          ticket: approved.ticket,
+          heldConversationId,
+          messageId: null,
+          followUp: approved.followUp ?? (async () => {}),
+        };
+      case "duplicate":
+        return { status: "duplicate" };
+      case "answered":
+        return { status: "rejected", reason: "held_answered", ticketId: null, heldConversationId };
+      case "ignored":
+        return { status: "rejected", reason: "held_ignored", ticketId: null, heldConversationId };
+      case "not_found":
+        return { status: "rejected", reason: "unknown_held", ticketId: null };
+    }
+  }
+
   /** Route one of Kyle's texts to a Ticket and deliver it (ADR-0002). */
   async function routeRelayReply(claim: RelayReplyClaim): Promise<RoutedReply> {
     const text = claim.body;
     const route = parseRelayReply(text);
     const since = new Date(clock.now().getTime() - RELAY_REPLY_WINDOW_MS).toISOString();
+
+    // `#ok H7` names its held conversation, so it skips the pending-alert
+    // guard, but needs a held-text alert about it in the window.
+    if (route.kind === "approve" && route.heldNumber !== null) {
+      const conversation = await store.findHeldConversationByNumber(route.heldNumber);
+      if (!conversation) return { status: "rejected", reason: "unknown_held", ticketId: null };
+      const alert = await store.findLatestRelayAlert({ since, heldConversationId: conversation.id });
+      if (!alert) {
+        return { status: "rejected", reason: "no_recent_alert", ticketId: null, heldConversationId: conversation.id };
+      }
+      return approveHeldByRelay(conversation.id, route.body, claim);
+    }
 
     // `#H7 …` names its held conversation, so it skips the pending-alert
     // guard, but needs an alert about that conversation in the window.
@@ -1529,10 +1675,6 @@ export function createTicketDesk(ports: DeskPorts) {
       }
       // IGNORE and settled conversations: spec #176, ticket 4.
       return { status: "rejected", reason: "held_not_supported", ticketId: null, heldConversationId };
-    }
-    // Approving by text (#ok): spec #176, ticket 2.
-    if (route.kind === "approve") {
-      return { status: "rejected", reason: "held_not_supported", ticketId: null };
     }
 
     let ticket: DeskTicket | null;
@@ -1550,6 +1692,12 @@ export function createTicketDesk(ports: DeskPorts) {
       }
       const alert = await store.findLatestRelayAlert({ since });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
+      if (alert.heldConversationId && route.kind === "approve") {
+        return approveHeldByRelay(alert.heldConversationId, route.body, claim);
+      }
+      if (route.kind === "approve") {
+        return { status: "rejected", reason: "not_held_alert", ticketId: alert.ticketId };
+      }
       if (alert.heldConversationId) {
         const heldConversationId = alert.heldConversationId;
         // A held text has no Ticket: nothing to split.
@@ -1770,7 +1918,8 @@ export function createTicketDesk(ports: DeskPorts) {
     /**
      * Kyle texted the Business number from his personal phone. A plain reply
      * goes to the Ticket in his latest Relay alert, `#12 …` to Ticket 12, and
-     * `#new …` splits the client's latest text into a new Ticket. It is
+     * `#new …` splits the client's latest text into a new Ticket, and `#ok`
+     * (or `#ok H7`) approves a held conversation into a Text Ticket. It is
      * accepted only if it answers an alert from the last 7 days; every
      * reply, delivered or not, is logged with its provider message ID.
      */
@@ -1795,8 +1944,8 @@ export function createTicketDesk(ports: DeskPorts) {
       // commit), resume what is left, sending nothing twice.
       const logged = await store.findRelayReply(input.providerMessageId);
       if (logged) {
-        const followUp =
-          logged.outcome === "split" && logged.ticketId ? await resumeFollowUp(logged.ticketId) : null;
+        const makesTicket = logged.outcome === "split" || logged.outcome === "approved";
+        const followUp = makesTicket && logged.ticketId ? await resumeFollowUp(logged.ticketId) : null;
         return followUp ? { status: "duplicate", followUp } : { status: "duplicate" };
       }
 

@@ -199,6 +199,17 @@ export type HoldClientTextResult =
    */
   | { status: "join"; ticket: DeskTicket };
 
+/** `TicketStore.approveHeldConversation`'s outcome. */
+export type ApproveHeldConversationResult =
+  | { status: "approved"; ticket: DeskTicket; replyMessageId: string | null }
+  | { status: "already_approved"; ticket: DeskTicket }
+  /** The Relay reply is already logged (a retried webhook): nothing written. */
+  | { status: "duplicate" }
+  | { status: "not_found" }
+  /** Settled another way: nothing written. */
+  | { status: "answered" }
+  | { status: "ignored" };
+
 /** `TicketStore.appendClientText`'s outcome. */
 export type AppendClientTextResult =
   | { status: "appended"; messageId: string; previousStatus: TicketStatus }
@@ -281,6 +292,32 @@ export interface TicketStore {
     body: string;
     joinSince: string;
   }): Promise<HoldClientTextResult>;
+  /** A held conversation's texts, oldest first. */
+  listHeldTexts(heldConversationId: string): Promise<HeldText[]>;
+  /**
+   * Approve a held conversation into one Text Ticket, in one transaction
+   * (`desk_approve_held_conversation`): with a Relay reply's `claim`, its
+   * log row (outcome `approved`) is written first, so `duplicate` (nothing
+   * written) when it is already logged. In state `held`, it opens a Text
+   * Ticket (Channel text, no author) from the oldest held text (`titles`
+   * gives each held text's Ticket title), adds the rest as client messages,
+   * links each text's inbound claim (the oldest as the opener), posts
+   * Kyle's `reply` as his public message if he wrote one, marks the
+   * conversation approved with the Ticket (and `settledBy`), and records
+   * the Ticket's `approval` follow-up. Without a `claim` (an admin
+   * approval) the follow-up owes no numbered alert. Returns the new Ticket
+   * (no read after the commit). An already approved conversation returns
+   * its Ticket (`already_approved`; with a claim, the claim is logged) and
+   * opens nothing. `answered` and `ignored` write nothing.
+   */
+  approveHeldConversation(input: {
+    heldConversationId: string;
+    claim: RelayReplyClaim | null;
+    settledBy: string | null;
+    titles: Record<string, string>;
+    reply: { authorId: string; body: string } | null;
+    at: string;
+  }): Promise<ApproveHeldConversationResult>;
   /**
    * A carrier keyword, in one transaction: claim its provider message ID
    * and, unless `consent` is null (HELP), append its keyword row to the
@@ -499,7 +536,7 @@ export interface TicketStore {
   findLatestRelayAlert(query: {
     since: string;
     ticketId?: string;
-    /** Only held-text alerts about this conversation (`#H7`, `#ok H7`). */
+    /** Only held-text alerts about this held conversation (`#H7`, `#ok H7`). */
     heldConversationId?: string;
   }): Promise<RelayAlert | null>;
   /**
@@ -675,8 +712,13 @@ export type NotionTaskCreateClaim =
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
   ticketId: string;
-  kind: "split" | "assignment";
-  /** A split: the Ticket it came from, and Kyle's reply to deliver (if any). */
+  /** `approval`: Kyle approved a held conversation into this Ticket. */
+  kind: "split" | "assignment" | "approval";
+  /**
+   * A split: the Ticket it came from, and Kyle's reply to deliver (if any).
+   * An approval: Kyle's words to deliver, or, when null, the
+   * acknowledgement (`TEXT_ACKNOWLEDGEMENT`), owed the same way.
+   */
   splitFromTicketId: string | null;
   replyMessageId: string | null;
   /** An assignment that newly saved the number: welcome it. */
@@ -684,7 +726,11 @@ export interface TicketFollowUp {
   /** Kyle's reply: an attempt was started (`*_attempted_at`) / it was delivered. */
   replyAttempted: boolean;
   replyDelivered: boolean;
-  /** Kyle's confirming alert for a split, likewise. */
+  /**
+   * Kyle's confirming alert for a split, or the numbered new-Ticket alert
+   * for an approval by SMS, likewise. An admin approval owes none: it
+   * starts out alerted.
+   */
   kyleAlertAttempted: boolean;
   kyleAlerted: boolean;
   /** Saved once triage ran, for a resume after it. */
@@ -795,12 +841,18 @@ export type RelayReplyRejection =
    */
   | "unconfirmed_alert"
   /**
-   * A held-text command not built yet (spec #176): `#ok`, IGNORE or
-   * `#H7 IGNORE`, or a reply to a settled conversation. Nothing is done.
+   * A held-text command not built yet (spec #176): IGNORE or `#H7 IGNORE`,
+   * or a reply other than `#ok` to a settled conversation. Nothing is done.
    */
   | "held_not_supported"
+  /** `#ok` whose alert isn't a held-text alert (a Ticket or "[unknown]" alert). */
+  | "not_held_alert"
   /** `#H7` or `#ok H7` naming no held conversation. */
   | "unknown_held"
+  /** A reply about a held conversation Kyle ignored: nothing is sent. */
+  | "held_ignored"
+  /** `#ok` on a held conversation Kyle already answered: no Ticket. */
+  | "held_answered"
   /**
    * Kyle's answer to a held text couldn't be texted (opted out, texting
    * off, the number moved or removed, or Twilio refused): nothing was sent

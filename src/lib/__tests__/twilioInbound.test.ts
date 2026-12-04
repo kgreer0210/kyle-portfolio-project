@@ -163,6 +163,24 @@ describe("handleInboundSms", () => {
     expect(receiveClientText).not.toHaveBeenCalled();
   });
 
+  it("runs an approval's follow-up after the response", async () => {
+    const followUp = vi.fn(async () => {});
+    const { value, runAfter } = deps();
+    value.receiveRelayReply = vi.fn(async () => ({
+      status: "approved" as const,
+      ticket: {} as never,
+      heldConversationId: "held-1",
+      messageId: null,
+      followUp,
+    }));
+    const rawBody = form({ From: "+14785550199", Body: "#ok" });
+
+    const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
+
+    expect(result).toEqual({ status: 200, outcome: "relay_approved" });
+    expect(runAfter).toHaveBeenCalledWith(followUp);
+  });
+
   it("runs a retried `#new`'s resumed follow-up after the response", async () => {
     const followUp = vi.fn(async () => {});
     const { value, runAfter } = deps();

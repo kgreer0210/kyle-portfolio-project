@@ -2137,5 +2137,178 @@ begin
     'service_role records answers';
 end $$;
 
+-- 28. Approving a held conversation (#178): one Text Ticket from every
+--     held text, oldest first, with its follow-up and the reply's log row,
+--     in one transaction; a retry or a second `#ok` opens nothing more.
+reset role;
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c00a', 'Wayne', 'wayne'),
+  ('00000000-0000-0000-0000-00000000c00b', 'Stark', 'stark');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c00a', 'Peter', '+14785551001'),
+  ('00000000-0000-0000-0000-00000000c00a', 'Milton', '+14785551002'),
+  ('00000000-0000-0000-0000-00000000c00b', 'Gavin', '+14785551101');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c00a'::uuid;
+  r record;
+  v_conversation uuid;
+  v_first uuid;
+  v_ticket uuid;
+  v_titles jsonb;
+begin
+  perform public.desk_hold_client_text('SMok1', '+14785551001', '2026-12-03 09:00Z', v_org,
+    'The printer is jammed', '2026-11-30 09:00Z');
+  perform public.desk_hold_client_text('SMok2', '+14785551001', '2026-12-03 09:05Z', v_org,
+    'Paper everywhere', '2026-11-30 09:05Z');
+  perform public.desk_hold_client_text('SMok3', '+14785551002', '2026-12-03 09:10Z', v_org,
+    'Milton: also my stapler', '2026-11-30 09:10Z');
+  select id into v_conversation from public.held_conversations where organization_id = v_org;
+  select id into v_first from public.held_texts where inbound_text_id =
+    (select id from public.inbound_texts where provider_message_id = 'SMok1');
+  v_titles := jsonb_build_object(v_first::text, 'The printer is jammed (title)');
+
+  select * into r from public.desk_approve_held_conversation(
+    v_conversation, 'SMkyleok1', '#ok on it', '2026-12-03 10:00Z', null, v_titles,
+    '00000000-0000-0000-0000-0000000000a1', 'on it', '2026-12-03 10:00Z');
+  assert r.out_status = 'approved', 'approve: approved';
+  v_ticket := (r.out_ticket ->> 'id')::uuid;
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Wayne', 'approve: returns the Ticket with its client';
+  assert (select count(*) from public.tickets where organization_id = v_org) = 1, 'approve: one Ticket';
+  assert (select channel from public.tickets where id = v_ticket) = 'text', 'approve: a Text Ticket';
+  assert (select created_by from public.tickets where id = v_ticket) is null, 'approve: no author';
+  assert (select title from public.tickets where id = v_ticket) = 'The printer is jammed (title)',
+    'approve: the oldest text''s title';
+  assert (select description from public.tickets where id = v_ticket) = 'The printer is jammed',
+    'approve: the oldest text opens it';
+  assert (select array_agg(body order by created_at) from public.ticket_messages
+          where ticket_id = v_ticket and author_id is null)
+         = array['Paper everywhere', 'Milton: also my stapler'], 'approve: later texts join, oldest first';
+  assert (select body from public.ticket_messages where id = r.out_reply_message_id) = 'on it',
+    'approve: Kyle''s words are his message';
+  assert (select visibility from public.ticket_messages where id = r.out_reply_message_id) = 'public',
+    'approve: Kyle''s words are public';
+  assert (select count(*) from public.inbound_texts
+          where provider_message_id in ('SMok1', 'SMok2', 'SMok3') and ticket_id = v_ticket) = 3,
+    'approve: every inbound text links the Ticket';
+  assert (select opens_ticket and message_id is null from public.inbound_texts
+          where provider_message_id = 'SMok1'), 'approve: the oldest opens it';
+  assert (select count(*) from public.inbound_texts
+          where provider_message_id in ('SMok2', 'SMok3') and not opens_ticket and message_id is not null) = 2,
+    'approve: the rest link their messages';
+  assert (select state = 'approved' and ticket_id = v_ticket and approved_at is not null
+            and settled_by is null
+          from public.held_conversations where id = v_conversation), 'approve: conversation approved';
+  assert (select outcome = 'approved' and ticket_id = v_ticket and message_id = r.out_reply_message_id
+            and held_conversation_id = v_conversation
+          from public.relay_replies where provider_message_id = 'SMkyleok1'), 'approve: reply logged';
+  assert (select kind = 'approval' and reply_message_id = r.out_reply_message_id
+            and kyle_alerted_at is null and done_at is null
+          from public.ticket_follow_ups where ticket_id = v_ticket), 'approve: follow-up owes the alert';
+
+  -- A retried MessageSid: nothing more.
+  select * into r from public.desk_approve_held_conversation(
+    v_conversation, 'SMkyleok1', '#ok on it', '2026-12-03 10:00Z', null, v_titles,
+    '00000000-0000-0000-0000-0000000000a1', 'on it', '2026-12-03 10:01Z');
+  assert r.out_status = 'duplicate', 'approve retry: duplicate';
+
+  -- A second `#ok`: its row is logged, but nothing opens.
+  select * into r from public.desk_approve_held_conversation(
+    v_conversation, 'SMkyleok2', '#ok', '2026-12-03 10:02Z', null, '{}'::jsonb,
+    '00000000-0000-0000-0000-0000000000a1', null, '2026-12-03 10:02Z');
+  assert r.out_status = 'already_approved', 'approve again: already approved';
+  assert (r.out_ticket ->> 'id')::uuid = v_ticket, 'approve again: the same Ticket';
+  assert (select count(*) from public.tickets where organization_id = v_org) = 1, 'approve again: one Ticket';
+  assert (select outcome = 'approved' and ticket_id = v_ticket
+          from public.relay_replies where provider_message_id = 'SMkyleok2'), 'approve again: logged';
+  assert (select count(*) from public.ticket_messages where ticket_id = v_ticket) = 3,
+    'approve again: no messages added';
+
+  -- A later text from the client joins the new Ticket.
+  select * into r from public.desk_hold_client_text('SMok4', '+14785551001', '2026-12-03 11:00Z', v_org,
+    'any news?', '2026-11-30 11:00Z');
+  assert r.out_status = 'join' and (r.out_ticket ->> 'id')::uuid = v_ticket, 'after approval: a text joins';
+end $$;
+
+-- 28b. An admin approval: no reply row; the follow-up owes no alert.
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c00b'::uuid;
+  r record;
+  v_conversation uuid;
+begin
+  perform public.desk_hold_client_text('SMok8', '+14785551101', '2026-12-03 09:00Z', v_org,
+    'Please reset my password', '2026-11-30 09:00Z');
+  select id into v_conversation from public.held_conversations where organization_id = v_org;
+  select * into r from public.desk_approve_held_conversation(
+    v_conversation, null, null, null, '00000000-0000-0000-0000-0000000000a1', '{}'::jsonb,
+    null, null, '2026-12-03 10:00Z');
+  assert r.out_status = 'approved', 'admin approve: approved';
+  assert (select title from public.tickets where id = (r.out_ticket ->> 'id')::uuid) = 'Text message',
+    'admin approve: a missing title falls back';
+  assert (select settled_by from public.held_conversations where id = v_conversation)
+         = '00000000-0000-0000-0000-0000000000a1', 'admin approve: who settled it';
+  assert (select kyle_alerted_at is not null and reply_message_id is null
+          from public.ticket_follow_ups where ticket_id = (r.out_ticket ->> 'id')::uuid),
+    'admin approve: no alert owed';
+  assert (select count(*) from public.relay_replies where held_conversation_id = v_conversation) = 0,
+    'admin approve: no reply row';
+end $$;
+reset role;
+
+-- 28c. Answered and ignored conversations open nothing and log nothing.
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c00c', 'Kramerica', 'kramerica');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c00c', 'Art', '+14785551201');
+set role service_role;
+select public.desk_hold_client_text('SMok9', '+14785551201', '2026-12-03 09:00Z',
+  '00000000-0000-0000-0000-00000000c00c', 'thanks!', '2026-11-30 09:00Z') \g /dev/null
+reset role;
+do $$
+declare
+  v_conversation uuid := (select id from public.held_conversations
+                          where organization_id = '00000000-0000-0000-0000-00000000c00c');
+  v_state text;
+  r record;
+begin
+  foreach v_state in array array['answered', 'ignored'] loop
+    update public.held_conversations
+    set state = v_state, answered_at = now(), ignored_at = now()
+    where id = v_conversation;
+    set local role service_role;
+    select * into r from public.desk_approve_held_conversation(
+      v_conversation, 'SMkyleok9' || v_state, '#ok', '2026-12-03 10:00Z', null, '{}'::jsonb,
+      '00000000-0000-0000-0000-0000000000a1', null, '2026-12-03 10:00Z');
+    reset role;
+    assert r.out_status = v_state, format('approve %s: %s', v_state, v_state);
+    assert (select count(*) from public.tickets
+            where organization_id = '00000000-0000-0000-0000-00000000c00c') = 0,
+      format('approve %s: no Ticket', v_state);
+    assert (select count(*) from public.relay_replies where provider_message_id = 'SMkyleok9' || v_state) = 0,
+      format('approve %s: nothing logged', v_state);
+  end loop;
+  -- The desk logs the rejection itself.
+  insert into public.relay_replies (provider_message_id, body, outcome, reason, held_conversation_id)
+  values ('SMkyleok9', '#ok', 'rejected', 'held_answered', v_conversation);
+end $$;
+
+-- 28d. Only the service role approves.
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_approve_held_conversation(uuid, text, text, timestamptz, uuid, jsonb, uuid, text, timestamptz)',
+    'execute'), 'authenticated cannot approve held texts';
+  assert not has_function_privilege('anon',
+    'public.desk_approve_held_conversation(uuid, text, text, timestamptz, uuid, jsonb, uuid, text, timestamptz)',
+    'execute'), 'anon cannot approve held texts';
+  assert has_function_privilege('service_role',
+    'public.desk_approve_held_conversation(uuid, text, text, timestamptz, uuid, jsonb, uuid, text, timestamptz)',
+    'execute'), 'service_role approves held texts';
+end $$;
+
 \o
 select 'ticket_desk database tests passed';

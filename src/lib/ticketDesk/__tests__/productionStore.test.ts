@@ -222,6 +222,86 @@ describe("Supabase ticket store: splitText and assignUnmatchedTexts", () => {
   });
 });
 
+describe("Supabase ticket store: approveHeldConversation", () => {
+  const input = {
+    heldConversationId: heldConversationRow.id,
+    claim: { providerMessageId: "SMkyleok", body: "#ok on it", receivedAt: claim.receivedAt },
+    settledBy: null,
+    titles: { [heldTextRow.id]: "Synthetic title" },
+    reply: { authorId: "55555555-5555-4555-8555-555555555555", body: "on it" },
+    at: claim.receivedAt,
+  };
+
+  it("returns the Ticket the RPC opened, with no separate read", async () => {
+    const { store, rpc, from } = storeWith({
+      data: [{ out_status: "approved", out_ticket: ticketRow, out_reply_message_id: "m-1" }],
+      error: null,
+    });
+
+    const result = await store.approveHeldConversation(input);
+
+    expect(result).toEqual({
+      status: "approved",
+      ticket: expect.objectContaining({ id: ticketRow.id, number: 42, organizationName: "Acme" }),
+      replyMessageId: "m-1",
+    });
+    expect(rpc).toHaveBeenCalledWith("desk_approve_held_conversation", {
+      p_held_conversation_id: heldConversationRow.id,
+      p_relay_provider_message_id: "SMkyleok",
+      p_reply_text: "#ok on it",
+      p_received_at: claim.receivedAt,
+      p_settled_by: null,
+      p_titles: input.titles,
+      p_author_id: input.reply.authorId,
+      p_reply_body: "on it",
+      p_at: claim.receivedAt,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("passes no Relay reply for an admin approval", async () => {
+    const { store, rpc } = storeWith({
+      data: [{ out_status: "approved", out_ticket: ticketRow, out_reply_message_id: null }],
+      error: null,
+    });
+
+    await store.approveHeldConversation({ ...input, claim: null, settledBy: "admin-1", reply: null });
+
+    expect(rpc).toHaveBeenCalledWith(
+      "desk_approve_held_conversation",
+      expect.objectContaining({
+        p_relay_provider_message_id: null,
+        p_reply_text: null,
+        p_received_at: null,
+        p_settled_by: "admin-1",
+        p_author_id: null,
+        p_reply_body: null,
+      }),
+    );
+  });
+
+  it("maps an already approved conversation to its Ticket", async () => {
+    const { store } = storeWith({
+      data: [{ out_status: "already_approved", out_ticket: ticketRow, out_reply_message_id: null }],
+      error: null,
+    });
+    expect(await store.approveHeldConversation(input)).toEqual({
+      status: "already_approved",
+      ticket: expect.objectContaining({ id: ticketRow.id }),
+    });
+  });
+
+  it.each(["duplicate", "not_found", "answered", "ignored"] as const)("maps %s", async (status) => {
+    const { store } = storeWith({ data: [{ out_status: status }], error: null });
+    expect(await store.approveHeldConversation(input)).toEqual({ status });
+  });
+
+  it("throws on an unexpected answer, without its content", async () => {
+    const { store } = storeWith({ data: [{ out_status: "approved", out_ticket: null }], error: null });
+    await expect(store.approveHeldConversation(input)).rejects.toThrow();
+  });
+});
+
 describe("Supabase ticket store: authorizeClientText", () => {
   it("authorizes in one RPC with the expected client, and no table read", async () => {
     const { store, rpc, from } = storeWith({
