@@ -367,3 +367,84 @@ describe("Supabase ticket store: Relay alerts", () => {
     expect(record).toContainEqual(["eq", ["pending", true]]);
   });
 });
+
+describe("Supabase ticket store: Inbox quick replies and No reply needed", () => {
+  const start = {
+    organizationId: ticketRow.organization_id,
+    requestId: "33333333-3333-4333-8333-333333333333",
+    body: "Synthetic reply",
+    authorId: "44444444-4444-4444-8444-444444444444",
+    at: claim.receivedAt,
+  };
+
+  it("claims a reply in one RPC, with no table read", async () => {
+    const { store, rpc, from } = storeWith({
+      data: [
+        { out_status: "claimed", out_conversation_message_id: "cm-9", out_to_number: "+14785550188", out_provider_message_id: null },
+      ],
+      error: null,
+    });
+
+    expect(await store.startConversationReply(start)).toEqual({
+      status: "claimed",
+      conversationMessageId: "cm-9",
+      to: "+14785550188",
+    });
+    expect(rpc).toHaveBeenCalledWith("desk_start_conversation_reply", {
+      p_organization_id: start.organizationId,
+      p_request_id: start.requestId,
+      p_body: start.body,
+      p_author_id: start.authorId,
+      p_at: start.at,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("maps a double-submit and every refusal", async () => {
+    const answers = [
+      [
+        { out_status: "duplicate", out_conversation_message_id: "cm-9", out_to_number: "+14785550188", out_provider_message_id: "SM9" },
+        { status: "duplicate", conversationMessageId: "cm-9", to: "+14785550188", providerMessageId: "SM9" },
+      ],
+      [{ out_status: "no_number" }, { status: "no_number" }],
+      [{ out_status: "opted_out", out_to_number: "+14785550188" }, { status: "opted_out", to: "+14785550188" }],
+      [{ out_status: "texting_off", out_to_number: "+14785550188" }, { status: "texting_off", to: "+14785550188" }],
+    ] as const;
+    for (const [row, expected] of answers) {
+      const { store } = storeWith({ data: [row], error: null });
+      expect(await store.startConversationReply(start)).toEqual(expected);
+    }
+  });
+
+  it("throws on an unknown answer or an error, carrying no database message", async () => {
+    const { store } = storeWith({ data: [], error: null });
+    await expect(store.startConversationReply(start)).rejects.toThrow();
+    const failing = storeWith({ data: null, error: { message: "secret detail +14785550188", code: "XX000" } });
+    await expect(failing.store.startConversationReply(start)).rejects.not.toThrow(/secret|\+1478/);
+  });
+
+  it("finishes a reply in one RPC", async () => {
+    const { store, rpc } = storeWith({ data: null, error: null });
+    await store.finishConversationReply({
+      conversationMessageId: "cm-9",
+      outcome: "sent",
+      providerMessageId: "SM9",
+      at: claim.receivedAt,
+    });
+    expect(rpc).toHaveBeenCalledWith("desk_finish_conversation_reply", {
+      p_conversation_message_id: "cm-9",
+      p_outcome: "sent",
+      p_provider_message_id: "SM9",
+      p_at: claim.receivedAt,
+    });
+  });
+
+  it.each(["archived", "already_handled", "not_found"] as const)("archives a pending group: %s", async (answer) => {
+    const { store, rpc } = storeWith({ data: answer, error: null });
+    expect(await store.archivePendingGroup({ organizationId: "o", pendingGroupId: "g" })).toBe(answer);
+    expect(rpc).toHaveBeenCalledWith("desk_archive_pending_group", {
+      p_organization_id: "o",
+      p_pending_group_id: "g",
+    });
+  });
+});

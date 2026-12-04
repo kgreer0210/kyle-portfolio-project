@@ -267,3 +267,22 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   .mg-faq-chevron { transition: none; }
 }
+
+/* Chat view (src/components/crm/chat): mobile and Safari fallbacks.
+   Each later line wins only where its unit is supported, so iOS Safari
+   sizes the chat to the visible viewport and never hides the reply box. */
+.chat-view-height {
+  height: calc(100vh - var(--chat-top, 0px));
+  height: calc(100svh - var(--chat-top, 0px));
+  height: calc(100dvh - var(--chat-top, 0px));
+}
+.chat-safe-bottom {
+  padding-bottom: 0.75rem;
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+/* Two classes: out-ranks `.admin-workspace p` (break-word). */
+.chat-view .chat-bubble-body {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
