@@ -415,3 +415,93 @@ describe("Supabase ticket store: listUnfinishedTicketFollowUps", () => {
     expect(record).toContainEqual(["eq", ["kind", "assignment"]]);
   });
 });
+
+describe("Supabase ticket store: delivery status and Try again (#189)", () => {
+  it.each(["applied", "stale", "unknown"] as const)("applies a status callback in one RPC: %s", async (answer) => {
+    const { store, rpc, from } = storeWith({ data: answer, error: null });
+    expect(
+      await store.applyTextDeliveryStatus({
+        providerMessageId: "SM9",
+        status: "undelivered",
+        errorCode: "30003",
+        at: claim.receivedAt,
+      }),
+    ).toBe(answer);
+    expect(rpc).toHaveBeenCalledWith("desk_record_text_delivery", {
+      p_provider_message_id: "SM9",
+      p_status: "undelivered",
+      p_error_code: "30003",
+      p_at: claim.receivedAt,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("throws on an unknown callback answer, carrying no database message", async () => {
+    const { store } = storeWith({ data: "weird", error: null });
+    const input = { providerMessageId: "SM9", status: "sent" as const, errorCode: null, at: claim.receivedAt };
+    await expect(store.applyTextDeliveryStatus(input)).rejects.toThrow();
+    const failing = storeWith({ data: null, error: { message: "secret +14785550188", code: "XX000" } });
+    await expect(failing.store.applyTextDeliveryStatus(input)).rejects.not.toThrow(/secret|\+1478/);
+  });
+
+  it("records a Ticket reply's text and its email fallback in one RPC each", async () => {
+    const { store, rpc, from } = storeWith({ data: null, error: null });
+    const reply = {
+      ticketId: "t-1",
+      ticketMessageId: "m-1",
+      organizationId: "o-1",
+      body: "Fixed.",
+      authorId: "a-1",
+      at: claim.receivedAt,
+    };
+    await store.recordTicketReplyText({ ...reply, outboundId: "ob-1", providerMessageId: "SM1" });
+    await store.recordTicketReplyEmailFallback(reply);
+    expect(rpc).toHaveBeenCalledWith("desk_record_ticket_reply_text", {
+      p_outbound_id: "ob-1",
+      p_provider_message_id: "SM1",
+      p_ticket_id: "t-1",
+      p_ticket_message_id: "m-1",
+      p_organization_id: "o-1",
+      p_body: "Fixed.",
+      p_author_id: "a-1",
+      p_at: claim.receivedAt,
+    });
+    expect(rpc).toHaveBeenCalledWith("desk_record_ticket_reply_email_fallback", {
+      p_ticket_id: "t-1",
+      p_ticket_message_id: "m-1",
+      p_organization_id: "o-1",
+      p_body: "Fixed.",
+      p_author_id: "a-1",
+      p_at: claim.receivedAt,
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("claims a Try again in one RPC and maps every answer", async () => {
+    const input = { organizationId: "o-1", conversationMessageId: "cm-1", authorId: "a-1", at: claim.receivedAt };
+    const answers = [
+      [
+        { out_status: "claimed", out_conversation_message_id: "cm-2", out_to_number: "+14785550188", out_body: "Hi" },
+        { status: "claimed", conversationMessageId: "cm-2", to: "+14785550188", body: "Hi" },
+      ],
+      [{ out_status: "duplicate", out_conversation_message_id: "cm-2" }, { status: "duplicate", conversationMessageId: "cm-2" }],
+      [{ out_status: "not_found" }, { status: "not_found" }],
+      [{ out_status: "not_failed" }, { status: "not_failed" }],
+      [{ out_status: "no_number" }, { status: "no_number" }],
+      [{ out_status: "opted_out", out_to_number: "+14785550188" }, { status: "opted_out", to: "+14785550188" }],
+      [{ out_status: "texting_off", out_to_number: "+14785550188" }, { status: "texting_off", to: "+14785550188" }],
+    ] as const;
+    for (const [row, expected] of answers) {
+      const { store, rpc } = storeWith({ data: [row], error: null });
+      expect(await store.startTextRetry(input)).toEqual(expected);
+      expect(rpc).toHaveBeenCalledWith("desk_start_text_retry", {
+        p_organization_id: "o-1",
+        p_conversation_message_id: "cm-1",
+        p_author_id: "a-1",
+        p_at: claim.receivedAt,
+      });
+    }
+    const { store } = storeWith({ data: [], error: null });
+    await expect(store.startTextRetry(input)).rejects.toThrow();
+  });
+});

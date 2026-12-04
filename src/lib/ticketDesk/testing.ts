@@ -24,6 +24,7 @@ import type {
   NewTicket,
   NotionTasks,
   NotionTaskStatus,
+  OutboundSms,
   RelayAlert,
   SmsGateway,
   TicketFollowUp,
@@ -37,7 +38,7 @@ import type {
   UnmatchedText,
   TextKeywordConsent,
 } from "@/lib/ticketDesk/ports";
-import { statusAfterReply } from "@/lib/ticketDesk/rules";
+import { statusAfterReply, textDeliveryAdvances } from "@/lib/ticketDesk/rules";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type { BillingType } from "@/types/crm";
 
@@ -250,6 +251,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       ticketId: null,
       ticketMessageId: null,
       authorId: null,
+      retryOfId: null,
       ...input,
     };
     conversationMessages.push(message);
@@ -668,6 +670,44 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
     },
 
+    async recordTicketReplyText({ outboundId, providerMessageId, ticketId, ticketMessageId, organizationId, body, authorId, at }) {
+      // One transaction, like desk_record_ticket_reply_text.
+      await store.recordClientTextResult(outboundId, providerMessageId);
+      const entry = outboundTexts.find((text) => text.id === outboundId);
+      if (!providerMessageId || !entry) return;
+      if (conversationMessages.some((message) => message.ticketMessageId === ticketMessageId)) return;
+      const latestIn = conversationMessages.filter((m) => m.organizationId === organizationId && m.direction === "in").at(-1);
+      insertConversationMessage({
+        organizationId,
+        direction: "out",
+        body,
+        fromNumber: latestIn?.toNumber ?? null,
+        toNumber: entry.to,
+        providerMessageId,
+        deliveryStatus: "queued",
+        deliveryStatusAt: at,
+        ticketId,
+        ticketMessageId,
+        authorId,
+        createdAt: at,
+      });
+    },
+
+    async recordTicketReplyEmailFallback({ ticketId, ticketMessageId, organizationId, body, authorId, at }) {
+      if (conversationMessages.some((message) => message.ticketMessageId === ticketMessageId)) return;
+      insertConversationMessage({
+        organizationId,
+        direction: "out",
+        body,
+        deliveryStatus: "email_fallback",
+        deliveryStatusAt: at,
+        ticketId,
+        ticketMessageId,
+        authorId,
+        createdAt: at,
+      });
+    },
+
     async claimTicketFollowUp(ticketId) {
       const entry = followUps.get(ticketId);
       if (!entry || entry.done || entry.claimed) return null;
@@ -732,6 +772,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (providerMessageId) {
         Object.assign(reply, { providerMessageId, deliveryStatus: "queued", deliveryStatusAt: at });
       }
+      // A Ticket reply's Try again answers nothing in the Inbox.
+      if (reply.ticketId) return;
       for (const entry of conversationMessages) {
         if (
           entry.organizationId === reply.organizationId &&
@@ -741,6 +783,51 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
           entry.pendingState = "answered";
         }
       }
+    },
+
+    async startTextRetry({ organizationId, conversationMessageId, authorId, at }) {
+      // One transaction under the intake lock and the row's lock, like
+      // desk_start_text_retry (no awaits: nothing interleaves).
+      const failed = conversationMessages.find(
+        (entry) =>
+          entry.id === conversationMessageId && entry.organizationId === organizationId && entry.direction === "out",
+      );
+      if (!failed) return { status: "not_found" as const };
+      if (failed.deliveryStatus !== "failed" && failed.deliveryStatus !== "undelivered") {
+        return { status: "not_failed" as const };
+      }
+      const earlier = conversationMessages.find((entry) => entry.retryOfId === failed.id);
+      if (earlier) return { status: "duplicate" as const, conversationMessageId: earlier.id };
+      const to = failed.toNumber;
+      if (!to || !numberSavedTo(to, organizationId)) return { status: "no_number" as const };
+      if (optedOutNow(to)) return { status: "opted_out" as const, to };
+      if (contactPhones.some((entry) => entry.phoneE164 === to && entry.textingEnabled === false)) {
+        return { status: "texting_off" as const, to };
+      }
+      const saved = insertConversationMessage({
+        organizationId,
+        direction: "out",
+        body: failed.body,
+        fromNumber: failed.fromNumber,
+        toNumber: to,
+        ticketId: failed.ticketId,
+        authorId,
+        retryOfId: failed.id,
+        createdAt: at,
+      });
+      return { status: "claimed" as const, conversationMessageId: saved.id, to, body: failed.body };
+    },
+
+    async applyTextDeliveryStatus({ providerMessageId, status, errorCode, at }) {
+      // One row-locked update, like desk_record_text_delivery.
+      const row = conversationMessages.find(
+        (entry) => entry.direction === "out" && entry.providerMessageId === providerMessageId,
+      );
+      if (!row) return "unknown" as const;
+      const current = row.deliveryStatus === "email_fallback" ? null : row.deliveryStatus;
+      if (!textDeliveryAdvances(current, status)) return "stale" as const;
+      Object.assign(row, { deliveryStatus: status, deliveryStatusAt: at, deliveryErrorCode: errorCode });
+      return "applied" as const;
     },
 
     async archivePendingGroup({ organizationId, pendingGroupId }) {
@@ -1061,7 +1148,8 @@ export function createRecordingMailer(): RecordingMailer {
 }
 
 export interface RecordingSmsGateway extends SmsGateway {
-  readonly sent: Array<{ to: string; body: string }>;
+  /** Every text Twilio took, with its StatusCallback URL when one was set. */
+  readonly sent: OutboundSms[];
   /** Make every send fail, refused by Twilio (a 503: nothing was sent). */
   failing: boolean;
   /**
@@ -1086,7 +1174,7 @@ export function providerTimeout() {
 }
 
 export function createRecordingSmsGateway(): RecordingSmsGateway {
-  const sent: Array<{ to: string; body: string }> = [];
+  const sent: OutboundSms[] = [];
   const fake: RecordingSmsGateway = {
     sent,
     failing: false,
@@ -1095,7 +1183,11 @@ export function createRecordingSmsGateway(): RecordingSmsGateway {
     async send(message) {
       if (fake.failing) throw providerRefusal("twilio send");
       if (fake.disabled) return { providerMessageId: null };
-      sent.push(message);
+      sent.push(
+        message.statusCallbackUrl
+          ? { to: message.to, body: message.body, statusCallbackUrl: message.statusCallbackUrl }
+          : { to: message.to, body: message.body },
+      );
       if (fake.timingOut) throw providerTimeout();
       return { providerMessageId: `SM${sent.length}` };
     },

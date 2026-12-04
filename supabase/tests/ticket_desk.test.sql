@@ -1995,5 +1995,134 @@ begin
     'service_role can archive pending texts';
 end $$;
 
+-- 28. Delivery status (#189): callbacks apply forward only by MessageSid,
+--     unknown SIDs are ignored; a Ticket reply's text and its email
+--     fallback are saved in the conversation; Try again claims one retry
+--     per failed text.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c006'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000e9'::uuid;
+  v_reply uuid;
+  v_message uuid;
+  v_message2 uuid;
+  v_outbound uuid;
+  r record;
+begin
+  select id into v_reply from public.text_conversation_messages where provider_message_id = 'SMreply1';
+
+  assert public.desk_record_text_delivery('SMnobody', 'delivered', null, '2026-12-04 12:00Z') = 'unknown',
+    'delivery: unknown SID';
+  assert public.desk_record_text_delivery('SMinboxdismiss1', 'delivered', null, '2026-12-04 12:00Z') = 'unknown',
+    'delivery: an inbound SID is not an outbound text';
+  assert public.desk_record_text_delivery('SMreply1', 'sent', null, '2026-12-04 12:00Z') = 'applied',
+    'delivery: sent applied';
+  assert public.desk_record_text_delivery('SMreply1', 'queued', null, '2026-12-04 12:01Z') = 'stale',
+    'delivery: queued after sent is stale';
+  assert public.desk_record_text_delivery('SMreply1', 'undelivered', '30003', '2026-12-04 12:02Z') = 'applied',
+    'delivery: undelivered applied';
+  assert public.desk_record_text_delivery('SMreply1', 'failed', '30008', '2026-12-04 12:03Z') = 'stale',
+    'delivery: failed after undelivered is stale';
+  assert public.desk_record_text_delivery('SMreply1', 'sent', null, '2026-12-04 12:03Z') = 'stale',
+    'delivery: sent after undelivered is stale';
+  select * into r from public.text_conversation_messages where id = v_reply;
+  assert r.delivery_status = 'undelivered' and r.delivery_error_code = '30003'
+    and r.delivery_status_at = '2026-12-04 12:02Z', 'delivery: undelivered kept with its code';
+
+  -- Try again: one retry per failed text.
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-04 12:05Z');
+  assert r.out_status = 'claimed', 'retry: claimed, got ' || coalesce(r.out_status, 'null');
+  assert r.out_to_number = '+14785550602' and r.out_body = 'Looking now', 'retry: same number and body';
+  assert (select retry_of_id from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = v_reply, 'retry: points at the failed text';
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'sent', 'SMretry1', '2026-12-04 12:05Z');
+  assert (select delivery_status from public.text_conversation_messages where provider_message_id = 'SMretry1')
+    = 'queued', 'retry: queued';
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-04 12:06Z');
+  assert r.out_status = 'duplicate', 'retry again: duplicate';
+  select * into r from public.desk_start_text_retry(
+    '00000000-0000-0000-0000-00000000c005'::uuid, v_reply, v_kyle, '2026-12-04 12:06Z');
+  assert r.out_status = 'not_found', 'retry: another client''s text is not found';
+  select * into r from public.desk_start_text_retry(
+    v_org, (select id from public.text_conversation_messages where provider_message_id = 'SMretry1'),
+    v_kyle, '2026-12-04 12:06Z');
+  assert r.out_status = 'not_failed', 'retry: a queued text has not failed';
+
+  -- A delivered callback still wins over the failure.
+  assert public.desk_record_text_delivery('SMreply1', 'delivered', null, '2026-12-04 12:07Z') = 'applied',
+    'delivery: delivered beats undelivered';
+  assert (select delivery_error_code from public.text_conversation_messages where id = v_reply) is null,
+    'delivery: error code cleared';
+
+  -- A Ticket reply's text, saved with its Ticket message.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+  values (v_ticket, v_org, null, 'text', 'open', 'Server', 'server');
+  insert into public.ticket_messages (ticket_id, organization_id, author_id, visibility, body)
+  values (v_ticket, v_org, v_kyle, 'public', 'Fixed.') returning id into v_message;
+  insert into public.outbound_client_texts (ticket_id, organization_id, to_number, kind, authorized_at, outcome)
+  values (v_ticket, v_org, '+14785550602', 'reply', '2026-12-04 12:10Z', 'sending') returning id into v_outbound;
+  perform public.desk_record_ticket_reply_text(
+    v_outbound, 'SMticketreply1', v_ticket, v_message, v_org, 'Fixed.', v_kyle, '2026-12-04 12:10Z');
+  perform public.desk_record_ticket_reply_text(
+    v_outbound, 'SMticketreply1', v_ticket, v_message, v_org, 'Fixed.', v_kyle, '2026-12-04 12:10Z');
+  assert (select outcome from public.outbound_client_texts where id = v_outbound) = 'sent', 'ticket text: sent';
+  select * into r from public.text_conversation_messages where ticket_message_id = v_message;
+  assert r.direction = 'out' and r.provider_message_id = 'SMticketreply1' and r.delivery_status = 'queued'
+    and r.ticket_id = v_ticket and r.to_number = '+14785550602' and r.pending_state is null,
+    'ticket text: an outbound conversation text';
+  assert (select count(*) from public.text_conversation_messages where ticket_message_id = v_message) = 1,
+    'ticket text: saved once';
+
+  -- And one that went by email instead.
+  insert into public.ticket_messages (ticket_id, organization_id, author_id, visibility, body)
+  values (v_ticket, v_org, v_kyle, 'public', 'By email.') returning id into v_message2;
+  perform public.desk_record_ticket_reply_email_fallback(v_ticket, v_message2, v_org, 'By email.', v_kyle,
+    '2026-12-04 12:11Z');
+  perform public.desk_record_ticket_reply_email_fallback(v_ticket, v_message2, v_org, 'By email.', v_kyle,
+    '2026-12-04 12:11Z');
+  select * into r from public.text_conversation_messages where ticket_message_id = v_message2;
+  assert r.delivery_status = 'email_fallback' and r.provider_message_id is null, 'fallback: saved';
+  assert (select count(*) from public.text_conversation_messages where ticket_message_id = v_message2) = 1,
+    'fallback: saved once';
+
+  -- A retried Ticket reply leaves the client's Pending texts alone.
+  update public.tickets set status = 'done', done_at = '2026-12-04 12:12Z' where id = v_ticket;
+  select * into r from public.desk_receive_client_text(
+    'SMpendingretry1', '+14785550602', null, '2026-12-04 12:13Z', v_org, 'one more thing');
+  assert r.out_status = 'pending', 'pending: got ' || r.out_status;
+  perform public.desk_record_text_delivery('SMticketreply1', 'failed', '30008', '2026-12-04 12:14Z');
+  select * into r from public.desk_start_text_retry(
+    v_org, (select id from public.text_conversation_messages where provider_message_id = 'SMticketreply1'),
+    v_kyle, '2026-12-04 12:15Z');
+  assert r.out_status = 'claimed', 'ticket retry: claimed';
+  assert (select ticket_id from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = v_ticket, 'ticket retry: on the same Ticket';
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'sent', 'SMretry2', '2026-12-04 12:15Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMpendingretry1')
+    = 'pending', 'ticket retry: pending text left pending';
+end $$;
+reset role;
+
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_record_text_delivery(text, text, text, timestamptz)', 'execute'),
+    'authenticated cannot record deliveries';
+  assert not has_function_privilege('authenticated',
+    'public.desk_start_text_retry(uuid, uuid, uuid, timestamptz)', 'execute'),
+    'authenticated cannot retry texts';
+  assert not has_function_privilege('authenticated',
+    'public.desk_record_ticket_reply_text(uuid, text, uuid, uuid, uuid, text, uuid, timestamptz)', 'execute'),
+    'authenticated cannot record ticket texts';
+  assert not has_function_privilege('authenticated',
+    'public.desk_record_ticket_reply_email_fallback(uuid, uuid, uuid, text, uuid, timestamptz)', 'execute'),
+    'authenticated cannot record fallbacks';
+  assert has_function_privilege('service_role',
+    'public.desk_record_text_delivery(text, text, text, timestamptz)', 'execute'),
+    'service_role records deliveries';
+end $$;
+
 \o
 select 'ticket_desk database tests passed';

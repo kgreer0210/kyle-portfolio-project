@@ -6,7 +6,7 @@
  * portal or client code.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { PendingTextState } from "@/lib/ticketDesk/ports";
+import type { ConversationDeliveryStatus, PendingTextState } from "@/lib/ticketDesk/ports";
 
 /** The signed-in admin's connection (`requireAdminUser().supabase`). */
 type AdminReader = SupabaseClient;
@@ -32,6 +32,12 @@ export interface InboxText {
   pendingGroupId: string | null;
   /** The Ticket it belongs to, if any. */
   ticket: { id: string; number: number } | null;
+  /** Outbound: Twilio's latest status, or `email_fallback` (a Ticket reply emailed instead). */
+  deliveryStatus: ConversationDeliveryStatus | null;
+  /** Twilio's error code on a failed or undelivered text. */
+  deliveryErrorCode: string | null;
+  /** Outbound: Try again was already used on it. */
+  retried: boolean;
 }
 
 export interface InboxConversation {
@@ -100,7 +106,7 @@ export async function loadInboxConversation(
     supabase
       .from("text_conversation_messages")
       .select(
-        "id, direction, body, from_number, created_at, pending_state, pending_group_id, ticket_id, tickets(number)",
+        "id, direction, body, from_number, created_at, pending_state, pending_group_id, ticket_id, tickets(number), delivery_status, delivery_error_code, retry_of_id",
       )
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false })
@@ -132,7 +138,13 @@ export async function loadInboxConversation(
     pending_group_id: string | null;
     ticket_id: string | null;
     tickets: { number: number } | Array<{ number: number }> | null;
+    delivery_status: ConversationDeliveryStatus | null;
+    delivery_error_code: string | null;
+    retry_of_id: string | null;
   }>;
+  // Texts already retried. A retry is always newer than its text, so it is
+  // in the loaded window whenever the text is.
+  const retried = new Set(rows.flatMap((row) => (row.retry_of_id ? [row.retry_of_id] : [])));
   const oldestFirst: InboxText[] = rows
     .map((row) => {
       const ticket = one(row.tickets);
@@ -146,6 +158,9 @@ export async function loadInboxConversation(
         pendingState: row.pending_state,
         pendingGroupId: row.pending_group_id,
         ticket: row.ticket_id && ticket ? { id: row.ticket_id, number: ticket.number } : null,
+        deliveryStatus: row.delivery_status,
+        deliveryErrorCode: row.delivery_error_code,
+        retried: retried.has(row.id),
       };
     })
     .reverse();

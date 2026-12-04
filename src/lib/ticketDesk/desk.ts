@@ -15,6 +15,7 @@ import type {
   DeskEmail,
   DeskPorts,
   DeskTicket,
+  OutboundSms,
   SmsGateway,
   TextContact,
   ClientTextConfirmation,
@@ -40,7 +41,10 @@ import {
   kylePhoneAutoAnswer,
   messagesClient,
   newTicketAlertText,
+  parseTextDeliveryStatus,
   providerOutcomeUncertain,
+  textDeliveryErrorCode,
+  textStatusCallbackUrl,
   relayTriageFlags,
   sendsRelayAlert,
   textBodyWithMedia,
@@ -342,6 +346,37 @@ export const conversationReplyNotSentReasons: Record<ConversationReplyNotSentRea
   failed: "Not sent: Twilio refused the text. Try again in a moment, or reach them another way.",
 };
 
+export interface TextRetryInput {
+  organizationId: string;
+  /** The failed or undelivered outbound text. */
+  conversationMessageId: string;
+  author: DeskAuthor;
+}
+
+export type TextRetryResult =
+  | ConversationReplyResult
+  /** No such outbound text for this client. */
+  | { status: "not_found" }
+  /** It hasn't failed, so there is nothing to try again. */
+  | { status: "not_retryable" };
+
+/** A Twilio status callback, as the route parsed it (unvalidated). */
+export interface TextDeliveryInput {
+  providerMessageId: string;
+  /** Twilio's MessageStatus. */
+  status: string;
+  /** Twilio's ErrorCode, if any. */
+  errorCode: string | null;
+}
+
+export type TextDeliveryResult =
+  /** `stale`: not ahead of the saved status (late or repeated); nothing written. */
+  | { status: "applied" | "stale" }
+  /** No outbound text has that MessageSid. */
+  | { status: "unknown" }
+  /** A MessageStatus delivery doesn't track (e.g. `receiving`). */
+  | { status: "ignored" };
+
 export type DismissPendingTextsResult =
   | { status: "archived" }
   /** Nothing left pending in the group: already archived, answered or converted. */
@@ -373,7 +408,7 @@ function logNotionFailure(what: string) {
  */
 function withOptOuts(gateway: SmsGateway, store: TicketStore) {
   return {
-    async send(message: { to: string; body: string }) {
+    async send(message: OutboundSms) {
       if (await store.isTextOptedOut(message.to)) {
         console.info("[ticket-desk] text to an opted-out number suppressed");
         return { providerMessageId: null, optedOut: true, textingOff: false };
@@ -392,6 +427,7 @@ export function createTicketDesk(ports: DeskPorts) {
   const sms = withOptOuts(ports.sms, store);
 
   const nowIso = () => clock.now().toISOString();
+  const statusCallbackUrl = textStatusCallbackUrl(config.siteUrl);
 
   /** Send a text unless the number opted out. Never throws. */
   async function sendText(message: { to: string; body: string }): Promise<SendTextResult> {
@@ -435,11 +471,13 @@ export function createTicketDesk(ports: DeskPorts) {
    * `exclude` (a reply's author) never gets a copy, whatever its case.
    * Failures are logged, never thrown. Returns false only when there was
    * someone to email and every email failed (a follow-up retries those).
+   * `onSent` runs when at least one email went out.
    */
   async function emailClients(
     ticket: DeskTicket,
     email: { kind: "reply"; authorEmail: string; body: string } | { kind: "done" },
     exclude?: string,
+    onSent?: () => Promise<void>,
   ): Promise<boolean> {
     let recipients;
     try {
@@ -471,6 +509,7 @@ export function createTicketDesk(ports: DeskPorts) {
         logFailure(`${email.kind} email failed`)(error);
       }
     }
+    if (onSent && failed < attempted) await onSent();
     return attempted === 0 || failed < attempted;
   }
 
@@ -587,6 +626,8 @@ export function createTicketDesk(ports: DeskPorts) {
     ticket: DeskTicket,
     body: string,
     kind: "reply" | "done",
+    /** A reply's Ticket message: a sent reply is saved in the client's conversation. */
+    reply?: { messageId: string; authorId: string },
   ): Promise<boolean> {
     let authorization: ClientTextAuthorization;
     try {
@@ -627,13 +668,31 @@ export function createTicketDesk(ports: DeskPorts) {
       // The raw gateway: the re-check above checked the opt-out and
       // texting switch under the number's lock, and re-reading them here,
       // outside it, is the race it closes.
-      ({ providerMessageId } = await ports.sms.send({ to: confirmation.to, body }));
+      // A reply asks for delivery status callbacks: Kyle sees whether it arrived.
+      ({ providerMessageId } = await ports.sms.send(
+        reply ? { to: confirmation.to, body, statusCallbackUrl } : { to: confirmation.to, body },
+      ));
     } catch (error) {
       logFailure(`text failed on ticket #${ticket.number}; emailing`)(error);
     }
-    await store
-      .recordClientTextResult(authorization.outboundId, providerMessageId)
-      .catch(logFailure("client text result record failed"));
+    if (reply) {
+      await store
+        .recordTicketReplyText({
+          outboundId: authorization.outboundId,
+          providerMessageId,
+          ticketId: ticket.id,
+          ticketMessageId: reply.messageId,
+          organizationId: ticket.organizationId,
+          body,
+          authorId: reply.authorId,
+          at: nowIso(),
+        })
+        .catch(logFailure("ticket reply text record failed"));
+    } else {
+      await store
+        .recordClientTextResult(authorization.outboundId, providerMessageId)
+        .catch(logFailure("client text result record failed"));
+    }
     if (!providerMessageId) {
       console.warn(`[ticket-desk] text not sent on ticket #${ticket.number}; emailing`);
       return false;
@@ -656,6 +715,50 @@ export function createTicketDesk(ports: DeskPorts) {
    * task is still owed (a follow-up then stays open); true when it exists,
    * was made, sync is off, or Kyle was told to check.
    */
+  /**
+   * Send an outbound conversation text already claimed in the store (a
+   * quick reply or a Try again) and record what became of it. A refusal
+   * removes the claim, so the same request can try again; a timeout keeps
+   * it as sent with no MessageSid (it may have gone out).
+   */
+  async function sendClaimedText(
+    claim: { conversationMessageId: string; to: string; body: string },
+    what: string,
+  ): Promise<ConversationReplyResult> {
+    const finish = (outcome: "sent" | "uncertain" | "not_sent", providerMessageId: string | null) =>
+      store.finishConversationReply({
+        conversationMessageId: claim.conversationMessageId,
+        outcome,
+        providerMessageId,
+        at: nowIso(),
+      });
+
+    let sent: Awaited<ReturnType<typeof sms.send>>;
+    try {
+      sent = await sms.send({ to: claim.to, body: claim.body, statusCallbackUrl });
+    } catch (error) {
+      logFailure(`${what} text failed`)(error);
+      if (providerOutcomeUncertain(error)) {
+        await finish("uncertain", null);
+        return {
+          status: "sent",
+          conversationMessageId: claim.conversationMessageId,
+          to: claim.to,
+          uncertain: true,
+        };
+      }
+      await finish("not_sent", null);
+      return { status: "not_sent", reason: "failed" };
+    }
+    if (!sent.providerMessageId) {
+      await finish("not_sent", null);
+      const reason = sent.optedOut ? "opted_out" : sent.textingOff ? "texting_off" : "gateway_off";
+      return { status: "not_sent", reason };
+    }
+    await finish("sent", sent.providerMessageId);
+    return { status: "sent", conversationMessageId: claim.conversationMessageId, to: claim.to };
+  }
+
   async function startNotionTask(ticket: DeskTicket, triageSummary: string | null): Promise<boolean> {
     try {
       if (await store.getTicketNotionTask(ticket.id)) return true;
@@ -877,11 +980,31 @@ export function createTicketDesk(ports: DeskPorts) {
    * Never throws. Returns false only when it didn't reach the client at
    * all (the text wasn't sent and every email failed).
    */
-  async function deliverKyleReply(ticket: DeskTicket, author: DeskAuthor, body: string): Promise<boolean> {
+  async function deliverKyleReply(
+    ticket: DeskTicket,
+    author: DeskAuthor,
+    body: string,
+    messageId: string,
+  ): Promise<boolean> {
     // A Logged ticket is silent: no reply text or email reaches the client.
     if (!messagesClient(ticket.channel)) return true;
-    if (ticket.channel === "text" && (await textReplyToClient(ticket, body, "reply"))) return true;
-    return emailClientContacts(ticket, author, body);
+    if (ticket.channel !== "text") return emailClientContacts(ticket, author, body);
+
+    const reply = { messageId, authorId: author.id };
+    if (await textReplyToClient(ticket, body, "reply", reply)) return true;
+    // Once an email went out, the conversation shows it went by email instead.
+    return emailClients(ticket, { kind: "reply", authorEmail: author.email, body }, author.email, () =>
+      store
+        .recordTicketReplyEmailFallback({
+          ticketId: ticket.id,
+          ticketMessageId: messageId,
+          organizationId: ticket.organizationId,
+          body,
+          authorId: author.id,
+          at: nowIso(),
+        })
+        .catch(logFailure("ticket reply email fallback record failed")),
+    );
   }
 
   /** Email a public message to the client contacts, never its author. */
@@ -1062,7 +1185,7 @@ export function createTicketDesk(ports: DeskPorts) {
           emailClientContacts(ticket, input.author, input.body),
         ]);
       } else {
-        await deliverKyleReply(ticket, input.author, input.body);
+        await deliverKyleReply(ticket, input.author, input.body, message.id);
       }
     }
 
@@ -1505,38 +1628,55 @@ export function createTicketDesk(ports: DeskPorts) {
           break;
       }
 
-      const finish = (outcome: "sent" | "uncertain" | "not_sent", providerMessageId: string | null) =>
-        store.finishConversationReply({
-          conversationMessageId: claim.conversationMessageId,
-          outcome,
-          providerMessageId,
-          at: nowIso(),
-        });
+      return sendClaimedText({ ...claim, body: input.body }, "quick reply");
+    },
 
-      let sent: Awaited<ReturnType<typeof sms.send>>;
-      try {
-        sent = await sms.send({ to: claim.to, body: input.body });
-      } catch (error) {
-        logFailure("quick reply text failed")(error);
-        if (providerOutcomeUncertain(error)) {
-          await finish("uncertain", null);
-          return {
-            status: "sent",
-            conversationMessageId: claim.conversationMessageId,
-            to: claim.to,
-            uncertain: true,
-          };
-        }
-        await finish("not_sent", null);
-        return { status: "not_sent", reason: "failed" };
+    /**
+     * Try again on an outbound text Twilio reported failed or undelivered:
+     * sent as a new outbound text (same body, same number, same Ticket if
+     * any), and the failed one stays as it was. Each failed text is retried
+     * once (a double-submit gets `duplicate`); a retry that fails can be
+     * retried in turn. Like a quick reply, there is no email fallback.
+     */
+    async retryText(input: TextRetryInput): Promise<TextRetryResult> {
+      const claim = await store.startTextRetry({
+        organizationId: input.organizationId,
+        conversationMessageId: input.conversationMessageId,
+        authorId: input.author.id,
+        at: nowIso(),
+      });
+      switch (claim.status) {
+        case "duplicate":
+          return { status: "duplicate", conversationMessageId: claim.conversationMessageId };
+        case "not_found":
+          return { status: "not_found" };
+        case "not_failed":
+          return { status: "not_retryable" };
+        case "no_number":
+        case "opted_out":
+        case "texting_off":
+          return { status: "not_sent", reason: claim.status };
+        case "claimed":
+          return sendClaimedText(claim, "retried text");
       }
-      if (!sent.providerMessageId) {
-        await finish("not_sent", null);
-        const reason = sent.optedOut ? "opted_out" : sent.textingOff ? "texting_off" : "gateway_off";
-        return { status: "not_sent", reason };
-      }
-      await finish("sent", sent.providerMessageId);
-      return { status: "sent", conversationMessageId: claim.conversationMessageId, to: claim.to };
+    },
+
+    /**
+     * A Twilio status callback for an outbound text, applied forward only
+     * by MessageSid (see `textDeliveryAdvances`). Unknown SIDs and
+     * statuses are ignored; a late or repeated callback writes nothing.
+     */
+    async recordTextDelivery(input: TextDeliveryInput): Promise<TextDeliveryResult> {
+      const status = parseTextDeliveryStatus(input.status);
+      const providerMessageId = input.providerMessageId.trim();
+      if (!status || !providerMessageId) return { status: "ignored" };
+      const outcome = await store.applyTextDeliveryStatus({
+        providerMessageId,
+        status,
+        errorCode: status === "failed" || status === "undelivered" ? textDeliveryErrorCode(input.errorCode) : null,
+        at: nowIso(),
+      });
+      return { status: outcome };
     },
 
     /** No reply needed: archive a client's pending group silently. Safe to repeat. */

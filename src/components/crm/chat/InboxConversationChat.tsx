@@ -52,6 +52,8 @@ export default function InboxConversationChat({
   const [dismissing, setDismissing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const dismissInFlight = useRef(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const retryInFlight = useRef(false);
 
   async function dismiss() {
     if (!pendingGroupId || dismissInFlight.current) return;
@@ -70,6 +72,22 @@ export default function InboxConversationChat({
     }
   }
 
+  /** Try again on a text that wasn't delivered: a new text, then a refresh. */
+  async function retry(conversationMessageId: string) {
+    if (retryInFlight.current) return;
+    retryInFlight.current = true;
+    setRetryError(null);
+    try {
+      const result = await postJson(`${base}/retry`, { conversationMessageId });
+      if (result.ok) router.refresh();
+      else setRetryError(result.error);
+    } catch {
+      setRetryError("I couldn't reach the server. Check the connection and try again.");
+    } finally {
+      retryInFlight.current = false;
+    }
+  }
+
   async function sendReply({ body, requestId }: { body: string; requestId: string }) {
     const result = await postJson(`${base}/reply`, { body, requestId });
     if (result.ok) router.refresh();
@@ -82,6 +100,7 @@ export default function InboxConversationChat({
       items={items}
       bottomGap="1.5rem"
       emptyLabel="No texts yet."
+      onRetry={(id) => void retry(id)}
       header={
         <div className="flex min-w-0 items-center gap-3">
           <Link href="/admin/inbox" className="shrink-0 text-sm text-text-secondary hover:text-white">
@@ -91,7 +110,13 @@ export default function InboxConversationChat({
         </div>
       }
       actionBar={
-        pendingGroupId && pendingCount > 0 ? (
+        <>
+          {retryError ? (
+            <p role="alert" className="mb-2 text-sm text-red-300">
+              {retryError}
+            </p>
+          ) : null}
+          {pendingGroupId && pendingCount > 0 ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-300/40 bg-amber-300/10 px-3 py-2">
             <span className="text-sm font-medium text-amber-100">
               {pendingCount === 1 ? "1 pending text" : `${pendingCount} pending texts`}
@@ -110,7 +135,8 @@ export default function InboxConversationChat({
               </p>
             ) : null}
           </div>
-        ) : null
+          ) : null}
+        </>
       }
       composer={
         <ChatComposer

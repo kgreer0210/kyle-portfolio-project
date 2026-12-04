@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { conversationReplyNotSentReasons } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testKylePhone } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testKylePhone, testSiteUrl } from "@/lib/ticketDesk/testing";
 
 /** Texts that went to clients (Kyle's own alerts left out). */
 function clientTexts(sent: Array<{ to: string; body: string }>) {
@@ -45,7 +45,9 @@ describe("ticket desk: Kyle replies in a client's conversation", () => {
     const result = await desk.replyInConversation(reply("Glad it's back. I'll keep an eye on it."));
 
     expect(result).toMatchObject({ status: "sent", to: bobPhone });
-    expect(clientTexts(sms.sent)).toEqual([{ to: bobPhone, body: "Glad it's back. I'll keep an eye on it." }]);
+    expect(clientTexts(sms.sent)).toEqual([
+      { to: bobPhone, body: "Glad it's back. I'll keep an eye on it.", statusCallbackUrl: `${testSiteUrl}/api/twilio/status` },
+    ]);
     const conversation = store.conversationFor("org-1");
     expect(conversation.map((message) => message.pendingState)).toEqual(["answered", "answered", null]);
     expect(conversation[2]).toMatchObject({
@@ -165,7 +167,7 @@ describe("ticket desk: Kyle replies in a client's conversation", () => {
 
     expect([first.status, second.status].sort()).toEqual(["duplicate", "sent"]);
     expect(third).toMatchObject({ status: "duplicate" });
-    expect(clientTexts(sms.sent)).toEqual([{ to: janePhone, body: "Looking now" }]);
+    expect(clientTexts(sms.sent)).toEqual([{ to: janePhone, body: "Looking now", statusCallbackUrl: `${testSiteUrl}/api/twilio/status` }]);
     expect(store.conversationFor("org-1").filter((message) => message.direction === "out")).toHaveLength(1);
   });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chatItemTime, inboxChatTimeline, textDestinationLabel } from "@/lib/chatTimeline";
+import { chatItemTime, inboxChatTimeline, textChatDelivery, textDestinationLabel } from "@/lib/chatTimeline";
 import type { InboxConversation } from "@/lib/inbox";
 
 const now = new Date("2026-12-04T20:00:00.000Z"); // 3:00 PM in Georgia
@@ -50,6 +50,9 @@ describe("inboxChatTimeline", () => {
         pendingState: null,
         pendingGroupId: null,
         ticket: { id: "ticket-12", number: 12 },
+        deliveryStatus: null,
+        deliveryErrorCode: null,
+        retried: false,
       },
       {
         id: "cm-2",
@@ -61,6 +64,9 @@ describe("inboxChatTimeline", () => {
         pendingState: null,
         pendingGroupId: null,
         ticket: null,
+        deliveryStatus: "delivered",
+        deliveryErrorCode: null,
+        retried: false,
       },
       {
         id: "cm-3",
@@ -72,6 +78,9 @@ describe("inboxChatTimeline", () => {
         pendingState: "pending",
         pendingGroupId: "group-1",
         ticket: null,
+        deliveryStatus: null,
+        deliveryErrorCode: null,
+        retried: false,
       },
     ],
   };
@@ -91,7 +100,13 @@ describe("inboxChatTimeline", () => {
         attachments: [],
         timeLabel: "10:00 AM",
       }),
-      expect.objectContaining({ id: "cm-2", kind: "kyle_message", channel: "text", ticket: null }),
+      expect.objectContaining({
+        id: "cm-2",
+        kind: "kyle_message",
+        channel: "text",
+        ticket: null,
+        delivery: { state: "delivered" },
+      }),
       expect.objectContaining({
         id: "cm-3",
         kind: "client_message",
@@ -99,5 +114,76 @@ describe("inboxChatTimeline", () => {
         pending: true,
       }),
     ]);
+  });
+});
+
+describe("textChatDelivery", () => {
+  const text = (deliveryStatus: Parameters<typeof textChatDelivery>[0]["deliveryStatus"], extra = {}) => ({
+    deliveryStatus,
+    deliveryErrorCode: null,
+    retried: false,
+    ...extra,
+  });
+
+  it("shows Twilio's progress as Sending, Sent and Delivered", () => {
+    for (const status of ["queued", "accepted", "sending"] as const) {
+      expect(textChatDelivery(text(status))).toEqual({ state: "sending" });
+    }
+    expect(textChatDelivery(text("sent"))).toEqual({ state: "sent" });
+    expect(textChatDelivery(text("delivered"))).toEqual({ state: "delivered" });
+  });
+
+  it("shows a failed or undelivered text as Not delivered, with why and Try again", () => {
+    expect(textChatDelivery(text("undelivered", { deliveryErrorCode: "30003" }))).toEqual({
+      state: "not_delivered",
+      detail: "Unreachable phone",
+      retryable: true,
+    });
+    expect(textChatDelivery(text("failed", { deliveryErrorCode: "12345" }))).toEqual({
+      state: "not_delivered",
+      detail: "Twilio error 12345",
+      retryable: true,
+    });
+    expect(textChatDelivery(text("failed"))).toEqual({ state: "not_delivered", detail: null, retryable: true });
+  });
+
+  it("offers Try again once: not on a text already retried", () => {
+    expect(textChatDelivery(text("failed", { retried: true }))).toMatchObject({ retryable: false });
+  });
+
+  it("shows a Ticket reply emailed instead, and nothing for a text with no status", () => {
+    expect(textChatDelivery(text("email_fallback"))).toEqual({ state: "email_fallback" });
+    expect(textChatDelivery(text(null))).toBeNull();
+  });
+});
+
+describe("inboxChatTimeline: a Ticket reply sent by email instead", () => {
+  it("is an Email message, not a text", () => {
+    const [item] = inboxChatTimeline(
+      {
+        organizationId: "org-1",
+        organizationName: "Acme",
+        replyNumber: null,
+        pendingGroupId: null,
+        texts: [
+          {
+            id: "cm-7",
+            direction: "out",
+            body: "Fixed.",
+            fromNumber: null,
+            contactName: null,
+            createdAt: "2026-12-04T15:00:00.000Z",
+            pendingState: null,
+            pendingGroupId: null,
+            ticket: { id: "ticket-12", number: 12 },
+            deliveryStatus: "email_fallback",
+            deliveryErrorCode: null,
+            retried: false,
+          },
+        ],
+      },
+      now,
+    );
+    expect(item).toMatchObject({ kind: "kyle_message", channel: "email", delivery: { state: "email_fallback" } });
   });
 });

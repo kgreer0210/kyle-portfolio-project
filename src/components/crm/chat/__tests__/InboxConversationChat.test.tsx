@@ -69,6 +69,45 @@ describe("InboxConversationChat", () => {
     );
   });
 
+  const undelivered: ChatTimelineItem = {
+    id: "cm-9",
+    kind: "kyle_message",
+    channel: "text",
+    body: "Your site is back up.",
+    attachments: [],
+    delivery: { state: "not_delivered", detail: "Unreachable phone", retryable: true },
+    at: "2026-12-04T15:05:00.000Z",
+    timeLabel: "10:05 AM",
+    dayKey: "2026-12-04",
+    dayLabel: "Today",
+  };
+
+  it("tries an undelivered text again and refreshes", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    renderChat({ items: [...items, undelivered], pendingGroupId: null, pendingCount: 0 });
+
+    expect(screen.getByText(/Not delivered/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    await waitFor(() => expect(router.refresh).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/admin/inbox/${ORG}/retry`,
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ conversationMessageId: "cm-9" }) }),
+    );
+  });
+
+  it("says why when Try again can't send", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ error: "Not sent: this number texted STOP." }), { status: 422 }),
+    );
+    renderChat({ items: [...items, undelivered], pendingGroupId: null, pendingCount: 0 });
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not sent: this number texted STOP.");
+    expect(router.refresh).not.toHaveBeenCalled();
+  });
+
   it("has no action bar when nothing is pending", () => {
     renderChat({ pendingGroupId: null, pendingCount: 0 });
 

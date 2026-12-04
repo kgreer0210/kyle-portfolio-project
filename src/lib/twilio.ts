@@ -101,7 +101,7 @@ export function createTwilioSmsGateway(
   fetchImpl: typeof fetch = fetch,
 ): SmsGateway {
   return {
-    async send({ to, body }) {
+    async send({ to, body, statusCallbackUrl }) {
       const live =
         config?.smsMode === "live" &&
         config.accountSid &&
@@ -132,6 +132,8 @@ export function createTwilioSmsGateway(
             From: live.businessNumber!,
             To: to,
             Body: body,
+            // Twilio posts this text's delivery status there (signed).
+            ...(statusCallbackUrl ? { StatusCallback: statusCallbackUrl } : {}),
           }),
           // Bounded well inside the 60-second reservation a client text
           // holds while it is sent (desk_confirm_client_text).

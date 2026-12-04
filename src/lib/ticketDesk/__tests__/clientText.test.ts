@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createTestDesk, testAdminEmail } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testSiteUrl } from "@/lib/ticketDesk/testing";
 
 const janePhone = "+14785550101";
 const kyle = { id: "admin-1", email: testAdminEmail };
@@ -86,7 +86,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
     });
 
     expect(result.status).toBe("posted");
-    expect(sms.sent).toEqual([{ to: janePhone, body: "On it — fixed by tonight." }]);
+    expect(sms.sent).toEqual([{ to: janePhone, body: "On it — fixed by tonight.", statusCallbackUrl: `${testSiteUrl}/api/twilio/status` }]);
     expect(mailer.sentOf("reply")).toEqual([]);
   });
 
@@ -105,7 +105,7 @@ describe("ticket desk: Kyle replies to a Text Ticket", () => {
       visibility: "public",
     });
 
-    expect(sms.sent).toEqual([{ to: "+14785550102", body: "Thanks Bob." }]);
+    expect(sms.sent).toEqual([{ to: "+14785550102", body: "Thanks Bob.", statusCallbackUrl: `${testSiteUrl}/api/twilio/status` }]);
   });
 
   it("never texts internal notes", async () => {

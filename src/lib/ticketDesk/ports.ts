@@ -140,6 +140,13 @@ export type TextDeliveryStatus =
   | "undelivered";
 
 /**
+ * An outbound conversation row's delivery status: Twilio's, or
+ * `email_fallback` for a Ticket reply that couldn't go by text and was
+ * emailed instead (no MessageSid; callbacks never touch it).
+ */
+export type ConversationDeliveryStatus = TextDeliveryStatus | "email_fallback";
+
+/**
  * One text in a client's text conversation (the Inbox): every
  * Business-number text to or from that client. Admin-only data.
  */
@@ -153,8 +160,8 @@ export interface ConversationMessage {
   toNumber: string | null;
   /** Twilio MessageSid. */
   providerMessageId: string | null;
-  /** Outbound only, set by later tickets (delivery status). */
-  deliveryStatus: TextDeliveryStatus | null;
+  /** Outbound only: Twilio's latest status, applied forward only (or `email_fallback`). */
+  deliveryStatus: ConversationDeliveryStatus | null;
   deliveryStatusAt: string | null;
   deliveryErrorCode: string | null;
   pendingState: PendingTextState | null;
@@ -165,6 +172,8 @@ export interface ConversationMessage {
   ticketMessageId: string | null;
   /** Kyle, for outbound texts. */
   authorId: string | null;
+  /** Outbound: the failed text this one is a Try again of. */
+  retryOfId: string | null;
   createdAt: string;
 }
 
@@ -311,6 +320,65 @@ export interface TicketStore {
   confirmClientText(input: { outboundId: string; organizationId: string }): Promise<ClientTextConfirmation>;
   /** Record what became of an authorized text (Twilio's SID, or null: not sent). */
   recordClientTextResult(outboundId: string, providerMessageId: string | null): Promise<void>;
+  /**
+   * Record what became of an authorized Ticket reply text, in one
+   * transaction (`desk_record_ticket_reply_text`): the authorization's
+   * outcome as `recordClientTextResult` does, and, when it was sent, an
+   * outbound text in the client's conversation with its MessageSid, status
+   * `queued`, the Ticket and the Ticket message.
+   */
+  recordTicketReplyText(input: {
+    outboundId: string;
+    providerMessageId: string | null;
+    ticketId: string;
+    ticketMessageId: string;
+    organizationId: string;
+    body: string;
+    authorId: string;
+    at: string;
+  }): Promise<void>;
+  /**
+   * A Text Ticket reply that couldn't go by text was emailed instead: save
+   * it in the client's conversation as an outbound row with status
+   * `email_fallback` (no MessageSid), linked to the Ticket message. Once
+   * per Ticket message.
+   */
+  recordTicketReplyEmailFallback(input: {
+    ticketId: string;
+    ticketMessageId: string;
+    organizationId: string;
+    body: string;
+    authorId: string;
+    at: string;
+  }): Promise<void>;
+  /**
+   * Apply a Twilio status callback to the outbound text with that
+   * MessageSid, forward only (`desk_record_text_delivery`, row-locked):
+   * queued/accepted/sending < sent < failed/undelivered < delivered.
+   * `stale` (nothing written) when it isn't ahead of the saved status;
+   * `unknown` when no outbound text has that SID.
+   */
+  applyTextDeliveryStatus(input: {
+    providerMessageId: string;
+    status: TextDeliveryStatus;
+    errorCode: string | null;
+    at: string;
+  }): Promise<"applied" | "stale" | "unknown">;
+  /**
+   * Claim a Try again of a failed or undelivered outbound text, in one
+   * transaction (`desk_start_text_retry`) under the client's intake lock
+   * and the row's lock: a new outbound row with the same body, to the same
+   * number, with `retryOfId` set (and the same Ticket, if any). A text
+   * already retried returns that retry (`duplicate`). The number must
+   * still be saved to the client with texting on and not opted out. Finish
+   * it with `finishConversationReply`.
+   */
+  startTextRetry(input: {
+    organizationId: string;
+    conversationMessageId: string;
+    authorId: string;
+    at: string;
+  }): Promise<TextRetryClaim>;
 
   /**
    * Whether the number is opted out now (`sms_is_opted_out`): its latest
@@ -541,6 +609,19 @@ export type ConversationReplyClaim =
   | { status: "opted_out"; to: string }
   | { status: "texting_off"; to: string };
 
+/** `TicketStore.startTextRetry`'s outcome. */
+export type TextRetryClaim =
+  | { status: "claimed"; conversationMessageId: string; to: string; body: string }
+  /** It was retried already (a double-submit): nothing new was written. */
+  | { status: "duplicate"; conversationMessageId: string }
+  /** No such outbound text for this client. */
+  | { status: "not_found" }
+  /** It hasn't failed (or isn't a text): nothing to retry. */
+  | { status: "not_failed" }
+  | { status: "no_number" }
+  | { status: "opted_out"; to: string }
+  | { status: "texting_off"; to: string };
+
 /** Triage's output a follow-up still needs: the Notion summary and the alert flags. */
 export interface FollowUpTriage {
   summary: string | null;
@@ -699,6 +780,17 @@ export interface Mailer {
   send(email: DeskEmail): Promise<void>;
 }
 
+export interface OutboundSms {
+  to: string;
+  body: string;
+  /**
+   * Where Twilio posts the text's delivery status (StatusCallback). Set on
+   * texts the conversation records (quick replies, Ticket replies, Try
+   * again); unset, Twilio posts none.
+   */
+  statusCallbackUrl?: string;
+}
+
 export interface SmsGateway {
   /**
    * Send a text from the Business number. `providerMessageId` is null when
@@ -706,7 +798,7 @@ export interface SmsGateway {
    * on failure; see `providerOutcomeUncertain` for which errors mean the
    * text may still have gone out.
    */
-  send(message: { to: string; body: string }): Promise<{ providerMessageId: string | null }>;
+  send(message: OutboundSms): Promise<{ providerMessageId: string | null }>;
 }
 
 export type NotionTaskStatus = "To do" | "Done";

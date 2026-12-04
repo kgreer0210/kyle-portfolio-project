@@ -4,8 +4,8 @@
  * the server render and the browser agree. A builder decides what its mode
  * may show: whatever it leaves out never reaches the browser.
  */
-import type { ChatItemTime, ChatTimelineItem } from "@/components/crm/chat/types";
-import type { InboxConversation } from "@/lib/inbox";
+import type { ChatDelivery, ChatItemTime, ChatTimelineItem } from "@/components/crm/chat/types";
+import type { InboxConversation, InboxText } from "@/lib/inbox";
 
 /** Kyle's time zone (Georgia): every chat time and day separator uses it. */
 export const CHAT_TIME_ZONE = "America/New_York";
@@ -63,17 +63,65 @@ export function textDestinationLabel(phoneE164: string): string {
   return `Text ${maskedNumber(phoneE164)}`;
 }
 
+/** Twilio error codes worth naming on a Not delivered bubble. */
+const deliveryErrorLabels: Record<string, string> = {
+  "21610": "The number texted STOP",
+  "30003": "Unreachable phone",
+  "30004": "Blocked by the recipient",
+  "30005": "Unknown or inactive number",
+  "30006": "Landline or unreachable carrier",
+  "30007": "Filtered by the carrier",
+  "30008": "Unknown carrier error",
+};
+
+/**
+ * An outbound conversation text's delivery state for its bubble (admin
+ * only; never put it in a client-mode timeline). Twilio's queued, accepted
+ * and sending read as Sending; failed and undelivered as Not delivered,
+ * with Try again until it has been retried. Null when there is no status
+ * (an inbound text, or one whose send outcome is unknown).
+ */
+export function textChatDelivery(
+  text: Pick<InboxText, "deliveryStatus" | "deliveryErrorCode" | "retried">,
+): ChatDelivery | null {
+  switch (text.deliveryStatus) {
+    case "queued":
+    case "accepted":
+    case "sending":
+      return { state: "sending" };
+    case "sent":
+      return { state: "sent" };
+    case "delivered":
+      return { state: "delivered" };
+    case "failed":
+    case "undelivered": {
+      const code = text.deliveryErrorCode;
+      return {
+        state: "not_delivered",
+        detail: code ? (deliveryErrorLabels[code] ?? `Twilio error ${code}`) : null,
+        retryable: !text.retried,
+      };
+    }
+    case "email_fallback":
+      return { state: "email_fallback" };
+    default:
+      return null;
+  }
+}
+
 /**
  * A client's text conversation (the admin Inbox) as an admin timeline:
  * client texts on the left, Kyle's on the right, each a Text message, with
- * a "#12" chip for texts that belong to a Ticket and pending texts marked.
+ * a "#12" chip for texts that belong to a Ticket, pending texts marked, and
+ * each of Kyle's texts with its delivery status.
  * Admin-only: never build a client-mode timeline from a conversation.
  */
 export function inboxChatTimeline(conversation: InboxConversation, now: Date): ChatTimelineItem[] {
   return conversation.texts.map((text) => ({
     ...chatItemTime(text.id, text.createdAt, now),
     kind: text.direction === "in" ? "client_message" : "kyle_message",
-    channel: "text",
+    // A Ticket reply emailed instead is shown where the text would be, as Email.
+    channel: text.deliveryStatus === "email_fallback" ? "email" : "text",
     body: text.body,
     authorLabel:
       text.direction === "in" ? (text.contactName ?? (text.fromNumber ? maskedNumber(text.fromNumber) : null)) : null,
@@ -86,5 +134,6 @@ export function inboxChatTimeline(conversation: InboxConversation, now: Date): C
         }
       : null,
     pending: text.pendingState === "pending",
+    delivery: text.direction === "out" ? textChatDelivery(text) : null,
   }));
 }

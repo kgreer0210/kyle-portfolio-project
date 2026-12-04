@@ -5,6 +5,7 @@ const auth = vi.hoisted(() => ({ role: "admin" as "admin" | "client" | "none" })
 const desk = vi.hoisted(() => ({
   calls: [] as Array<{ entry: string; input: unknown }>,
   replyResult: { status: "sent" } as unknown,
+  retryResult: { status: "sent" } as unknown,
 }));
 
 vi.mock("@/lib/api-auth", () => ({
@@ -20,6 +21,10 @@ vi.mock("@/lib/ticketDesk/production", () => ({
       desk.calls.push({ entry: "reply", input });
       return desk.replyResult;
     },
+    retryText: async (input: unknown) => {
+      desk.calls.push({ entry: "retry", input });
+      return desk.retryResult;
+    },
     dismissPendingTexts: async (input: unknown) => {
       desk.calls.push({ entry: "dismiss", input });
       return { status: "already_handled" };
@@ -29,6 +34,7 @@ vi.mock("@/lib/ticketDesk/production", () => ({
 
 import { POST as postReply } from "@/app/api/admin/inbox/[organizationId]/reply/route";
 import { POST as postDismiss } from "@/app/api/admin/inbox/[organizationId]/dismiss/route";
+import { POST as postRetry } from "@/app/api/admin/inbox/[organizationId]/retry/route";
 
 const ORG = "6f1c2a52-6a52-4d0c-9a5e-3c4c7f9b2d11";
 const ID = "0d9b0c55-3b7f-4a8e-8d9a-1b2c3d4e5f60";
@@ -46,6 +52,7 @@ beforeEach(() => {
   auth.role = "admin";
   desk.calls.length = 0;
   desk.replyResult = { status: "sent" };
+  desk.retryResult = { status: "sent" };
 });
 
 describe("Inbox routes", () => {
@@ -87,5 +94,46 @@ describe("Inbox routes", () => {
   it("answers ok for a double-submitted dismiss", async () => {
     const response = await postDismiss(request({ pendingGroupId: ID }), params(ORG));
     expect(response.status).toBe(200);
+  });
+});
+
+describe("Inbox Try again route", () => {
+  it("is admin-only and rejects malformed input before reaching the desk", async () => {
+    for (const role of ["client", "none"] as const) {
+      auth.role = role;
+      const response = await postRetry(request({ conversationMessageId: ID }), params(ORG));
+      expect(response.status).toBe(role === "client" ? 403 : 401);
+    }
+    auth.role = "admin";
+    expect((await postRetry(request({ conversationMessageId: "nope" }), params(ORG))).status).toBe(400);
+    expect((await postRetry(request({ conversationMessageId: ID }), params("nope"))).status).toBe(400);
+    expect(desk.calls).toEqual([]);
+  });
+
+  it("hands the desk the text and Kyle, and answers ok for a send or a double-submit", async () => {
+    for (const result of [{ status: "sent" }, { status: "duplicate", conversationMessageId: ID }]) {
+      desk.calls.length = 0;
+      desk.retryResult = result;
+      const response = await postRetry(request({ conversationMessageId: ID }), params(ORG));
+      expect(response.status).toBe(200);
+      expect(desk.calls).toEqual([
+        {
+          entry: "retry",
+          input: { organizationId: ORG, conversationMessageId: ID, author: { id: "admin-1", email: "kyle@example.test" } },
+        },
+      ]);
+    }
+  });
+
+  it("answers Not sent with the reason, 409 for a text that hasn't failed, 404 for an unknown one", async () => {
+    desk.retryResult = { status: "not_sent", reason: "opted_out" };
+    const notSent = await postRetry(request({ conversationMessageId: ID }), params(ORG));
+    expect(notSent.status).toBe(422);
+    expect(await notSent.json()).toMatchObject({ reason: "opted_out", error: expect.stringMatching(/^Not sent: /) });
+
+    desk.retryResult = { status: "not_retryable" };
+    expect((await postRetry(request({ conversationMessageId: ID }), params(ORG))).status).toBe(409);
+    desk.retryResult = { status: "not_found" };
+    expect((await postRetry(request({ conversationMessageId: ID }), params(ORG))).status).toBe(404);
   });
 });

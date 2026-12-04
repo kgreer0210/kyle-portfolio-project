@@ -340,6 +340,88 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("finish conversation reply", error);
     },
 
+    async recordTicketReplyText(input) {
+      const { error } = await supabase.rpc("desk_record_ticket_reply_text", {
+        p_outbound_id: input.outboundId,
+        p_provider_message_id: input.providerMessageId,
+        p_ticket_id: input.ticketId,
+        p_ticket_message_id: input.ticketMessageId,
+        p_organization_id: input.organizationId,
+        p_body: input.body,
+        p_author_id: input.authorId,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("record ticket reply text", error);
+    },
+
+    async recordTicketReplyEmailFallback(input) {
+      const { error } = await supabase.rpc("desk_record_ticket_reply_email_fallback", {
+        p_ticket_id: input.ticketId,
+        p_ticket_message_id: input.ticketMessageId,
+        p_organization_id: input.organizationId,
+        p_body: input.body,
+        p_author_id: input.authorId,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("record ticket reply email fallback", error);
+    },
+
+    async applyTextDeliveryStatus({ providerMessageId, status, errorCode, at }) {
+      const { data, error } = await supabase.rpc("desk_record_text_delivery", {
+        p_provider_message_id: providerMessageId,
+        p_status: status,
+        p_error_code: errorCode,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("record text delivery", error);
+      if (data === "applied" || data === "stale" || data === "unknown") return data;
+      throw safeOperationError("record text delivery", null);
+    },
+
+    async startTextRetry({ organizationId, conversationMessageId, authorId, at }) {
+      const { data, error } = await supabase.rpc("desk_start_text_retry", {
+        p_organization_id: organizationId,
+        p_conversation_message_id: conversationMessageId,
+        p_author_id: authorId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("start text retry", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_conversation_message_id?: string | null;
+          out_to_number?: string | null;
+          out_body?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "claimed":
+          if (row.out_conversation_message_id && row.out_to_number && row.out_body != null) {
+            return {
+              status: "claimed",
+              conversationMessageId: row.out_conversation_message_id,
+              to: row.out_to_number,
+              body: row.out_body,
+            };
+          }
+          break;
+        case "duplicate":
+          if (row.out_conversation_message_id) {
+            return { status: "duplicate", conversationMessageId: row.out_conversation_message_id };
+          }
+          break;
+        case "not_found":
+        case "not_failed":
+        case "no_number":
+          return { status: row.out_status };
+        case "opted_out":
+        case "texting_off":
+          if (row.out_to_number) return { status: row.out_status, to: row.out_to_number };
+          break;
+      }
+      throw safeOperationError("start text retry", null);
+    },
+
     async archivePendingGroup({ organizationId, pendingGroupId }) {
       const { data, error } = await supabase.rpc("desk_archive_pending_group", {
         p_organization_id: organizationId,

@@ -1,3 +1,4 @@
+import type { TextDeliveryStatus } from "@/lib/ticketDesk/ports";
 import type { TicketChannel, TicketPriority, TicketStatus } from "@/types/crm";
 
 /**
@@ -217,4 +218,47 @@ export function providerOutcomeUncertain(error: unknown): boolean {
     error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
   if (typeof status !== "number" || !Number.isInteger(status)) return true;
   return UNCERTAIN_PROVIDER_STATUSES.has(status);
+}
+
+/** The Twilio status callback route's path (`src/app/api/twilio/status`). */
+export const TEXT_STATUS_CALLBACK_PATH = "/api/twilio/status";
+
+/** Where Twilio posts outbound texts' delivery status: its exact signed URL. */
+export function textStatusCallbackUrl(siteUrl: string): string {
+  return adminUrl(siteUrl, TEXT_STATUS_CALLBACK_PATH);
+}
+
+const TEXT_DELIVERY_RANK: Record<TextDeliveryStatus, number> = {
+  queued: 0,
+  accepted: 0,
+  sending: 0,
+  sent: 1,
+  failed: 2,
+  undelivered: 2,
+  delivered: 3,
+};
+
+/** Twilio's MessageStatus, if it is one a text's delivery tracks (else null). */
+export function parseTextDeliveryStatus(value: string | null | undefined): TextDeliveryStatus | null {
+  const status = value?.trim().toLowerCase() ?? "";
+  return Object.hasOwn(TEXT_DELIVERY_RANK, status) ? (status as TextDeliveryStatus) : null;
+}
+
+/**
+ * Whether a callback moves a text's status forward: queued/accepted/sending
+ * < sent < failed/undelivered < delivered. Failures are terminal except
+ * that a later delivered wins; anything at or behind the saved status (a
+ * late or repeated callback) is not applied.
+ */
+export function textDeliveryAdvances(
+  current: TextDeliveryStatus | null,
+  next: TextDeliveryStatus,
+): boolean {
+  return current === null || TEXT_DELIVERY_RANK[next] > TEXT_DELIVERY_RANK[current];
+}
+
+/** Twilio's ErrorCode, kept only when it is a plain number. */
+export function textDeliveryErrorCode(value: string | null | undefined): string | null {
+  const code = value?.trim() ?? "";
+  return /^\d{1,6}$/.test(code) ? code : null;
 }

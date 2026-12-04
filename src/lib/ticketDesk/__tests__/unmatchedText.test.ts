@@ -157,7 +157,7 @@ describe("ticket desk: Unmatched texts", () => {
     });
 
     expect(reply).toMatchObject({ status: "posted" });
-    expect(world.sms.sent).toContainEqual({ to: strangerPhone, body: "On it, Bob" });
+    expect(world.sms.sent).toContainEqual({ to: strangerPhone, body: "On it, Bob", statusCallbackUrl: `${testSiteUrl}/api/twilio/status` });
   });
 
   it("routes a text that arrives while Kyle assigns the number as a client text", async () => {

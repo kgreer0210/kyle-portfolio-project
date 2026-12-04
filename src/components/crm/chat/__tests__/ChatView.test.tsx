@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import ChatView from "../ChatView";
 import ChatComposer from "../ChatComposer";
-import type { ChatTimelineItem } from "../types";
+import type { ChatDelivery, ChatTimelineItem } from "../types";
 
 const day1 = { dayKey: "2026-12-03", dayLabel: "Yesterday" };
 const day2 = { dayKey: "2026-12-04", dayLabel: "Today" };
@@ -63,6 +63,64 @@ function bubble(text: string) {
 }
 
 describe("ChatView in admin mode", () => {
+  function outbound(id: string, delivery: ChatDelivery, channel: "text" | "email" = "text"): ChatTimelineItem {
+    return {
+      id,
+      kind: "kyle_message",
+      channel,
+      body: `reply ${id}`,
+      at: "2026-12-04T15:00:00.000Z",
+      timeLabel: "10:00 AM",
+      ...day2,
+      attachments: [],
+      delivery,
+    };
+  }
+
+  it("labels each outbound text's delivery status", () => {
+    render(
+      <ChatView
+        mode="admin"
+        items={[
+          outbound("d1", { state: "sending" }),
+          outbound("d2", { state: "sent" }),
+          outbound("d3", { state: "delivered" }),
+          outbound("d4", { state: "not_delivered", detail: "Unreachable phone", retryable: true }),
+          outbound("d5", { state: "email_fallback" }, "email"),
+        ]}
+        onRetry={() => {}}
+      />,
+    );
+
+    expect(within(bubble("reply d1")).getByText("Sending")).toBeInTheDocument();
+    expect(within(bubble("reply d2")).getByText("Sent")).toBeInTheDocument();
+    expect(within(bubble("reply d3")).getByText("Delivered")).toBeInTheDocument();
+    const notDelivered = within(bubble("reply d4")).getByText(/Not delivered/);
+    expect(notDelivered).toHaveTextContent("Not delivered · Unreachable phone");
+    expect(notDelivered.className).toMatch(/text-red/);
+    expect(within(bubble("reply d5")).getByText("Sent by email instead")).toBeInTheDocument();
+    expect(within(bubble("reply d5")).getByText("Email")).toBeInTheDocument();
+  });
+
+  it("offers Try again only on a retryable text, and passes its ID", () => {
+    const onRetry = vi.fn();
+    render(
+      <ChatView
+        mode="admin"
+        items={[
+          outbound("d4", { state: "not_delivered", retryable: true }),
+          outbound("d6", { state: "not_delivered", retryable: false }),
+          outbound("d3", { state: "delivered" }),
+        ]}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    fireEvent.click(within(bubble("reply d4")).getByRole("button", { name: "Try again" }));
+    expect(onRetry).toHaveBeenCalledWith("d4");
+  });
+
   it("puts client messages on the left and mine on the right, each with its time", () => {
     render(<ChatView mode="admin" items={timeline} />);
 
