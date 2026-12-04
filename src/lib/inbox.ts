@@ -7,6 +7,7 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ticketStatusLabels } from "@/lib/crm";
+import { safeOperationError } from "@/lib/safeError";
 import type { ConversationDeliveryStatus, PendingTextState } from "@/lib/ticketDesk/ports";
 import { textTicketTitle } from "@/lib/ticketDesk/rules";
 import type { TicketStatus } from "@/types/crm";
@@ -105,7 +106,7 @@ async function readAll<T>(
   const rows: T[] = [];
   for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await read(from, from + PAGE_SIZE - 1);
-    if (error) throw error;
+    if (error) throw safeOperationError("read Inbox rows", error);
     const page = (data ?? []) as T[];
     rows.push(...page);
     if (page.length < PAGE_SIZE) return rows;
@@ -206,7 +207,7 @@ export async function listClientTicketOptions(
     .eq("organization_id", organizationId)
     .order("last_activity_at", { ascending: false })
     .limit(TICKET_PICKER_LIMIT);
-  if (error) throw error;
+  if (error) throw safeOperationError("list client Tickets for the Inbox", error);
   return ((data ?? []) as Array<{ id: string; number: number; title: string; status: TicketStatus }>).map(
     (row) => ({
       id: row.id,
@@ -312,10 +313,10 @@ export async function loadInboxConversation(
       .limit(1)
       .maybeSingle(),
   ]);
-  if (organization.error) throw organization.error;
-  if (latestFromClient.error) throw latestFromClient.error;
-  if (texts.error) throw texts.error;
-  if (phones.error) throw phones.error;
+  if (organization.error) throw safeOperationError("load the Inbox client", organization.error);
+  if (latestFromClient.error) throw safeOperationError("load the Inbox reply number", latestFromClient.error);
+  if (texts.error) throw safeOperationError("load Inbox texts", texts.error);
+  if (phones.error) throw safeOperationError("load the client's numbers", phones.error);
   if (!organization.data) return null;
 
   const contacts = new Map(
@@ -387,6 +388,6 @@ export async function countPendingTexts(supabase: AdminReader): Promise<number> 
     .from("text_conversation_messages")
     .select("id", { count: "exact", head: true })
     .eq("pending_state", "pending");
-  if (error) throw error;
+  if (error) throw safeOperationError("count Pending texts", error);
   return count ?? 0;
 }
