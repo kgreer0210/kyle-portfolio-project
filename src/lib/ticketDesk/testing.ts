@@ -13,6 +13,7 @@ import { createTicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   AttachFilesInput,
   Clock,
+  ConversationMessage,
   DeskConfig,
   DeskEmail,
   DeskMessage,
@@ -72,11 +73,21 @@ export interface InMemoryTicketStore extends TicketStore {
   adminAuthor: { id: string; email: string } | null;
   /**
    * Claimed inbound texts, with the Ticket and client message each was
-   * linked to, and whether it opened that Ticket (never split).
+   * linked to, whether it opened that Ticket (never split), and the
+   * conversation message it became.
    */
   readonly inboundTexts: Array<
-    InboundTextClaim & { ticketId: string | null; messageId: string | null; opensTicket: boolean }
+    InboundTextClaim & {
+      ticketId: string | null;
+      messageId: string | null;
+      opensTicket: boolean;
+      conversationMessageId?: string | null;
+    }
   >;
+  /** Every text in every client's text conversation (the Inbox), oldest first. */
+  readonly conversationMessages: ConversationMessage[];
+  /** One client's text conversation, oldest first. */
+  conversationFor(organizationId: string): ConversationMessage[];
   /**
    * Make the next text intake (opening a Ticket, a keyword, an Unmatched
    * text, or a Relay reply's log row) fail after its claim is written, as
@@ -127,6 +138,14 @@ export interface InMemoryTicketStore extends TicketStore {
   removeContactPhone(phoneE164: string): void;
   /** Seed an existing Ticket; unspecified fields get sensible defaults. */
   seedTicket(ticket: Partial<DeskTicket> & { organizationId: string }): DeskTicket;
+  /**
+   * Seed an Open Text Ticket opened from a client's text (as a converted
+   * Pending text would be): the text's claim links the number to it, so
+   * Kyle's replies and the Done notice are texted back to `fromNumber`.
+   */
+  seedTextTicket(
+    ticket: Partial<DeskTicket> & { organizationId: string; fromNumber: string },
+  ): DeskTicket;
   messagesFor(ticketId: string): DeskMessage[];
 }
 
@@ -156,6 +175,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const unmatchedTexts: UnmatchedText[] = [];
   const outboundTexts: InMemoryTicketStore["outboundTexts"] = [];
   const followUps: InMemoryTicketStore["followUps"] = new Map();
+  const conversations = new Map<string, string>();
+  const conversationMessages: ConversationMessage[] = [];
+  let conversationSeq = 0;
+  let pendingGroupSeq = 0;
   let ticketSeq = 0;
   let unmatchedSeq = 0;
   let messageSeq = 0;
@@ -198,11 +221,50 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     notionTasks.set(ticketId, { ...next, revision: changed ? task.revision + 1 : task.revision });
   }
 
-  /** The client's most recently active Ticket. */
-  function latestTicketOf(organizationId: string): DeskTicket | undefined {
+  /** The client's most recently active Open or Waiting-on-client Ticket: a text joins it. */
+  function activeTicketOf(organizationId: string): DeskTicket | undefined {
     return [...tickets.values()]
-      .filter((ticket) => ticket.organizationId === organizationId)
+      .filter(
+        (ticket) =>
+          ticket.organizationId === organizationId &&
+          (ticket.status === "open" || ticket.status === "waiting_on_client"),
+      )
       .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+  }
+
+  /** The client's text conversation ID (one per organization), made on first use. */
+  function conversationIdOf(organizationId: string): string {
+    let id = conversations.get(organizationId);
+    if (!id) {
+      id = `conversation-${conversations.size + 1}`;
+      conversations.set(organizationId, id);
+    }
+    return id;
+  }
+
+  function insertConversationMessage(
+    input: Pick<ConversationMessage, "organizationId" | "direction" | "body" | "createdAt"> &
+      Partial<ConversationMessage>,
+  ): ConversationMessage {
+    conversationSeq += 1;
+    const message: ConversationMessage = {
+      id: `conversation-message-${conversationSeq}`,
+      conversationId: conversationIdOf(input.organizationId),
+      fromNumber: null,
+      toNumber: null,
+      providerMessageId: null,
+      deliveryStatus: null,
+      deliveryStatusAt: null,
+      deliveryErrorCode: null,
+      pendingState: null,
+      pendingGroupId: null,
+      ticketId: null,
+      ticketMessageId: null,
+      authorId: null,
+      ...input,
+    };
+    conversationMessages.push(message);
+    return message;
   }
 
   /** The number that last texted about a Ticket (latest received; ties: recorded last). */
@@ -349,6 +411,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     notionTasks,
     notionTaskCreates,
     unmatchedTexts,
+    conversationMessages,
+
+    conversationFor(organizationId) {
+      return conversationMessages.filter((message) => message.organizationId === organizationId);
+    },
 
     addOrganization(organization) {
       organizations.set(organization.id, organization);
@@ -381,6 +448,37 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         },
         seed,
       );
+    },
+
+    seedTextTicket({ fromNumber, ...seed }) {
+      const ticket = store.seedTicket({
+        channel: "text",
+        title: "The contact form is broken again",
+        description: "The contact form is broken again",
+        ...seed,
+      });
+      const providerMessageId = `SMseed${ticket.number}`;
+      const saved = insertConversationMessage({
+        organizationId: ticket.organizationId,
+        direction: "in",
+        body: ticket.description,
+        fromNumber,
+        providerMessageId,
+        pendingState: "converted",
+        pendingGroupId: `pending-group-${(pendingGroupSeq += 1)}`,
+        ticketId: ticket.id,
+        createdAt: ticket.createdAt,
+      });
+      inboundTexts.push({
+        providerMessageId,
+        fromNumber,
+        receivedAt: ticket.createdAt,
+        ticketId: ticket.id,
+        messageId: null,
+        opensTicket: true,
+        conversationMessageId: saved.id,
+      });
+      return ticket;
     },
 
     messagesFor(ticketId) {
@@ -477,34 +575,61 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       };
     },
 
-    async findLatestTicket(organizationId) {
-      const latest = latestTicketOf(organizationId);
-      return latest ? { ...latest } : null;
-    },
-
-    async openTextTicket({ claim, organizationId, title, description, joinSince }) {
-      // One transaction, like desk_open_text_ticket: all or nothing.
+    async receiveClientTextIntake({ claim, organizationId, toNumber, body }) {
+      // One transaction, like desk_receive_client_text: all or nothing.
       if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
         return { status: "duplicate" as const };
       }
+      // The number must still be saved to that client (it may have been
+      // removed or moved since the desk's lookup).
       if (!numberSavedTo(claim.fromNumber, organizationId)) return { status: "rerouted" as const };
-      // The join decision, re-made under the client's intake lock.
-      const latest = latestTicketOf(organizationId);
-      if (latest && latest.lastActivityAt >= joinSince) return { status: "join" as const, ticket: { ...latest } };
-      if (!claimInTransaction(claim, true)) return { status: "duplicate" as const };
-      const ticket = insertTicket({
+      if (!claimInTransaction(claim)) return { status: "duplicate" as const };
+      const inbound = inboundTexts[inboundTexts.length - 1];
+      const text = {
         organizationId,
-        createdBy: null,
-        type: "request",
-        channel: "text",
-        priority: "normal",
-        category: null,
-        title,
-        description,
+        direction: "in" as const,
+        body,
+        fromNumber: claim.fromNumber,
+        toNumber,
+        providerMessageId: claim.providerMessageId,
         createdAt: claim.receivedAt,
-      });
-      inboundTexts[inboundTexts.length - 1].ticketId = ticket.id;
-      return { status: "opened" as const, ticket: { ...ticket } };
+      };
+
+      // Decided here, under the client's intake lock: never from an earlier read.
+      const ticket = activeTicketOf(organizationId);
+      if (ticket) {
+        const message = insertMessage({
+          ticketId: ticket.id,
+          organizationId,
+          authorId: null,
+          visibility: "public",
+          channel: "text",
+          body,
+          isSystem: false,
+          createdAt: claim.receivedAt,
+        });
+        const saved = insertConversationMessage({ ...text, ticketId: ticket.id, ticketMessageId: message.id });
+        Object.assign(inbound, { ticketId: ticket.id, messageId: message.id, conversationMessageId: saved.id });
+        patchTicket(ticket.id, {
+          lastActivityAt: claim.receivedAt,
+          ...(statusAfterReply(ticket.status) ?? {}),
+        });
+        return {
+          status: "joined" as const,
+          ticket: { ...ticket },
+          previousStatus: ticket.status,
+          messageId: message.id,
+          conversationMessageId: saved.id,
+        };
+      }
+
+      const group = conversationMessages.find(
+        (entry) => entry.organizationId === organizationId && entry.pendingState === "pending",
+      )?.pendingGroupId;
+      const pendingGroupId = group ?? `pending-group-${(pendingGroupSeq += 1)}`;
+      const saved = insertConversationMessage({ ...text, pendingState: "pending", pendingGroupId });
+      inbound.conversationMessageId = saved.id;
+      return { status: "pending" as const, conversationMessageId: saved.id, pendingGroupId };
     },
 
     async recordTextKeyword({ claim, consent }) {
@@ -514,38 +639,6 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         smsConsents.push({ phoneE164: claim.fromNumber, occurredAt: claim.receivedAt, ...consent });
       }
       return true;
-    },
-
-    async appendClientText({ claim, organizationId, ticketId, body }) {
-      // One transaction, like desk_append_client_text: all or nothing.
-      if (inboundTexts.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return { status: "duplicate" as const };
-      }
-      const ticket = tickets.get(ticketId);
-      if (!ticket) throw new Error(`No ticket ${ticketId}`);
-      // The number must still be saved to the Ticket's client (it may have
-      // been removed or moved since the desk's lookup).
-      if (ticket.organizationId !== organizationId || !numberSavedTo(claim.fromNumber, organizationId)) {
-        return { status: "rerouted" as const };
-      }
-      const message = insertMessage({
-        ticketId,
-        organizationId: ticket.organizationId,
-        authorId: null,
-        visibility: "public",
-        channel: "text",
-        body,
-        isSystem: false,
-        createdAt: claim.receivedAt,
-      });
-      inboundTexts.push({ ...claim, ticketId, messageId: message.id, opensTicket: false });
-      const reopens = ticket.status === "waiting_on_client" || ticket.status === "done";
-      patchTicket(ticketId, {
-        lastActivityAt: claim.receivedAt,
-        ...(reopens ? { status: "open" as const, doneAt: null } : {}),
-      });
-      if (ticket.status === "done") markNotionResetPending(ticketId);
-      return { status: "appended" as const, messageId: message.id, previousStatus: ticket.status };
     },
 
     async findTextNumberForTicket(ticketId) {
@@ -1308,6 +1401,8 @@ export function fixedClock(iso = "2026-12-02T15:00:00.000Z"): FixedClock {
 }
 
 export const testAdminEmail = "kyle@kygrsolutions.com";
+/** The site's URL in tests: alert links start with it. */
+export const testSiteUrl = "https://kygrsolutions.test";
 /** Kyle's personal phone in tests: Relay alerts go here, Relay replies come from here. */
 export const testKylePhone = "+14785550199";
 
@@ -1326,7 +1421,12 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
     notion: createFakeNotionTasks(),
     triage: createFakeTriage(),
     clock: fixedClock(),
-    config: { adminEmails: [testAdminEmail], kylePersonalPhone: testKylePhone, ...config },
+    config: {
+      adminEmails: [testAdminEmail],
+      kylePersonalPhone: testKylePhone,
+      siteUrl: testSiteUrl,
+      ...config,
+    },
   };
   return { ...ports, desk: createTicketDesk(ports) };
 }

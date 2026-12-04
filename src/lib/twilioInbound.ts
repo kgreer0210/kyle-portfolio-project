@@ -72,12 +72,11 @@ export async function handleInboundSms(
   const mediaCount = Number.parseInt(params.get("NumMedia") ?? "0", 10);
   const result = await deps.receiveClientText({
     from,
+    to: normalizePhoneNumber(params.get("To") ?? "") || null,
     body: params.get("Body") ?? "",
     providerMessageId,
     mediaCount: Number.isFinite(mediaCount) ? Math.min(Math.max(mediaCount, 0), MAX_MEDIA) : 0,
   });
-
-  if (result.status === "opened") deps.runAfter(result.followUp);
 
   return { status: 200, outcome: result.status };
 }

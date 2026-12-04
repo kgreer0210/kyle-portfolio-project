@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { relayRejectionNotices } from "@/lib/ticketDesk/desk";
-import { createTestDesk, testAdminEmail, testKylePhone, triageResult, created } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testAdminEmail, testKylePhone, testSiteUrl, triageResult, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
 const janePhone = "+14785550101";
@@ -60,19 +60,10 @@ describe("ticket desk: Relay alerts", () => {
     expect(mailer.sent).toEqual([]);
   });
 
-  it("alerts on a new Text Ticket and each client message after it, with flags in the first alert only", async () => {
-    const { desk, store, sms, triage } = setup();
-    triage.next = { triage: triageResult({ missing_info: ["Which page?"] }), hasScope: false };
-
-    const opened = await desk.receiveClientText({
-      from: janePhone,
-      body: "can you swap the hero image?",
-      providerMessageId: "SMin1",
-      mediaCount: 0,
-    });
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
-    await opened.followUp();
-    const n = opened.ticket.number;
+  it("alerts on each client message on a Text Ticket, whatever its Channel", async () => {
+    const { desk, store, sms } = setup();
+    const ticket = store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone });
+    const n = ticket.number;
 
     const joined = await desk.receiveClientText({
       from: janePhone,
@@ -82,26 +73,24 @@ describe("ticket desk: Relay alerts", () => {
     });
     if (joined.status !== "joined") throw new Error("expected the text to join");
     await desk.recordClientReply({
-      ticketId: opened.ticket.id,
+      ticketId: ticket.id,
       author: client,
       body: "Replying from email too",
       channel: "email",
     });
     await desk.recordClientReply({
-      ticketId: opened.ticket.id,
+      ticketId: ticket.id,
       author: client,
       body: "And from the portal",
       channel: "portal",
     });
 
     expect(alertsToKyle(sms)).toEqual([
-      `[#${n} Acme] can you swap the hero image?\n⚠ missing info`,
-      `[#${n} Acme] the one on the home page`,
+      `[#${n} Acme · Jane Doe] the one on the home page\n${testSiteUrl}/admin/tickets/${ticket.id}`,
       `[#${n} Acme] Replying from email too`,
       `[#${n} Acme] And from the portal`,
     ]);
     expect(store.relayAlerts.map((alert) => alert.messageId)).toEqual([
-      null,
       joined.messageId,
       expect.any(String),
       expect.any(String),
@@ -164,16 +153,38 @@ function thread(world: ReturnType<typeof setup>, ticketId: string) {
 }
 
 
+/**
+ * A Text Ticket for Jane's texts. The first call seeds one (as a converted
+ * Pending text would be) with a delivered Relay alert about it, as Kyle had
+ * when it opened; later calls are Jane's texts, which join it.
+ */
 async function textTicket(world: ReturnType<typeof setup>, body: string, sid: string) {
-  const result = await world.desk.receiveClientText({
-    from: janePhone,
-    body,
-    providerMessageId: sid,
-    mediaCount: 0,
+  const active = [...world.store.tickets.values()].find(
+    (ticket) => ticket.organizationId === "org-1" && ticket.status !== "done",
+  );
+  if (active) {
+    const result = await world.desk.receiveClientText({ from: janePhone, body, providerMessageId: sid, mediaCount: 0 });
+    if (result.status !== "joined") throw new Error(result.status);
+    return result.ticket;
+  }
+  const now = world.clock.now().toISOString();
+  const ticket = world.store.seedTextTicket({
+    organizationId: "org-1",
+    fromNumber: janePhone,
+    title: body,
+    description: body,
+    createdAt: now,
+    lastActivityAt: now,
+    aiTriagedAt: now,
   });
-  if (result.status !== "opened" && result.status !== "joined") throw new Error(result.status);
-  if (result.status === "opened") await result.followUp();
-  return result.ticket;
+  const alertId = await world.store.startRelayAlert({
+    ticketId: ticket.id,
+    messageId: null,
+    body: `[#${ticket.number} Acme] ${body}`,
+    sentAt: now,
+  });
+  await world.store.finishRelayAlert(alertId, `SMalert${sid}`);
+  return ticket;
 }
 
 async function portalTicket(world: ReturnType<typeof setup>, title: string) {
@@ -405,7 +416,7 @@ describe("ticket desk: Kyle's Relay replies", () => {
     expect(plain).toEqual({ status: "rejected", reason: "no_recent_alert" });
     expect(numbered).toEqual({ status: "rejected", reason: "no_recent_alert" });
     expect(thread(world, ticket.id)).toEqual([]);
-    expect(world.sms.sent.filter((m) => m.to === janePhone)).toHaveLength(1); // the acknowledgement
+    expect(world.sms.sent.filter((m) => m.to === janePhone)).toEqual([]);
     expect(world.store.relayReplies).toEqual([
       expect.objectContaining({ outcome: "rejected", reason: "no_recent_alert", ticketId: null }),
       expect.objectContaining({ outcome: "rejected", reason: "no_recent_alert", ticketId: ticket.id }),
@@ -482,7 +493,8 @@ describe("ticket desk: carrier keywords from Kyle's phone", () => {
     const world = setup();
     await world.desk.receiveRelayReply(kyleText("STOP"));
 
-    await textTicket(world, "can you swap the hero image?", "SMin1");
+    world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone });
+    await world.desk.receiveClientText({ from: janePhone, body: "hello?", providerMessageId: "SMin1", mediaCount: 0 });
     expect(alertsToKyle(world.sms)).toEqual([]);
 
     world.clock.set("2026-12-02T15:05:00.000Z");
@@ -520,7 +532,9 @@ describe("ticket desk: alerts follow the incoming message", () => {
     });
 
     expect(joined).toMatchObject({ status: "joined", ticket: { id: ticket.id } });
-    expect(alertsToKyle(world.sms)).toEqual([`[#${ticket.number} Acme] also the footer`]);
+    expect(alertsToKyle(world.sms)).toEqual([
+      `[#${ticket.number} Acme · Jane Doe] also the footer\n${testSiteUrl}/admin/tickets/${ticket.id}`,
+    ]);
     expect(world.store.relayAlerts).toHaveLength(1);
   });
 
@@ -533,7 +547,8 @@ describe("ticket desk: alerts follow the incoming message", () => {
       occurredAt: world.clock.now().toISOString(),
     });
 
-    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    const ticket = world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone });
+    await world.desk.receiveClientText({ from: janePhone, body: "hello?", providerMessageId: "SMin0", mediaCount: 0 });
     await world.desk.receiveClientText({
       from: "+14785550199",
       body: "who is this?",
@@ -568,8 +583,9 @@ describe("ticket desk: Kyle's reply when the text can't be sent", () => {
 describe("ticket desk: only delivered alerts can be answered", () => {
   it("logs an alert the gateway didn't send, but a reply to it is rejected", async () => {
     const world = setup();
+    const ticket = world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone });
     world.sms.disabled = true;
-    const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
+    await world.desk.receiveClientText({ from: janePhone, body: "the one on the home page", providerMessageId: "SMin1", mediaCount: 0 });
     world.sms.disabled = false;
 
     expect(world.store.relayAlerts).toEqual([
@@ -580,7 +596,7 @@ describe("ticket desk: only delivered alerts can be answered", () => {
 
     expect(plain).toEqual({ status: "rejected", reason: "no_recent_alert" });
     expect(numbered).toEqual({ status: "rejected", reason: "no_recent_alert" });
-    expect(thread(world, ticket.id)).toEqual([]);
+    expect(thread(world, ticket.id).map((m) => m.body)).toEqual(["the one on the home page"]);
   });
 
   it("routes a plain reply past a newer unsent alert to the last delivered one", async () => {
@@ -643,12 +659,12 @@ describe("ticket desk: retried webhooks after a failure", () => {
     const ticket = await textTicket(world, "can you swap the hero image?", "SMin1");
     const text = { from: janePhone, body: "the one on the home page", providerMessageId: "SMin2", mediaCount: 0 };
 
-    const append = world.store.appendClientText;
-    world.store.appendClientText = async () => {
+    const intake = world.store.receiveClientTextIntake;
+    world.store.receiveClientTextIntake = async () => {
       throw new Error("database went away");
     };
     await expect(world.desk.receiveClientText(text)).rejects.toThrow();
-    world.store.appendClientText = append;
+    world.store.receiveClientTextIntake = intake;
     const retry = await world.desk.receiveClientText(text);
 
     expect(retry).toMatchObject({ status: "joined" });

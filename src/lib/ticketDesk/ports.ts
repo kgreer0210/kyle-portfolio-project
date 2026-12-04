@@ -121,25 +121,72 @@ export interface InboundTextClaim {
   receivedAt: string;
 }
 
-/** Tickets, their messages and attachments, and who to tell about them. */
-/** `TicketStore.openTextTicket`'s outcome. */
-export type OpenTextTicketResult =
-  | { status: "opened"; ticket: DeskTicket }
+/**
+ * What became of a Pending text (GLOSSARY.md, "Pending text"): still
+ * `pending`; `answered` (Kyle replied in the conversation); `archived` (No
+ * reply needed); or `converted` / `attached` (now in a Ticket). Null for a
+ * text that joined a Ticket on arrival, and for outbound texts.
+ */
+export type PendingTextState = "pending" | "answered" | "archived" | "converted" | "attached";
+
+/** Twilio's message status, as its status callback reports it. */
+export type TextDeliveryStatus =
+  | "queued"
+  | "accepted"
+  | "sending"
+  | "sent"
+  | "delivered"
+  | "failed"
+  | "undelivered";
+
+/**
+ * One text in a client's text conversation (the Inbox): every
+ * Business-number text to or from that client. Admin-only data.
+ */
+export interface ConversationMessage {
+  id: string;
+  conversationId: string;
+  organizationId: string;
+  direction: "in" | "out";
+  body: string;
+  fromNumber: string | null;
+  toNumber: string | null;
+  /** Twilio MessageSid. */
+  providerMessageId: string | null;
+  /** Outbound only, set by later tickets (delivery status). */
+  deliveryStatus: TextDeliveryStatus | null;
+  deliveryStatusAt: string | null;
+  deliveryErrorCode: string | null;
+  pendingState: PendingTextState | null;
+  /** The client's consecutive pending texts share one group. */
+  pendingGroupId: string | null;
+  /** The Ticket the text belongs to, and its Ticket message. */
+  ticketId: string | null;
+  ticketMessageId: string | null;
+  /** Kyle, for outbound texts. */
+  authorId: string | null;
+  createdAt: string;
+}
+
+/** `TicketStore.receiveClientTextIntake`'s outcome. */
+export type ClientTextIntakeResult =
+  | {
+      /** It joined the client's latest Open or Waiting-on-client Ticket. */
+      status: "joined";
+      /** The Ticket as it was before the text (a Waiting Ticket is now Open). */
+      ticket: DeskTicket;
+      previousStatus: TicketStatus;
+      messageId: string;
+      conversationMessageId: string;
+    }
+  | {
+      /** No Open or Waiting Ticket: a Pending text in the conversation. */
+      status: "pending";
+      conversationMessageId: string;
+      pendingGroupId: string;
+    }
   | { status: "duplicate" }
   /** The number is no longer saved to that client: nothing written; route again. */
-  | { status: "rerouted" }
-  /**
-   * Re-checked under the client's intake lock, the client now has a Ticket
-   * active within the join window (another text opened or joined it since
-   * the caller's read): nothing written; join the text to `ticket`.
-   */
-  | { status: "join"; ticket: DeskTicket };
-
-/** `TicketStore.appendClientText`'s outcome. */
-export type AppendClientTextResult =
-  | { status: "appended"; messageId: string; previousStatus: TicketStatus }
-  | { status: "duplicate" }
-  /** The number is no longer saved to the Ticket's client: nothing written; route again. */
   | { status: "rerouted" };
 
 export interface TicketStore {
@@ -197,28 +244,26 @@ export interface TicketStore {
 
   /** The client contact a mobile number (E.164) is saved to, if any. */
   findContactByPhone(phoneE164: string): Promise<TextContact | null>;
-  /** The organization's Ticket with the most recent activity, any state. */
-  findLatestTicket(organizationId: string): Promise<DeskTicket | null>;
   /**
-   * A client text opens a Text Ticket, in one transaction: claim its
-   * provider message ID, create the Ticket (no `createdBy`), and link the
-   * text to it as the Ticket's opener (never a `#new` split candidate).
-   * Under the number's lock it first checks the number is still saved to
-   * `organizationId`. Returns the created Ticket (no separate read), or
-   * `duplicate` (already claimed) or `rerouted` (the number was removed or
-   * moved to another client since the caller's lookup), writing nothing.
-   * The join decision is re-made under a per-client lock: if the client has
-   * a Ticket active since `joinSince` (the 3-day join rule), it writes
-   * nothing and returns `join` with that Ticket, so two texts arriving
-   * together (from one number or two of the client's) never both open one.
+   * A saved client's text, in one transaction (`desk_receive_client_text`):
+   * under the number's lock it checks the number is still saved to
+   * `organizationId` (else `rerouted`), claims the MessageSid (else
+   * `duplicate`), and under the client's intake lock decides where it
+   * goes. If the client has an Open or Waiting-on-client Ticket, it joins
+   * the most recently active one: a public client message, linked to the
+   * claim, with last activity bumped and Waiting reopened to Open. A Done
+   * Ticket is never joined. Otherwise it is a Pending text, in the same
+   * pending group as the client's other pending texts. Either way it is
+   * saved in the client's text conversation (one per organization) and
+   * the claim links to it. Writes nothing unless `joined` or `pending`.
    */
-  openTextTicket(input: {
+  receiveClientTextIntake(input: {
     claim: InboundTextClaim;
     organizationId: string;
-    title: string;
-    description: string;
-    joinSince: string;
-  }): Promise<OpenTextTicketResult>;
+    /** The Business number it was sent to, when the provider says. */
+    toNumber: string | null;
+    body: string;
+  }): Promise<ClientTextIntakeResult>;
   /**
    * A carrier keyword, in one transaction: claim its provider message ID
    * and, unless `consent` is null (HELP), append its keyword row to the
@@ -229,23 +274,6 @@ export interface TicketStore {
     claim: InboundTextClaim;
     consent: Omit<TextKeywordConsent, "phoneE164" | "occurredAt"> | null;
   }): Promise<boolean>;
-  /**
-   * A client text joins a Ticket, in one transaction: claim its provider
-   * message ID, save it as a public client message linked to the claim,
-   * bump the Ticket's last activity and reopen it if it was Waiting on
-   * client or Done (`statusAfterReply`). Under the number's lock it first
-   * checks the number is still saved to `organizationId` (the Ticket's
-   * client). Writes nothing and returns `duplicate` when the ID was
-   * already claimed (a retried webhook never posts twice), or `rerouted`
-   * when the number was removed or moved to another client since the
-   * caller's lookup.
-   */
-  appendClientText(input: {
-    claim: InboundTextClaim;
-    organizationId: string;
-    ticketId: string;
-    body: string;
-  }): Promise<AppendClientTextResult>;
   /**
    * The number that most recently texted about this Ticket. For reads
    * only: a text to it must be authorized with `authorizeClientText`.
@@ -691,7 +719,12 @@ export type RelayReplyRejection =
    * was never recorded): it may answer that alert, so it isn't routed by
    * an older one. A `#12` reply still works.
    */
-  | "unconfirmed_alert";
+  | "unconfirmed_alert"
+  /**
+   * The alert was about a Pending text (no Ticket): answer it from the
+   * Inbox, never by a Relay reply.
+   */
+  | "pending_text";
 
 /** The Relay reply log's record of what happened to a reply. */
 export interface RelayReplyOutcome {
@@ -713,6 +746,8 @@ export interface RelayAlert {
   ticketId: string | null;
   /** Set only on "[unknown]" alerts. */
   unmatchedTextId?: string;
+  /** Set only on alerts about a Pending text (no Ticket yet). */
+  conversationMessageId?: string;
   /** The client message it was about; null for a new Ticket. */
   messageId: string | null;
   body: string;
@@ -833,6 +868,8 @@ export interface DeskConfig {
    * come from. Null turns Relay alerts off.
    */
   kylePersonalPhone: string | null;
+  /** The site's absolute URL (`NEXT_PUBLIC_SITE_URL`), for admin links in alerts. */
+  siteUrl: string;
 }
 
 export interface DeskPorts {

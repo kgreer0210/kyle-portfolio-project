@@ -73,25 +73,25 @@ describe("handleInboundSms", () => {
     expect(receiveClientText).not.toHaveBeenCalled();
   });
 
-  it("hands a signed client text to the desk and runs the follow-up later", async () => {
-    const followUp = vi.fn(async () => {});
+  it("hands a signed client text to the desk, with nothing left to run later", async () => {
     const { value, receiveClientText, runAfter } = deps({
-      status: "opened",
-      ticket: { id: "ticket-1", number: 1 } as never,
-      followUp,
+      status: "pending",
+      organizationId: "org-1",
+      conversationMessageId: "cm-1",
     });
     const rawBody = form({ NumMedia: "2" });
 
     const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
 
-    expect(result).toEqual({ status: 200, outcome: "opened" });
+    expect(result).toEqual({ status: 200, outcome: "pending" });
     expect(receiveClientText).toHaveBeenCalledWith({
       from: "+14785550101",
+      to: "+14785550000",
       body: "Form is broken",
       providerMessageId: "SM123",
       mediaCount: 2,
     });
-    expect(runAfter).toHaveBeenCalledWith(followUp);
+    expect(runAfter).not.toHaveBeenCalled();
   });
 
   it("hands texts from Kyle's personal number to the desk as Relay replies, never client texts", async () => {

@@ -1683,5 +1683,199 @@ begin
 end $$;
 reset role;
 
+-- 26. Inbox intake (desk_receive_client_text): a client text joins the
+--     client's most recently active Open or Waiting-on-client Ticket, never
+--     a Done one, and is otherwise a Pending text in the client's one
+--     conversation, grouped with its other pending texts. The claim and
+--     every row commit together; a retry writes nothing.
+insert into public.organizations (id, name, slug)
+values
+  ('00000000-0000-0000-0000-00000000c005', 'Pied Piper', 'pied-piper'),
+  ('00000000-0000-0000-0000-00000000c006', 'Hooli XYZ', 'hooli-xyz');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c005', 'Richard', '+14785550501'),
+  ('00000000-0000-0000-0000-00000000c005', 'Jared', '+14785550502'),
+  ('00000000-0000-0000-0000-00000000c006', 'Big Head', '+14785550601'),
+  ('00000000-0000-0000-0000-00000000c006', 'Gilfoyle', '+14785550602');
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description, done_at, last_activity_at)
+values
+  ('00000000-0000-0000-0000-0000000000e1'::uuid, '00000000-0000-0000-0000-00000000c005', null,
+    'text', 'done', 'Old work', 'done', '2026-12-04 09:00Z', '2026-12-04 09:00Z');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c005'::uuid;
+  r record;
+  v_group uuid;
+  v_waiting uuid := '00000000-0000-0000-0000-0000000000e2'::uuid;
+begin
+  -- A Done Ticket, however recent, is never joined: the text is pending.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox1', '+14785550501', '+14787775799', '2026-12-04 10:00Z', v_org, 'got it, thanks');
+  assert r.out_status = 'pending', 'inbox: pending, got ' || coalesce(r.out_status, 'null');
+  assert r.out_ticket is null and r.out_message_id is null, 'inbox: pending has no Ticket';
+  v_group := r.out_pending_group_id;
+  assert v_group is not null, 'inbox: pending has a group';
+  assert (select status from public.tickets where id = '00000000-0000-0000-0000-0000000000e1') = 'done',
+    'inbox: Done stays Done';
+  assert not exists (select 1 from public.ticket_messages where body = 'got it, thanks'),
+    'inbox: no Ticket message for a pending text';
+  assert (select conversation_message_id from public.inbound_texts where provider_message_id = 'SMinbox1')
+    = r.out_conversation_message_id, 'inbox: claim links its conversation message';
+  assert (select pending_state from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = 'pending', 'inbox: pending state';
+  assert (select to_number from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = '+14787775799', 'inbox: to number saved';
+
+  -- A retry writes nothing.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox1', '+14785550501', '+14787775799', '2026-12-04 10:00:05Z', v_org, 'got it, thanks');
+  assert r.out_status = 'duplicate', 'inbox retry: duplicate';
+  assert (select count(*) from public.text_conversation_messages where organization_id = v_org) = 1,
+    'inbox retry: one conversation message';
+
+  -- Another of the client's numbers: same conversation, same pending group.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox2', '+14785550502', null, '2026-12-04 10:01Z', v_org, 'also, call me');
+  assert r.out_status = 'pending' and r.out_pending_group_id = v_group, 'inbox: grouped with the pending text';
+  assert (select count(*) from public.text_conversations where organization_id = v_org) = 1,
+    'inbox: one conversation per client';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-04 10:01Z', 'inbox: conversation last message time';
+
+  -- A number not saved to this client is rerouted, writing nothing.
+  select * into r from public.desk_receive_client_text(
+    'SMinbox3', '+14785550601', null, '2026-12-04 10:02Z', v_org, 'wrong client');
+  assert r.out_status = 'rerouted', 'inbox: rerouted';
+  assert not exists (select 1 from public.inbound_texts where provider_message_id = 'SMinbox3'),
+    'inbox rerouted: nothing claimed';
+
+  -- A Waiting-on-client Ticket is joined and goes back to Open.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description, last_activity_at)
+  values (v_waiting, v_org, null, 'portal', 'waiting_on_client', 'Logo', 'logo', '2026-12-03 09:00Z');
+  select * into r from public.desk_receive_client_text(
+    'SMinbox4', '+14785550501', null, '2026-12-04 10:03Z', v_org, 'here is the logo');
+  assert r.out_status = 'joined', 'inbox: joined, got ' || coalesce(r.out_status, 'null');
+  assert (r.out_ticket ->> 'id')::uuid = v_waiting, 'inbox: joined the Waiting Ticket';
+  assert r.out_ticket -> 'organizations' ->> 'name' = 'Pied Piper', 'inbox: with the client''s name';
+  assert r.out_previous_status = 'waiting_on_client', 'inbox: previous status';
+  assert (select status from public.tickets where id = v_waiting) = 'open', 'inbox: Waiting back to Open';
+  assert (select last_activity_at from public.tickets where id = v_waiting) = '2026-12-04 10:03Z',
+    'inbox: last activity bumped';
+  assert (select ticket_message_id from public.text_conversation_messages where id = r.out_conversation_message_id)
+    = r.out_message_id, 'inbox: conversation message links the Ticket message';
+  assert (select pending_state from public.text_conversation_messages where id = r.out_conversation_message_id)
+    is null, 'inbox: a joined text is not pending';
+  assert (select message_id from public.inbound_texts where provider_message_id = 'SMinbox4') = r.out_message_id,
+    'inbox: claim links its Ticket message';
+  assert (select channel from public.ticket_messages where id = r.out_message_id) = 'text',
+    'inbox: joined message is a text';
+end $$;
+reset role;
+
+-- 26b. Grants: only the service role runs the intake; admins may read the
+--      conversation tables, clients may not.
+do $$
+begin
+  assert not has_function_privilege('authenticated',
+    'public.desk_receive_client_text(text, text, text, timestamptz, uuid, text)', 'execute'),
+    'authenticated cannot receive client texts';
+  assert not has_function_privilege('anon',
+    'public.desk_receive_client_text(text, text, text, timestamptz, uuid, text)', 'execute'),
+    'anon cannot receive client texts';
+  assert has_function_privilege('service_role',
+    'public.desk_receive_client_text(text, text, text, timestamptz, uuid, text)', 'execute'),
+    'service_role can receive client texts';
+  assert not has_table_privilege('anon', 'public.text_conversation_messages', 'select'),
+    'anon cannot select conversation messages';
+  assert not has_table_privilege('authenticated', 'public.text_conversation_messages', 'insert'),
+    'authenticated cannot insert conversation messages';
+  assert not has_table_privilege('authenticated', 'public.text_conversations', 'update'),
+    'authenticated cannot update conversations';
+end $$;
+
+-- A signed-in client (not an admin) reads no conversation rows.
+insert into auth.users (id, email)
+values ('00000000-0000-0000-0000-0000000000b5', 'richard@example.test');
+insert into public.profiles (id, email, role)
+values ('00000000-0000-0000-0000-0000000000b5', 'richard@example.test', 'client');
+insert into public.organization_members (organization_id, user_id)
+values ('00000000-0000-0000-0000-00000000c005', '00000000-0000-0000-0000-0000000000b5');
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims',
+  '{"sub": "00000000-0000-0000-0000-0000000000b5", "role": "authenticated"}', true) \g /dev/null
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000b5', true) \g /dev/null
+do $$
+begin
+  assert (select count(*) from public.text_conversation_messages) = 0, 'client: no conversation messages';
+  assert (select count(*) from public.text_conversations) = 0, 'client: no conversations';
+end $$;
+commit;
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims',
+  '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}', true) \g /dev/null
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000a1', true) \g /dev/null
+do $$
+begin
+  assert (select count(*) from public.text_conversation_messages
+          where organization_id = '00000000-0000-0000-0000-00000000c005') = 3, 'admin: reads the conversation';
+end $$;
+commit;
+
+-- A Relay alert can be about a Pending text, and the reply log accepts
+-- the pending_text rejection.
+set role service_role;
+do $$
+begin
+  insert into public.relay_alerts (conversation_message_id, body, sent_at, pending)
+  select id, '[Pied Piper] got it', '2026-12-04 10:00Z', false
+  from public.text_conversation_messages where provider_message_id = 'SMinbox1';
+  begin
+    insert into public.relay_alerts (body, sent_at) values ('no subject', '2026-12-04 10:00Z');
+    assert false, 'relay alert: a subject is required';
+  exception when check_violation then null;
+  end;
+  insert into public.relay_replies (provider_message_id, body, outcome, reason)
+  values ('SMpendingtext', 'You''re welcome', 'rejected', 'pending_text');
+end $$;
+reset role;
+
+-- 26c. The race: the first text's transaction is still open (it holds the
+--      client's intake lock, as a pending text). A second text from another
+--      of the client's numbers waits for it, then lands in the same group.
+begin;
+set local role service_role;
+select out_status from public.desk_receive_client_text(
+  'SMinboxrace1', '+14785550601', null, '2026-12-04 11:00Z',
+  '00000000-0000-0000-0000-00000000c006', 'first') \g /dev/null
+select dblink_connect('racer6', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer6', $q$
+  select out_status, out_pending_group_id from public.desk_receive_client_text(
+    'SMinboxrace2', '+14785550602', null, '2026-12-04 11:00:01Z',
+    '00000000-0000-0000-0000-00000000c006'::uuid, 'second')
+$q$) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer6') = 1, 'inbox race: the second text waits for the client''s intake lock';
+end $$;
+commit;
+do $$
+declare
+  v_status text;
+  v_group uuid;
+begin
+  select s, g into v_status, v_group from dblink_get_result('racer6') as x(s text, g uuid);
+  assert v_status = 'pending', 'inbox race: the second text is pending';
+  assert v_group = (select pending_group_id from public.text_conversation_messages
+                    where provider_message_id = 'SMinboxrace1'), 'inbox race: one pending group';
+  assert (select count(*) from public.text_conversations
+          where organization_id = '00000000-0000-0000-0000-00000000c006') = 1, 'inbox race: one conversation';
+end $$;
+select dblink_disconnect('racer6') \g /dev/null
+
 \o
 select 'ticket_desk database tests passed';

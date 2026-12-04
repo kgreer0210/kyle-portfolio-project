@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TEXT_ACKNOWLEDGEMENT } from "@/lib/ticketDesk/desk";
 import { createTestDesk, testAdminEmail, testKylePhone, created } from "@/lib/ticketDesk/testing";
 
 const client = { id: "user-1", email: "jane@acme.com" };
@@ -28,26 +27,27 @@ afterEach(() => {
 });
 
 describe("ticket desk: an interrupted text intake leaves nothing for the replay to skip", () => {
-  it("opens the Text Ticket on the replay, linked so replies are texted back", async () => {
+  it("joins the Ticket on the replay, once, linked so replies are texted back", async () => {
     const world = setup();
+    const open = world.store.seedTicket({ organizationId: "org-1", channel: "text", status: "open" });
     world.store.interruptNextIntake = true;
 
-    await expect(world.desk.receiveClientText(text("The form is broken", "SMopen"))).rejects.toThrow();
+    await expect(world.desk.receiveClientText(text("The form is broken", "SMjoin"))).rejects.toThrow();
     expect(world.store.inboundTexts).toEqual([]);
-    expect(world.store.tickets.size).toBe(0);
+    expect(world.store.messagesFor(open.id)).toEqual([]);
+    expect(world.store.conversationMessages).toEqual([]);
     expect(world.sms.sent).toEqual([]);
 
-    const replay = await world.desk.receiveClientText(text("The form is broken", "SMopen"));
-    if (replay.status !== "opened") throw new Error(`expected a new Ticket, got ${replay.status}`);
-    expect(world.store.tickets.size).toBe(1);
-    expect(world.sms.sent).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
-    expect(await world.store.findTextNumberForTicket(replay.ticket.id)).toBe(janePhone);
+    const replay = await world.desk.receiveClientText(text("The form is broken", "SMjoin"));
+    expect(replay).toMatchObject({ status: "joined", ticket: { id: open.id } });
+    expect(await world.store.findTextNumberForTicket(open.id)).toBe(janePhone);
 
-    // A second delivery after the commit is a duplicate, and opens nothing.
-    expect(await world.desk.receiveClientText(text("The form is broken", "SMopen"))).toEqual({
+    // A second delivery after the commit is a duplicate, and posts nothing.
+    expect(await world.desk.receiveClientText(text("The form is broken", "SMjoin"))).toEqual({
       status: "duplicate",
     });
-    expect(world.store.tickets.size).toBe(1);
+    expect(world.store.messagesFor(open.id)).toHaveLength(1);
+    expect(world.store.conversationMessages).toHaveLength(1);
   });
 
   it("records a STOP on the replay", async () => {
@@ -90,8 +90,7 @@ describe("ticket desk: an interrupted text intake leaves nothing for the replay 
 describe("ticket desk: a failed text recipient lookup falls back to email", () => {
   it("emails Kyle's reply and the Done notice when the text authorization throws", async () => {
     const world = setup();
-    const opened = await world.desk.receiveClientText(text("The form is broken", "SMopen"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
+    const opened = { ticket: world.store.seedTextTicket({ organizationId: "org-1", fromNumber: janePhone }) };
     world.sms.sent.length = 0;
     world.store.authorizeClientText = async () => {
       throw new Error("database went away");

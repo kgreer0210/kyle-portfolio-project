@@ -28,14 +28,19 @@ function setup() {
 type World = ReturnType<typeof setup>;
 
 async function clientText(world: World, body: string, sid: string) {
-  const result = await world.desk.receiveClientText({ from: janePhone, body, providerMessageId: sid, mediaCount: 0 });
-  if (result.status === "opened") await result.followUp();
-  return result;
+  return world.desk.receiveClientText({ from: janePhone, body, providerMessageId: sid, mediaCount: 0 });
 }
 
 /** A Text Ticket, then a second text that joins it, then Kyle's `#new` (not followed up yet). */
 async function splitTicket(world: World) {
-  await clientText(world, "can you swap the hero image?", "SMin1");
+  world.store.seedTextTicket({
+    organizationId: "org-1",
+    fromNumber: janePhone,
+    title: "can you swap the hero image?",
+    description: "can you swap the hero image?",
+    createdAt: "2026-12-02T15:00:00.000Z",
+    aiTriagedAt: "2026-12-02T15:00:00.000Z",
+  });
   world.clock.set("2026-12-02T16:00:00.000Z");
   await clientText(world, "Separate thing: our domain renews next week", "SMin2");
   const split = await world.desk.receiveRelayReply({ body: "#new I'll handle it", providerMessageId: "SMkyle-split" });
@@ -252,7 +257,14 @@ describe("ticket desk: an earlier Relay alert still pending behind a later sent 
 describe("ticket desk: a send another request already started", () => {
   it("leaves the follow-up open, and the next resume tells Kyle instead of resending", async () => {
     const world = setup();
-    await clientText(world, "can you swap the hero image?", "SMin1");
+    world.store.seedTextTicket({
+    organizationId: "org-1",
+    fromNumber: janePhone,
+    title: "can you swap the hero image?",
+    description: "can you swap the hero image?",
+    createdAt: "2026-12-02T15:00:00.000Z",
+    aiTriagedAt: "2026-12-02T15:00:00.000Z",
+  });
     world.clock.set("2026-12-02T16:00:00.000Z");
     await clientText(world, "Separate thing: our domain renews next week", "SMin2");
     // Another request started the reply first (and then died).

@@ -19,15 +19,13 @@ function setup(primaryContactEmail = "jane@acme.com", memberEmails: string[] = [
 }
 
 async function textTicket(world: ReturnType<typeof setup>) {
-  const opened = await world.desk.receiveClientText({
-    from: janePhone,
-    body: "can you swap the hero image?",
-    providerMessageId: "SMin1",
-    mediaCount: 0,
+  const ticket = world.store.seedTextTicket({
+    organizationId: "org-1",
+    fromNumber: janePhone,
+    title: "can you swap the hero image?",
+    description: "can you swap the hero image?",
   });
-  if (opened.status !== "opened") throw new Error(opened.status);
-  await opened.followUp();
-  return opened.ticket;
+  return ticket;
 }
 
 function clientTexts(world: ReturnType<typeof setup>) {
@@ -61,6 +59,8 @@ describe("ticket desk: email fallback for a client with no portal members", () =
   it("emails Kyle's Relay reply to the primary contact when the text fails", async () => {
     const world = setup();
     await textTicket(world);
+    // Jane follows up, so Kyle's latest alert is about her Ticket.
+    await world.desk.receiveClientText({ from: janePhone, body: "any news?", providerMessageId: "SMin2", mediaCount: 0 });
     world.sms.failing = true;
 
     const result = await world.desk.receiveRelayReply({ body: "On it", providerMessageId: "SMkyle1" });
@@ -78,7 +78,7 @@ describe("ticket desk: email fallback for a client with no portal members", () =
 
     await world.desk.setTicketState({ ticketId: ticket.id, status: "done", actorId: kyle.id });
 
-    expect(clientTexts(world)).toHaveLength(1); // only the acknowledgement
+    expect(clientTexts(world)).toEqual([]);
     expect(world.mailer.sentOf("done")).toEqual([
       expect.objectContaining({ to: ["jane@acme.com"], audience: "direct" }),
     ]);

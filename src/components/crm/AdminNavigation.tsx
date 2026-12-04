@@ -5,6 +5,11 @@ import { usePathname } from "next/navigation";
 
 const items = [
   {
+    href: "/admin/inbox",
+    label: "Inbox",
+    icon: "M4 6h16v12H4z M4 7l8 6 8-6",
+  },
+  {
     href: "/admin",
     label: "Overview",
     icon: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
@@ -26,7 +31,12 @@ const items = [
   },
 ];
 
-export default function AdminNavigation() {
+export default function AdminNavigation({
+  pendingTextCount = 0,
+}: {
+  /** Pending texts waiting in the Inbox, shown on its link. */
+  pendingTextCount?: number;
+}) {
   const pathname = usePathname();
   return (
     <nav
@@ -36,11 +46,13 @@ export default function AdminNavigation() {
       {items.map(({ href, label, icon }) => {
         const active =
           href === "/admin" ? pathname === href : pathname.startsWith(href);
+        const pending = href === "/admin/inbox" && pendingTextCount > 0 ? pendingTextCount : 0;
         return (
           <Link
             key={href}
             href={href}
             aria-current={active ? "page" : undefined}
+            aria-label={pending ? `${label}, ${pending} pending` : undefined}
             className={`flex shrink-0 items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition ${active ? "bg-blue-ncs/15 text-white" : "text-text-secondary hover:bg-white/5 hover:text-white"}`}
           >
             <svg
@@ -56,6 +68,14 @@ export default function AdminNavigation() {
               <path d={icon} />
             </svg>
             {label}
+            {pending ? (
+              <span
+                aria-hidden="true"
+                className="ml-auto rounded-full bg-blue-ncs px-2 py-0.5 text-xs font-semibold text-white"
+              >
+                {pending}
+              </span>
+            ) : null}
           </Link>
         );
       })}

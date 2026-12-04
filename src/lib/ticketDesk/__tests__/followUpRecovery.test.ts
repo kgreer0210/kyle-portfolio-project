@@ -16,14 +16,19 @@ function setup() {
 type World = ReturnType<typeof setup>;
 
 async function clientText(world: World, body: string, sid: string, from = janePhone) {
-  const result = await world.desk.receiveClientText({ from, body, providerMessageId: sid, mediaCount: 0 });
-  if (result.status === "opened") await result.followUp();
-  return result;
+  return world.desk.receiveClientText({ from, body, providerMessageId: sid, mediaCount: 0 });
 }
 
 /** A Text Ticket, then a second text that joins it (the one `#new` splits off). */
 async function ticketWithJoinedText(world: World) {
-  await clientText(world, "can you swap the hero image?", "SMin1");
+  world.store.seedTextTicket({
+    organizationId: "org-1",
+    fromNumber: janePhone,
+    title: "can you swap the hero image?",
+    description: "can you swap the hero image?",
+    createdAt: "2026-12-02T15:00:00.000Z",
+    aiTriagedAt: "2026-12-02T15:00:00.000Z",
+  });
   world.clock.set("2026-12-02T16:00:00.000Z");
   await clientText(world, "Separate thing: our domain renews next week", "SMin2");
 }
@@ -74,8 +79,9 @@ describe("ticket desk: a `#new` whose request fails after the commit", () => {
     expect(again).toEqual({ status: "duplicate" });
     expect(textsTo(world, janePhone, "I'll handle the renewal")).toHaveLength(1);
     expect(splitAlerts(world)).toHaveLength(1);
-    expect(world.notion.tasks.size).toBe(2);
-    expect(world.triage.requests).toHaveLength(2);
+    // Only the split-off Ticket: the seeded one was triaged and tasked before.
+    expect(world.notion.tasks.size).toBe(1);
+    expect(world.triage.requests).toHaveLength(1);
   });
 
   it("resumes only what is left after the request died mid-follow-up, once its claim expires", async () => {
@@ -218,7 +224,7 @@ describe("ticket desk: follow-up steps that fail are retried, never marked done"
     expect(world.notion.taskFor(first.ticket.id)?.triageSummary).toBe("Domain renewal next week.");
     expect(world.store.followUps.get(first.ticket.id)?.done).toBe(true);
     expect(splitAlerts(world)).toHaveLength(1);
-    expect(world.triage.requests).toHaveLength(2);
+    expect(world.triage.requests).toHaveLength(1);
   });
 
   it("gives a resumed split alert the saved triage flags", async () => {
@@ -237,7 +243,7 @@ describe("ticket desk: follow-up steps that fail are retried, never marked done"
     expect(splitAlerts(world)).toHaveLength(1);
     expect(splitAlerts(world)[0].body).toContain("⚠ urgent");
     expect(world.notion.taskFor(first.ticket.id)?.triageSummary).toBe("saved summary");
-    expect(world.triage.requests).toHaveLength(1);
+    expect(world.triage.requests).toEqual([]);
   });
 });
 

@@ -1,22 +1,5 @@
 import type { TicketChannel, TicketPriority, TicketStatus } from "@/types/crm";
 
-/** How long a client's text keeps joining their latest Ticket. */
-export const TEXT_JOIN_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
-
-/**
- * The 3-day join rule: a client's text joins their latest Ticket if it
- * changed in the last 3 days, whatever its state (a Done Ticket reopens).
- */
-export function textJoinsTicket(
-  latest: { lastActivityAt: string } | null,
-  now: Date,
-): boolean {
-  if (!latest) return false;
-  const lastActivity = Date.parse(latest.lastActivityAt);
-  if (Number.isNaN(lastActivity)) return false;
-  return now.getTime() - lastActivity <= TEXT_JOIN_WINDOW_MS;
-}
-
 /**
  * A client message reopens a Waiting-on-client or Done Ticket to Open.
  * Returns the patch to apply, or null when the state stays as it is.
@@ -175,9 +158,61 @@ function relayExcerpt(text: string): string {
     : `${oneLine.slice(0, RELAY_EXCERPT_MAX - 1).trimEnd()}…`;
 }
 
-/** An "[unknown]" Relay alert about an Unmatched text. */
-export function formatUnmatchedAlert(fromNumber: string, text: string): string {
-  return `[unknown] ${fromNumber}: ${relayExcerpt(text)}\nReply IGNORE to dismiss, or assign it in the admin.`;
+/** How much of a client's text an alert quotes, so it reads at a glance. */
+export const ALERT_EXCERPT_MAX = 80;
+
+function alertExcerpt(text: string): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length <= ALERT_EXCERPT_MAX
+    ? oneLine
+    : `${oneLine.slice(0, ALERT_EXCERPT_MAX - 1).trimEnd()}…`;
+}
+
+function adminUrl(siteUrl: string, path: string): string {
+  return `${siteUrl.replace(/\/+$/, "")}${path}`;
+}
+
+/** A client's text conversation in the admin Inbox. */
+export function adminConversationUrl(siteUrl: string, organizationId: string): string {
+  return adminUrl(siteUrl, `/admin/inbox/${encodeURIComponent(organizationId)}`);
+}
+
+/** A Ticket's admin page. */
+export function adminTicketUrl(siteUrl: string, ticketId: string): string {
+  return adminUrl(siteUrl, `/admin/tickets/${encodeURIComponent(ticketId)}`);
+}
+
+/** The admin list of Unmatched texts. */
+export function adminUnmatchedTextsUrl(siteUrl: string): string {
+  return adminUrl(siteUrl, "/admin/tickets/unmatched");
+}
+
+/**
+ * Kyle's alert about a client's text: the client (and contact, when known),
+ * an excerpt of about 80 characters, and a link that needs his admin login.
+ * A text that joined a Ticket names it and links to it, e.g.
+ * "[#12 Acme · Jane Doe] can you swap the hero image?\nhttps://…/admin/tickets/…";
+ * a Pending text links to the client's conversation in the Inbox.
+ */
+export function formatClientTextAlert(input: {
+  organizationName: string;
+  contactName: string | null;
+  ticketNumber: number | null;
+  text: string;
+  url: string;
+}): string {
+  const who = [input.organizationName, input.contactName?.trim()].filter(Boolean).join(" · ");
+  const subject = input.ticketNumber === null ? who : `#${input.ticketNumber} ${who}`;
+  return `[${subject}] ${alertExcerpt(input.text)}\n${input.url}`;
+}
+
+/**
+ * An "[unknown]" alert about an Unmatched text: the number and the link to
+ * the Unmatched texts page, never its content (an unknown sender's words
+ * stay off Kyle's lock screen).
+ */
+export function formatUnmatchedAlert(fromNumber: string, url: string): string {
+  return `[unknown] ${fromNumber}\n${url}`;
 }
 
 /** Whether Kyle's Relay reply is IGNORE (dismiss an Unmatched text). */

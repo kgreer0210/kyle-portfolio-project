@@ -39,91 +39,81 @@ const claim = {
   receivedAt: "2026-12-02T15:00:00.000Z",
 };
 
-describe("Supabase ticket store: openTextTicket", () => {
-  it("returns the Ticket the RPC created, with no separate read", async () => {
+describe("Supabase ticket store: receiveClientTextIntake", () => {
+  const intake = {
+    claim,
+    organizationId: ticketRow.organization_id,
+    toNumber: "+14787775799",
+    body: "Synthetic body",
+  };
+
+  it("joins in one RPC and returns the Ticket it joined, with no separate read", async () => {
     const { store, rpc, from } = storeWith({
-      data: [{ out_status: "opened", out_ticket: ticketRow }],
+      data: [
+        {
+          out_status: "joined",
+          out_ticket: ticketRow,
+          out_previous_status: "waiting_on_client",
+          out_message_id: "m-1",
+          out_conversation_message_id: "cm-1",
+          out_pending_group_id: null,
+        },
+      ],
       error: null,
     });
 
-    const result = await store.openTextTicket({
-      claim,
-      organizationId: ticketRow.organization_id,
-      title: "Synthetic title",
-      description: "Synthetic description",
-      joinSince: "2026-11-29T15:00:00.000Z",
-    });
+    const result = await store.receiveClientTextIntake(intake);
 
     expect(result).toEqual({
-      status: "opened",
-      ticket: expect.objectContaining({
-        id: ticketRow.id,
-        number: 42,
-        organizationName: "Acme",
-        channel: "text",
-        revision: ticketRow.updated_at,
-      }),
+      status: "joined",
+      ticket: expect.objectContaining({ id: ticketRow.id, number: 42, organizationName: "Acme" }),
+      previousStatus: "waiting_on_client",
+      messageId: "m-1",
+      conversationMessageId: "cm-1",
     });
-    expect(rpc).toHaveBeenCalledWith(
-      "desk_open_text_ticket",
-      expect.objectContaining({ p_join_since: "2026-11-29T15:00:00.000Z" }),
-    );
+    expect(rpc).toHaveBeenCalledWith("desk_receive_client_text", {
+      p_provider_message_id: claim.providerMessageId,
+      p_from_number: claim.fromNumber,
+      p_to_number: "+14787775799",
+      p_received_at: claim.receivedAt,
+      p_organization_id: ticketRow.organization_id,
+      p_body: "Synthetic body",
+    });
     expect(from).not.toHaveBeenCalled();
+  });
+
+  it("maps a Pending text to its conversation message and group", async () => {
+    const { store } = storeWith({
+      data: [
+        {
+          out_status: "pending",
+          out_ticket: null,
+          out_previous_status: null,
+          out_message_id: null,
+          out_conversation_message_id: "cm-2",
+          out_pending_group_id: "g-1",
+        },
+      ],
+      error: null,
+    });
+
+    expect(await store.receiveClientTextIntake(intake)).toEqual({
+      status: "pending",
+      conversationMessageId: "cm-2",
+      pendingGroupId: "g-1",
+    });
   });
 
   it.each(["duplicate", "rerouted"] as const)("maps %s", async (status) => {
-    const { store } = storeWith({ data: [{ out_status: status, out_ticket: null }], error: null });
-    const result = await store.openTextTicket({
-      claim,
-      organizationId: ticketRow.organization_id,
-      title: "t",
-      description: "d",
-      joinSince: "2026-11-29T15:00:00.000Z",
-    });
-    expect(result).toEqual({ status });
+    const { store } = storeWith({ data: [{ out_status: status }], error: null });
+    expect(await store.receiveClientTextIntake(intake)).toEqual({ status });
   });
 
-  it("maps join to the Ticket the re-check found, with no separate read", async () => {
-    const { store, from } = storeWith({ data: [{ out_status: "join", out_ticket: ticketRow }], error: null });
-    const result = await store.openTextTicket({
-      claim,
-      organizationId: ticketRow.organization_id,
-      title: "t",
-      description: "d",
-      joinSince: "2026-11-29T15:00:00.000Z",
-    });
-    expect(result).toEqual({ status: "join", ticket: expect.objectContaining({ id: ticketRow.id, number: 42 }) });
-    expect(from).not.toHaveBeenCalled();
-  });
-});
-
-describe("Supabase ticket store: appendClientText", () => {
-  it("passes the expected client and maps each outcome", async () => {
-    const { store, rpc } = storeWith({
-      data: [{ out_status: "appended", out_message_id: "m-1", out_previous_status: "done" }],
-      error: null,
-    });
-    const result = await store.appendClientText({
-      claim,
-      organizationId: ticketRow.organization_id,
-      ticketId: ticketRow.id,
-      body: "Synthetic body",
-    });
-    expect(result).toEqual({ status: "appended", messageId: "m-1", previousStatus: "done" });
-    expect(rpc).toHaveBeenCalledWith(
-      "desk_append_client_text",
-      expect.objectContaining({ p_organization_id: ticketRow.organization_id, p_ticket_id: ticketRow.id }),
-    );
-
-    for (const status of ["duplicate", "rerouted"] as const) {
-      const { store: other } = storeWith({
-        data: [{ out_status: status, out_message_id: null, out_previous_status: null }],
-        error: null,
-      });
-      expect(
-        await other.appendClientText({ claim, organizationId: "o", ticketId: "t", body: "b" }),
-      ).toEqual({ status });
-    }
+  it("throws on an unknown answer or an error, carrying no database message", async () => {
+    const { store } = storeWith({ data: [], error: null });
+    await expect(store.receiveClientTextIntake(intake)).rejects.toThrow(/^receive client text failed$/);
+    const { store: failing } = storeWith({ data: null, error: { message: "Synthetic +14785550188", code: "XX000" } });
+    await expect(failing.receiveClientTextIntake(intake)).rejects.not.toThrow(/14785550188/);
   });
 });
 
@@ -330,6 +320,7 @@ describe("Supabase ticket store: Relay alerts", () => {
     const alert = await store.findLatestRelayAlert({ since: "2026-11-25T15:00:00.000Z" });
 
     expect(alert).toMatchObject({ ticketId: "t1", providerMessageId: null, pending: true });
+    expect(alert).not.toHaveProperty("conversationMessageId");
     expect(record).toContainEqual(["or", ["provider_message_id.not.is.null,pending.is.true"]]);
   });
 
@@ -360,6 +351,17 @@ describe("Supabase ticket store: Relay alerts", () => {
       await store.startRelayAlert({ ticketId: "t1", messageId: null, body: "b", sentAt: "2026-12-02T15:00:00.000Z" }),
     ).toBe("alert-1");
     expect(record[0]).toEqual(["insert", [expect.objectContaining({ pending: true, provider_message_id: null })]]);
+    await store.startRelayAlert({
+      ticketId: null,
+      conversationMessageId: "cm-1",
+      messageId: null,
+      body: "b",
+      sentAt: "2026-12-02T15:00:00.000Z",
+    });
+    expect(record).toContainEqual([
+      "insert",
+      [expect.objectContaining({ ticket_id: null, conversation_message_id: "cm-1" })],
+    ]);
     await store.finishRelayAlert("alert-1", "SM1");
     expect(record).toContainEqual(["update", [{ provider_message_id: "SM1", pending: false }]]);
     expect(record).toContainEqual(["eq", ["pending", true]]);

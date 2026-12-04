@@ -379,30 +379,23 @@ describe("ticket desk: a Notion sync between a client's reopen and its Notion re
     expect(mailer.sentOf("done")).toHaveLength(2);
   });
 
-  it("doesn't close a Ticket a client text reopened before its Notion reset", async () => {
+  it("leaves a Done Ticket and its task Done when the client texts afterwards", async () => {
     const { desk, store, notion, mailer, ticket, taskId } = await closedInAdminAndNotion();
     const janePhone = "+14785550101";
     store.addContactPhone({ organizationId: "org-1", contactName: "Jane Doe", phoneE164: janePhone });
-    // A text joins the Ticket (Kyle's Done was just now).
-    const append = store.appendClientText.bind(store);
-    store.appendClientText = async (input) => {
-      const appended = await append(input);
-      await desk.syncNotionTasks();
-      return appended;
-    };
 
-    const joined = await desk.receiveClientText({
+    const result = await desk.receiveClientText({
       from: janePhone,
-      body: "It's still broken",
+      body: "thanks!",
       providerMessageId: "SMgap1",
       mediaCount: 0,
     });
+    await desk.syncNotionTasks();
 
-    expect(joined).toMatchObject({ status: "joined", ticket: { id: ticket.id } });
-    expect(store.tickets.get(ticket.id)?.status).toBe("open");
+    expect(result).toMatchObject({ status: "pending" });
+    expect(store.tickets.get(ticket.id)?.status).toBe("done");
     expect(mailer.sentOf("done")).toHaveLength(1);
-    expect(notion.tasks.get(taskId)?.status).toBe("To do");
-    expect(store.notionTasks.get(ticket.id)?.resetPending).toBeNull();
+    expect(notion.tasks.get(taskId)?.status).toBe("Done");
   });
 
   it("keeps the reset pending when Notion fails, and the next sync resets instead of closing", async () => {
@@ -456,41 +449,14 @@ describe("ticket desk: Notion tasks for Text Tickets", () => {
     return { from: janePhone, body, providerMessageId: `SMnotion${sid}`, mediaCount: 0 };
   }
 
-  it("creates one To do task for a Ticket opened by text", async () => {
-    const { desk, store, notion } = textSetup();
+  it("makes no task and runs no triage for a Pending text", async () => {
+    const { desk, notion, triage } = textSetup();
 
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
-    await opened.followUp();
+    const result = await desk.receiveClientText(text("The contact form is broken again"));
 
-    expect([...notion.tasks.values()]).toEqual([
-      {
-        ticketId: opened.ticket.id,
-        title: "The contact form is broken again",
-        status: "To do",
-        clientPageId: "notion-client-acme",
-        triageSummary: "Client needs the contact form fixed.",
-      },
-    ]);
-    expect(store.notionTasks.get(opened.ticket.id)?.status).toBe("To do");
-  });
-
-  it("sets the task back to To do when a client text reopens a Done Ticket", async () => {
-    const { desk, store, notion } = textSetup();
-    const opened = await desk.receiveClientText(text("The contact form is broken again"));
-    if (opened.status !== "opened") throw new Error("expected a new Ticket");
-    await opened.followUp();
-    const taskId = notion.taskFor(opened.ticket.id)!.taskId;
-    notion.setStatusInNotion(taskId, "Done");
-    await desk.syncNotionTasks();
-    expect(store.tickets.get(opened.ticket.id)?.status).toBe("done");
-
-    const joined = await desk.receiveClientText(text("It's still broken"));
-
-    expect(joined).toMatchObject({ status: "joined", ticket: { id: opened.ticket.id } });
-    expect(store.tickets.get(opened.ticket.id)?.status).toBe("open");
-    expect(notion.tasks.get(taskId)?.status).toBe("To do");
-    expect(store.notionTasks.get(opened.ticket.id)?.status).toBe("To do");
+    expect(result).toMatchObject({ status: "pending" });
+    expect(notion.tasks.size).toBe(0);
+    expect(triage.requests).toEqual([]);
   });
 });
 

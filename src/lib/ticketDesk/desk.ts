@@ -30,8 +30,12 @@ import type {
   UnmatchedTextOutcome,
 } from "@/lib/ticketDesk/ports";
 import {
+  adminConversationUrl,
+  adminTicketUrl,
+  adminUnmatchedTextsUrl,
   carrierKeyword,
   type CarrierKeyword,
+  formatClientTextAlert,
   formatRelayAlert,
   formatUnmatchedAlert,
   isIgnoreReply,
@@ -42,9 +46,7 @@ import {
   RELAY_REPLY_WINDOW_MS,
   relayTriageFlags,
   sendsRelayAlert,
-  TEXT_JOIN_WINDOW_MS,
   textBodyWithMedia,
-  textJoinsTicket,
   textTicketTitle,
 } from "@/lib/ticketDesk/rules";
 import { errorSummary } from "@/lib/safeError";
@@ -174,11 +176,8 @@ const NOTION_CREATE_LEASE_MS = 10 * 60 * 1000;
  * Every text a client can get from the Business number. Each names the
  * brand, because carriers check the campaign's sample messages against
  * what is sent. Kyle's own replies on a Text Ticket are sent as he wrote
- * them.
+ * them. A client's text gets no automated reply.
  */
-
-/** Sent once, when a client's text opens a new Ticket. */
-export const TEXT_ACKNOWLEDGEMENT = "KYGR Solutions: Got it — I'll follow up shortly. — Kyle";
 
 /** Sent once to each contact number saved during Client setup. */
 export const WELCOME_TEXT =
@@ -229,6 +228,8 @@ export type WelcomeTextResult = SendTextResult | { status: "already_sent" };
 export interface ClientTextInput {
   /** Sender number in E.164, as the SMS provider reports it. */
   from: string;
+  /** The Business number it was sent to (E.164), when the provider says. */
+  to?: string | null;
   body: string;
   /** Provider message ID (Twilio MessageSid), so retries open nothing twice. */
   providerMessageId: string;
@@ -237,7 +238,9 @@ export interface ClientTextInput {
 }
 
 export type ClientTextResult =
-  | { status: "opened"; ticket: DeskTicket; followUp: () => Promise<void> }
+  /** No Open or Waiting-on-client Ticket: a Pending text in the client's conversation. */
+  | { status: "pending"; organizationId: string; conversationMessageId: string }
+  /** It joined the client's Open or Waiting-on-client Ticket. */
   | { status: "joined"; ticket: DeskTicket; messageId: string }
   | { status: "duplicate" }
   /** A number not saved to any client: an Unmatched text, not a Ticket. */
@@ -287,6 +290,7 @@ export const relayRejectionNotices: Record<RelayReplyRejection, string> = {
   already_assigned: "Not ignored: that text was already assigned to a client.",
   unconfirmed_alert:
     "Not sent: your latest alert may not have gone through, so this reply could answer the wrong ticket. Start it with the ticket number, like #12.",
+  pending_text: "Not sent: that alert was a text with no ticket yet. Reply from the Inbox in the admin.",
 };
 
 /**
@@ -1174,71 +1178,73 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * A saved client's text joins their latest Ticket. The claim, the message
-   * and the Ticket update commit together (`appendClientText`), so a retried
-   * webhook finds the claim and posts nothing; what follows (the Notion
-   * reopen, Kyle's Relay alert) never throws. `rerouted` means the number
-   * left that client after the lookup: nothing was written, route again.
+   * Alert Kyle about a client's text: the client, the contact, an excerpt
+   * and a link (the Ticket it joined, or the client's conversation for a
+   * Pending text). Every client text alerts, whatever the Ticket's Channel:
+   * a Business-number text that joins a Logged ticket still alerts, or
+   * nobody would see it. Never throws.
    */
-  async function joinClientText(
-    input: ClientTextInput,
+  async function alertKyleAboutText(
     contact: TextContact,
-    latest: DeskTicket,
-    receivedAt: string,
-  ): Promise<ClientTextResult | "rerouted"> {
-    const body = textBodyWithMedia(input.body, input.mediaCount);
-    const appended = await store.appendClientText({
-      claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt },
-      organizationId: contact.organizationId,
-      ticketId: latest.id,
-      body,
-    });
-    if (appended.status === "rerouted") return "rerouted";
-    if (appended.status === "duplicate") return { status: "duplicate" };
-
-    if (appended.previousStatus === "done") {
-      await reopenNotionTask(latest.id);
+    body: string,
+    joined: { ticket: DeskTicket; messageId: string } | null,
+    conversationMessageId: string,
+  ) {
+    if (!config.kylePersonalPhone) {
+      console.warn("[ticket-desk] KYLE_PERSONAL_PHONE unset; no alert for a client text");
+      return;
     }
-    await relayToKyle(latest, body, appended.messageId, [], "text");
-    return { status: "joined", ticket: latest, messageId: appended.messageId };
+    const alertBody = formatClientTextAlert({
+      organizationName: joined?.ticket.organizationName ?? contact.organizationName,
+      contactName: contact.contactName,
+      ticketNumber: joined?.ticket.number ?? null,
+      text: body,
+      url: joined
+        ? adminTicketUrl(config.siteUrl, joined.ticket.id)
+        : adminConversationUrl(config.siteUrl, contact.organizationId),
+    });
+    await sendRelayAlert(
+      joined
+        ? { ticketId: joined.ticket.id, messageId: joined.messageId, body: alertBody }
+        : { ticketId: null, conversationMessageId, messageId: null, body: alertBody },
+    );
   }
 
   /**
-   * A saved client's text opens a Text Ticket. The claim, the Ticket and the
-   * text's link to it commit together (`openTextTicket`), which returns the
-   * Ticket itself, so an interrupted request leaves nothing (the retry opens
-   * it) or a Ticket whose replies can be texted back; a retry after that
-   * finds the claim. `rerouted` as for `joinClientText`. The join decision
-   * that led here was made from an earlier read; the store makes it again
-   * under the client's intake lock, so when another text (from this number
-   * or another of the client's) opened or joined a Ticket in between, this
-   * text joins that Ticket instead of opening a second one.
+   * A saved client's text, written in one transaction
+   * (`receiveClientTextIntake`): the claim, the conversation message, and
+   * when it joins an Open or Waiting-on-client Ticket, the Ticket message
+   * and update. Where it goes is decided there, under the client's intake
+   * lock, so two texts close together can't split between a Ticket and
+   * pending. A retried webhook finds the claim and writes nothing. No
+   * automated reply goes to the client; Kyle's alert follows the commit
+   * and never throws. `rerouted` means the number left that client after
+   * the lookup: nothing was written, route again.
    */
-  async function openTextTicket(
+  async function receiveSavedClientText(
     input: ClientTextInput,
     contact: TextContact,
-    receivedAt: string,
   ): Promise<ClientTextResult | "rerouted"> {
-    const opened = await store.openTextTicket({
-      claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt },
+    const body = textBodyWithMedia(input.body, input.mediaCount);
+    const received = await store.receiveClientTextIntake({
+      claim: { providerMessageId: input.providerMessageId, fromNumber: contact.phoneE164, receivedAt: nowIso() },
       organizationId: contact.organizationId,
-      // Clients describe what they need; triage (and Kyle) set the rest.
-      title: textTicketTitle(input.body),
-      description: textBodyWithMedia(input.body, input.mediaCount),
-      joinSince: new Date(clock.now().getTime() - TEXT_JOIN_WINDOW_MS).toISOString(),
+      toNumber: input.to ?? null,
+      body,
     });
-    if (opened.status === "rerouted") return "rerouted";
-    if (opened.status === "duplicate") return { status: "duplicate" };
-    if (opened.status === "join") return joinClientText(input, contact, opened.ticket, receivedAt);
-    const { ticket } = opened;
+    if (received.status === "rerouted") return "rerouted";
+    if (received.status === "duplicate") return { status: "duplicate" };
 
-    await sendText({ to: contact.phoneE164, body: TEXT_ACKNOWLEDGEMENT });
-
+    if (received.status === "joined") {
+      const joined = { ticket: received.ticket, messageId: received.messageId };
+      await alertKyleAboutText(contact, body, joined, received.conversationMessageId);
+      return { status: "joined", ...joined };
+    }
+    await alertKyleAboutText(contact, body, null, received.conversationMessageId);
     return {
-      status: "opened",
-      ticket,
-      followUp: () =>
-        announceNewTicket(ticket, contact.billingType, []),
+      status: "pending",
+      organizationId: contact.organizationId,
+      conversationMessageId: received.conversationMessageId,
     };
   }
 
@@ -1388,6 +1394,9 @@ export function createTicketDesk(ports: DeskPorts) {
       const alert = await store.findLatestRelayAlert({ since });
       if (!alert) return { status: "rejected", reason: "no_recent_alert", ticketId: null };
       let ticketId = alert.ticketId;
+      if (ticketId === null && alert.conversationMessageId) {
+        return { status: "rejected", reason: "pending_text", ticketId: null };
+      }
       if (ticketId === null) {
         const unmatched = alert.unmatchedTextId
           ? await store.getUnmatchedText(alert.unmatchedTextId)
@@ -1424,7 +1433,7 @@ export function createTicketDesk(ports: DeskPorts) {
       ticketId: null,
       unmatchedTextId: unmatched.id,
       messageId: null,
-      body: formatUnmatchedAlert(unmatched.fromNumber, unmatched.body),
+      body: formatUnmatchedAlert(unmatched.fromNumber, adminUnmatchedTextsUrl(config.siteUrl)),
     });
   }
 
@@ -1452,8 +1461,9 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Route a client's (non-keyword) text by its sender: a saved number joins
-   * or opens a Ticket; any other becomes an Unmatched text. Each write
+   * Route a client's (non-keyword) text by its sender: a saved number's
+   * text joins an Open or Waiting Ticket or becomes a Pending text; any
+   * other becomes an Unmatched text. Each write
    * re-checks the number's owner under its lock, so if an admin saves,
    * removes or moves the number between the lookup and the write, nothing
    * is written and the text is routed again from a fresh lookup (to the
@@ -1469,12 +1479,7 @@ export function createTicketDesk(ports: DeskPorts) {
         return unmatched;
       }
 
-      const receivedAt = nowIso();
-      const latest = await store.findLatestTicket(contact.organizationId);
-      const routed =
-        latest && textJoinsTicket(latest, clock.now())
-          ? await joinClientText(input, contact, latest, receivedAt)
-          : await openTextTicket(input, contact, receivedAt);
+      const routed = await receiveSavedClientText(input, contact);
       if (routed !== "rerouted") return routed;
     }
     throw new Error("Client text: sender's number changed while routing");
@@ -1574,11 +1579,13 @@ export function createTicketDesk(ports: DeskPorts) {
     },
 
     /**
-     * A text from a saved client number to the Business number. It joins the
-     * client's latest Ticket if that changed in the last 3 days (reopening it
-     * if needed); otherwise it opens a Text Ticket and the client gets one
-     * acknowledgement. A number not saved to any client becomes an
-     * Unmatched text and Kyle gets an "[unknown]" Relay alert.
+     * A text from a saved client number to the Business number lands in the
+     * client's text conversation (the Inbox). It joins the client's most
+     * recently active Open or Waiting-on-client Ticket (Waiting goes back to
+     * Open); otherwise it is a Pending text. A text never joins or reopens a
+     * Done Ticket, and the client gets no automated reply. Kyle gets an
+     * alert either way. A number not saved to any client becomes an
+     * Unmatched text and Kyle gets an "[unknown]" alert.
      */
     async receiveClientText(input: ClientTextInput): Promise<ClientTextResult> {
       if (config.kylePersonalPhone && input.from === config.kylePersonalPhone) {

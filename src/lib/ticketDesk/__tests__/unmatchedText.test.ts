@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createTestDesk, testKylePhone } from "@/lib/ticketDesk/testing";
+import { createTestDesk, testKylePhone, testSiteUrl } from "@/lib/ticketDesk/testing";
 
 const strangerPhone = "+14785550999";
 const janePhone = "+14785550101";
@@ -56,15 +56,15 @@ describe("ticket desk: Unmatched texts", () => {
     expect(world.sms.sent.filter((message) => message.to === strangerPhone)).toEqual([]);
   });
 
-  it("sends Kyle an [unknown] Relay alert for each new Unmatched text and logs it", async () => {
+  it("sends Kyle an [unknown] alert with the number and a link, never the words, and logs it", async () => {
     const world = setup();
 
     const first = await receiveUnmatched(world, "Hi, is this Kyle?");
     const second = await receiveUnmatched(world, "Need a quote");
 
     expect(alertsToKyle(world.sms)).toEqual([
-      `[unknown] ${strangerPhone}: Hi, is this Kyle?\nReply IGNORE to dismiss, or assign it in the admin.`,
-      `[unknown] ${strangerPhone}: Need a quote\nReply IGNORE to dismiss, or assign it in the admin.`,
+      `[unknown] ${strangerPhone}\n${testSiteUrl}/admin/tickets/unmatched`,
+      `[unknown] ${strangerPhone}\n${testSiteUrl}/admin/tickets/unmatched`,
     ]);
     expect(world.store.relayAlerts).toEqual([
       expect.objectContaining({ ticketId: null, unmatchedTextId: first.id }),
@@ -208,10 +208,10 @@ describe("ticket desk: Unmatched texts", () => {
     const result = await world.desk.receiveClientText(input);
     const retry = await world.desk.receiveClientText(input);
 
-    expect(result).toMatchObject({ status: "opened", ticket: { organizationId: "org-1", channel: "text" } });
+    expect(result).toMatchObject({ status: "pending", organizationId: "org-1" });
     expect(retry).toEqual({ status: "duplicate" });
     expect(world.store.unmatchedTexts).toEqual([]);
-    expect(world.store.tickets.size).toBe(1);
+    expect(world.store.conversationFor("org-1").map((entry) => entry.body)).toEqual(["Hi it's Bob, new number"]);
   });
 
   it("folds the number's other pending texts into the same Ticket", async () => {

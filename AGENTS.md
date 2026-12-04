@@ -371,18 +371,16 @@ retries" below assumes this override. It then calls the desk's
   `rerouted`, and the desk routes the text again from a fresh lookup (the
   new client, or Unmatched); after three changes in a row it throws so
   Twilio retries.
-- The 3-day join rule: a text joins the organization's most recently active
-  Ticket if it changed in the last 3 days (a Waiting-on-client or Done Ticket
-  reopens to Open). Otherwise it opens a Text Ticket (no `created_by`), the
-  client gets one acknowledgement (`TEXT_ACKNOWLEDGEMENT`),
-  and triage plus Kyle's Relay alert run after the response, as for Portal
-  Tickets. The desk decides from a read made before the write, so
-  `desk_open_text_ticket` re-makes the decision under a per-client intake
-  lock (`'text_intake:' || organization_id`, taken after the number's
-  lock) with `p_join_since` (now minus `TEXT_JOIN_WINDOW_MS`). If the
-  client now has a Ticket active since then (two texts close together,
-  from one number or two numbers of the same client), it writes nothing
-  and returns `join` with that Ticket, and the desk joins the text to it.
+- Inbox intake (`desk_receive_client_text`, one transaction under the
+  number's lock and the per-client intake lock `'text_intake:' ||
+  organization_id`): every client text is saved to the client's text
+  conversation (`text_conversations`, `text_conversation_messages`). If the
+  client has an Open or Waiting-on-client Ticket, the text joins the most
+  recently active one (Waiting reopens to Open). Otherwise it is a Pending
+  text, grouped with the client's other Pending texts, for Kyle to handle
+  from `/admin/inbox`. No acknowledgement is sent. Kyle's Relay alert links
+  to the Ticket or the conversation; a Relay reply to a Pending-text alert is
+  refused (`pending_text`).
 - Kyle's public replies on a Text Ticket (Relay reply, admin screen or email)
   go to the number that last texted about it, as an SMS from the Business
   number, instead of a client email. The number must still be saved to the
@@ -540,7 +538,7 @@ to the sender.
   takes the same per-number lock as the assignment and checks
   `contact_phone_numbers` again under it. If the number is now saved it
   writes nothing and returns `matched`, and the desk routes the text as a
-  client text (the 3-day join rule, or a new Text Ticket).
+  client text (joined to an open Ticket, or Pending).
 - Ignoring one (the admin list's Ignore button,
   `POST /api/admin/unmatched-texts/[id]/ignore`, or an IGNORE Relay reply)
   only marks it `ignored`; nothing else happens.
@@ -613,7 +611,6 @@ keyword replies, the Advanced Opt-Out settings.
 | Text | Constant | Sent by |
 | --- | --- | --- |
 | Welcome (Client setup) | `WELCOME_TEXT` | the desk |
-| New-Ticket acknowledgement | `TEXT_ACKNOWLEDGEMENT` | the desk |
 | Done notice on a Text Ticket | `doneText(number)` | the desk |
 | Kyle's replies on a Text Ticket | his own words | the desk |
 | STOP confirmation | `TEXT_STOP_REPLY` | Twilio Advanced Opt-Out |
