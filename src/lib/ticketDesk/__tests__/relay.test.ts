@@ -278,7 +278,7 @@ describe("ticket desk: texts from Kyle's phone", () => {
     expect(alertsToKyle(world.sms)).toEqual([autoAnswer]);
   });
 
-  it("are never answered twice when the auto-answer fails to send", async () => {
+  it("are never answered twice when the auto-answer fails to send, and say it wasn't sent", async () => {
     const world = setup();
     const text = kyleText("On it");
     world.sms.failing = true;
@@ -289,8 +289,19 @@ describe("ticket desk: texts from Kyle's phone", () => {
     const replay = await world.desk.receiveKylePhoneText(text);
     error.mockRestore();
 
-    expect(first).toEqual({ status: "auto_answered" });
+    expect(first).toEqual({ status: "auto_answer_not_sent" });
     expect(replay).toEqual({ status: "duplicate" });
+    expect(world.sms.sent).toEqual([]);
+  });
+
+  it("report the auto-answer as not sent when the gateway isn't live or Kyle's phone opted out", async () => {
+    const world = setup();
+    world.sms.disabled = true;
+    expect(await world.desk.receiveKylePhoneText(kyleText("On it"))).toEqual({ status: "auto_answer_not_sent" });
+
+    world.sms.disabled = false;
+    await world.desk.receiveKylePhoneText(kyleText("STOP"));
+    expect(await world.desk.receiveKylePhoneText(kyleText("hello?"))).toEqual({ status: "auto_answer_not_sent" });
     expect(world.sms.sent).toEqual([]);
   });
 });

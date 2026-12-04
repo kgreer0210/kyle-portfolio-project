@@ -260,6 +260,12 @@ export interface KylePhoneTextInput {
 export type KylePhoneTextResult =
   /** Claimed and answered once with the Inbox link; nothing was relayed. */
   | { status: "auto_answered" }
+  /**
+   * Claimed, but the auto-answer didn't go out (the gateway isn't live,
+   * Kyle's phone opted out or has texting off, or the send failed). It is
+   * not tried again.
+   */
+  | { status: "auto_answer_not_sent" }
   /** STOP, START or HELP from Kyle's phone: handled as a keyword. */
   | { status: "carrier_keyword"; keyword: CarrierKeyword }
   /** Already claimed (a retried webhook): nothing is sent again. */
@@ -1566,8 +1572,8 @@ export function createTicketDesk(ports: DeskPorts) {
         receivedAt: nowIso(),
       });
       if (!claimed) return { status: "duplicate" };
-      await sendText({ to: from, body: kylePhoneAutoAnswer(adminInboxUrl(config.siteUrl)) });
-      return { status: "auto_answered" };
+      const answer = await sendText({ to: from, body: kylePhoneAutoAnswer(adminInboxUrl(config.siteUrl)) });
+      return answer.status === "sent" ? { status: "auto_answered" } : { status: "auto_answer_not_sent" };
     },
 
     /**
