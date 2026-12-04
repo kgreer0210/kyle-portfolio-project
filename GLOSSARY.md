@@ -51,14 +51,16 @@ logs it, which makes a Logged ticket.
 _Avoid_: Source
 
 **Business number**:
-Kyle's public business line. Clients may text it, and those texts become
-Tickets; calls to it ring Kyle directly. Clients are never required to use it.
+Kyle's public business line. Clients may text it, and those texts land in
+the client's text conversation in the **Inbox**; calls to it ring Kyle
+directly. Clients are never required to use it.
 _Avoid_: AI line, Twilio number
 
 **Unmatched text**:
 A text to the Business number from a number not saved to any client. It is
-not a Ticket: assigning it to a client opens a Ticket from it, and ignoring it
-only marks it ignored, so it never becomes one.
+not a Ticket: assigning it to a client saves the number and moves it into that
+client's conversation as a **Pending text**, and ignoring it only marks it
+ignored.
 _Avoid_: Triage (that means the AI analysis of a new Ticket), lead (until assigned as one)
 
 **SMS consent**:
@@ -76,9 +78,34 @@ on a Done Ticket reopens it.
 _Avoid_: Resolved, closed, in progress
 
 **Relay alert**:
-A text to Kyle's personal phone announcing a new Ticket or client message.
-Kyle's text reply to it goes to the client on the Ticket's Channel.
+A text to Kyle's personal phone announcing a new Ticket, a client message,
+or an **Unmatched text**, with a link to it in the admin. It is one-way: Kyle
+replies from the admin, never by texting back.
 _Avoid_: Notification (too broad), forward
+
+**Inbox**:
+The admin's list of clients who have texted the Business number, each with
+one text conversation: every text from and to that client, whatever Ticket
+it belongs to. Kyle answers texts there, or on the Ticket a text joined.
+_Avoid_: Messages, SMS log
+
+**Pending text**:
+A client's text to the Business number that joined no Ticket: the client
+had no Open or Waiting-on-client Ticket, or it was an **Unmatched text** Kyle
+assigned to them. It waits in the **Inbox** until Kyle answers it, marks
+it No reply needed, or uses **Convert** or Add to Ticket.
+_Avoid_: New ticket, unread text
+
+**Pending group**:
+A client's Pending texts that arrived together, from the first one until
+Kyle acts on them. A reply, No reply needed, **Convert** or Add to Ticket
+handles the whole group, and the client's next text starts a new one.
+_Avoid_: Thread, batch
+
+**Convert**:
+Turning a **Pending group** into a new Text Ticket from the **Inbox**. It
+is the only way a text to the Business number opens a Ticket.
+_Avoid_: Promote, escalate, split
 
 **Logged ticket**:
 A Ticket Kyle creates himself from a text sent to his personal phone. It is

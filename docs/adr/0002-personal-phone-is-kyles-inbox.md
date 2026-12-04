@@ -1,5 +1,12 @@
 # Kyle's personal phone is the inbox
 
+> **Partly superseded by [ADR-0003](0003-kyle-replies-from-the-admin.md).**
+> Replies by text from the personal phone (Relay replies) and "every
+> Business-number text becomes a Ticket" are replaced: Kyle replies from the
+> admin Inbox, and the personal phone gets Relay alerts only. Logged tickets,
+> the retired Retell agent and Projects feature, and the rest of the
+> Consequences below still stand.
+
 Clients text Kyle instead of using the portal, and Kyle doesn't open the
 admin. So the system goes to the text messages instead of asking either side
 to change. Clients may text the Business number, and those texts become
