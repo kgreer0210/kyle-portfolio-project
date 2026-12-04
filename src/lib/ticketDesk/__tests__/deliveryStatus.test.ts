@@ -393,6 +393,17 @@ describe("ticket desk: Try again on a text that wasn't delivered", () => {
     ).toHaveLength(1);
   });
 
+  it("returns the first retry on a repeat even after a late callback says the original arrived", async () => {
+    const world = setup();
+    const failed = await undeliveredReply(world);
+    const first = await world.desk.retryText(retry(failed.id));
+    expect(first).toMatchObject({ status: "sent" });
+    await world.desk.recordTextDelivery(callback(failed.providerMessageId!, "delivered", null));
+
+    expect(await world.desk.retryText(retry(failed.id))).toMatchObject({ status: "duplicate" });
+    expect(clientTexts(world.sms.sent)).toHaveLength(2);
+  });
+
   it("won't retry a text that hasn't failed, or another client's text", async () => {
     const world = setup();
     world.store.addOrganization({ id: "org-2", name: "Other" });

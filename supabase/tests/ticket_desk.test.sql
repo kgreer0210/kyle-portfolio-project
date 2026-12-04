@@ -1843,6 +1843,23 @@ begin
 end $$;
 reset role;
 
+-- Wait (at most 5 seconds) until the given backend is blocked by this one:
+-- proof it waits on a lock this transaction holds, not just that it is slow.
+create or replace function public.desk_test_wait_blocked_by_me(p_pid int, p_what text)
+returns void
+language plpgsql
+as $$
+begin
+  for _ in 1..100 loop
+    if pg_backend_pid() = any (pg_blocking_pids(p_pid)) then
+      return;
+    end if;
+    perform pg_sleep(0.05);
+  end loop;
+  raise exception 'not blocked by this transaction: %', p_what;
+end;
+$$;
+
 -- 26c. The race: the first text's transaction is still open (it holds the
 --      client's intake lock, as a pending text). A second text from another
 --      of the client's numbers waits for it, then lands in the same group.
@@ -1852,16 +1869,15 @@ select out_status from public.desk_receive_client_text(
   'SMinboxrace1', '+14785550601', null, '2026-12-04 11:00Z',
   '00000000-0000-0000-0000-00000000c006', 'first') \g /dev/null
 select dblink_connect('racer6', current_setting('desk_test.dsn')) \g /dev/null
+select set_config('desk_test.racer6_pid',
+  (select pid::text from dblink('racer6', 'select pg_backend_pid()') as x(pid int)), false) \g /dev/null
 select dblink_send_query('racer6', $q$
   select out_status, out_pending_group_id from public.desk_receive_client_text(
     'SMinboxrace2', '+14785550602', null, '2026-12-04 11:00:01Z',
     '00000000-0000-0000-0000-00000000c006'::uuid, 'second')
 $q$) \g /dev/null
-select pg_sleep(0.5) \g /dev/null
-do $$
-begin
-  assert dblink_is_busy('racer6') = 1, 'inbox race: the second text waits for the client''s intake lock';
-end $$;
+select public.desk_test_wait_blocked_by_me(current_setting('desk_test.racer6_pid')::int,
+  'inbox race: the second text waits for the client''s intake lock') \g /dev/null
 commit;
 do $$
 declare
@@ -2114,15 +2130,14 @@ select out_status from public.desk_assign_unmatched_texts_to_conversation(
   '00000000-0000-0000-0000-000000000073', '00000000-0000-0000-0000-00000000c007', 'Bob',
   '2026-12-04 13:10Z') \g /dev/null
 select dblink_connect('racer7', current_setting('desk_test.dsn')) \g /dev/null
+select set_config('desk_test.racer7_pid',
+  (select pid::text from dblink('racer7', 'select pg_backend_pid()') as x(pid int)), false) \g /dev/null
 select dblink_send_query('racer7', $q$
   select out_status from public.desk_record_unmatched_text(
     'SMunrace7', '+14785550898', 'are you there', '2026-12-04 13:10:01Z')
 $q$) \g /dev/null
-select pg_sleep(0.5) \g /dev/null
-do $$
-begin
-  assert dblink_is_busy('racer7') = 1, 'assign race: the text waits for the number''s lock';
-end $$;
+select public.desk_test_wait_blocked_by_me(current_setting('desk_test.racer7_pid')::int,
+  'assign race: the text waits for the number''s lock') \g /dev/null
 commit;
 do $$
 declare
@@ -2373,6 +2388,117 @@ begin
     'public.desk_record_text_delivery(text, text, text, timestamptz)', 'execute'),
     'service_role records deliveries';
 end $$;
+
+-- 31. Inbox review fixes (20261204190000).
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c0a1', 'Aviato', 'aviato');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c0a1', 'Erlich', '+14785551001');
+insert into public.inbound_texts (provider_message_id, from_number, received_at)
+values ('SMrvun1', '+14785551099', '2026-12-05 09:00Z');
+insert into public.unmatched_texts (id, provider_message_id, from_number, body, received_at)
+values ('00000000-0000-0000-0000-0000000000a9', 'SMrvun1', '+14785551099', 'this is Nelson', '2026-12-05 09:00Z');
+
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c0a1'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000000ea'::uuid;
+  r record;
+  v_reply uuid;
+  v_retry uuid;
+begin
+  -- A late-committing older text never moves a Ticket's activity backward.
+  insert into public.tickets (id, organization_id, created_by, channel, status, title, description, last_activity_at)
+  values (v_ticket, v_org, null, 'text', 'open', 'Site', 'site', '2026-12-05 08:00:03Z');
+  select * into r from public.desk_receive_client_text(
+    'SMrvlate1', '+14785551001', null, '2026-12-05 08:00:01Z', v_org, 'sent a moment ago');
+  assert r.out_status = 'joined', 'late text: joined, got ' || r.out_status;
+  assert (select last_activity_at from public.tickets where id = v_ticket) = '2026-12-05 08:00:03Z',
+    'late text: Ticket activity not moved backward';
+  assert (select created_at from public.text_conversation_messages where provider_message_id = 'SMrvlate1')
+    = '2026-12-05 08:00:01Z', 'late text: keeps its received time';
+  update public.tickets set status = 'done', done_at = '2026-12-05 08:30Z' where id = v_ticket;
+
+  -- A withdrawn claim doesn't advance the Inbox's order.
+  select * into r from public.desk_receive_client_text(
+    'SMrvpend1', '+14785551001', null, '2026-12-05 10:00Z', v_org, 'is the site down?');
+  assert r.out_status = 'pending', 'pending: got ' || r.out_status;
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001b1'::uuid, 'not this one', v_kyle, '2026-12-05 10:06Z');
+  perform public.desk_finish_conversation_reply(r.out_conversation_message_id, 'not_sent', null, '2026-12-05 10:06Z');
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-05 10:00Z', 'withdrawn claim: last message time unchanged';
+
+  -- A text assigned while the reply was in flight isn't answered by it.
+  select * into r from public.desk_start_conversation_reply(
+    v_org, '00000000-0000-0000-0000-0000000001b2'::uuid, 'Looking now', v_kyle, '2026-12-05 10:10Z');
+  assert r.out_status = 'claimed', 'reply: claimed';
+  v_reply := r.out_conversation_message_id;
+  perform public.desk_assign_unmatched_texts_to_conversation(
+    '00000000-0000-0000-0000-0000000000a9', v_org, 'Nelson', '2026-12-05 10:11Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvun1')
+    = 'pending', 'assigned: pending before the reply finishes';
+  perform public.desk_finish_conversation_reply(v_reply, 'sent', 'SMrvreply1', '2026-12-05 10:12Z');
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvpend1')
+    = 'answered', 'reply: the text in view is answered';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvun1')
+    = 'pending', 'reply: the text assigned meanwhile stays pending';
+  assert (select last_message_at from public.text_conversations where organization_id = v_org)
+    = '2026-12-05 10:10Z', 'kept reply: last message time advanced';
+
+  -- A repeat Try again returns the first retry, even after a late delivered.
+  perform public.desk_record_text_delivery('SMrvreply1', 'undelivered', '30003', '2026-12-05 10:13Z');
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-05 10:14Z');
+  assert r.out_status = 'claimed', 'retry: claimed';
+  v_retry := r.out_conversation_message_id;
+  perform public.desk_finish_conversation_reply(v_retry, 'sent', 'SMrvretry1', '2026-12-05 10:14Z');
+  perform public.desk_record_text_delivery('SMrvreply1', 'delivered', null, '2026-12-05 10:15Z');
+  select * into r from public.desk_start_text_retry(v_org, v_reply, v_kyle, '2026-12-05 10:16Z');
+  assert r.out_status = 'duplicate' and r.out_conversation_message_id = v_retry,
+    'retry after delivered: the first retry, got ' || r.out_status;
+  -- The retry answered what was pending at its claim, Nelson's text included.
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvun1')
+    = 'answered', 'retry: answers the texts pending at its claim';
+
+  select * into r from public.desk_receive_client_text(
+    'SMrvpend2', '+14785551001', null, '2026-12-05 10:19Z', v_org, 'also the logo');
+  assert r.out_status = 'pending', 'pending 2: got ' || r.out_status;
+end $$;
+reset role;
+
+-- 31b. No reply needed serializes with an incoming text: while the archive's
+--      transaction is open, the text waits for the client's intake lock,
+--      then starts a new group instead of joining the archived one.
+begin;
+set local role service_role;
+select public.desk_archive_pending_group('00000000-0000-0000-0000-00000000c0a1',
+  (select pending_group_id from public.text_conversation_messages where provider_message_id = 'SMrvpend2')) \g /dev/null
+select dblink_connect('racer10', current_setting('desk_test.dsn')) \g /dev/null
+select set_config('desk_test.racer10_pid',
+  (select pid::text from dblink('racer10', 'select pg_backend_pid()') as x(pid int)), false) \g /dev/null
+select dblink_send_query('racer10', $q$
+  select out_status, out_pending_group_id from public.desk_receive_client_text(
+    'SMrvrace1', '+14785551001', null, '2026-12-05 10:20Z',
+    '00000000-0000-0000-0000-00000000c0a1'::uuid, 'one more thing')
+$q$) \g /dev/null
+select public.desk_test_wait_blocked_by_me(current_setting('desk_test.racer10_pid')::int,
+  'dismiss race: the text waits for the client''s intake lock') \g /dev/null
+commit;
+do $$
+declare
+  v_status text;
+  v_group uuid;
+begin
+  select s, g into v_status, v_group from dblink_get_result('racer10') as x(s text, g uuid);
+  assert v_status = 'pending', 'dismiss race: the text is pending';
+  assert v_group <> (select pending_group_id from public.text_conversation_messages
+                     where provider_message_id = 'SMrvpend2'), 'dismiss race: a new group';
+  assert (select pending_state from public.text_conversation_messages where provider_message_id = 'SMrvpend2')
+    = 'archived', 'dismiss race: the old group archived';
+end $$;
+select dblink_disconnect('racer10') \g /dev/null
 
 \o
 select 'ticket_desk database tests passed';

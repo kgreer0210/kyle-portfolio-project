@@ -178,6 +178,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   let pendingGroupSeq = 0;
   // Quick replies by request ID (text_conversation_messages.request_id).
   const replyRequests = new Map<string, string>();
+  /** The Pending texts each claimed reply answers once sent: those pending at its claim. */
+  const replyAnswers = new Map<string, string[]>();
+  const pendingNow = (organizationId: string) =>
+    conversationMessages
+      .filter((entry) => entry.organizationId === organizationId && entry.pendingState === "pending")
+      .map((entry) => entry.id);
   let ticketSeq = 0;
   let unmatchedSeq = 0;
   let messageSeq = 0;
@@ -844,6 +850,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         createdAt: at,
       });
       replyRequests.set(requestId, saved.id);
+      replyAnswers.set(saved.id, pendingNow(organizationId));
       return { status: "claimed" as const, conversationMessageId: saved.id, to };
     },
 
@@ -861,14 +868,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       }
       // A Ticket reply's Try again answers nothing in the Inbox.
       if (reply.ticketId) return;
+      // Only texts pending when the reply was claimed: one assigned meanwhile wasn't in view.
+      const answers = new Set(replyAnswers.get(reply.id) ?? []);
       for (const entry of conversationMessages) {
-        if (
-          entry.organizationId === reply.organizationId &&
-          entry.pendingState === "pending" &&
-          entry.createdAt <= reply.createdAt
-        ) {
-          entry.pendingState = "answered";
-        }
+        if (answers.has(entry.id) && entry.pendingState === "pending") entry.pendingState = "answered";
       }
     },
 
@@ -880,11 +883,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
           entry.id === conversationMessageId && entry.organizationId === organizationId && entry.direction === "out",
       );
       if (!failed) return { status: "not_found" as const };
+      // The first retry comes back even if a late callback since said the original arrived.
+      const earlier = conversationMessages.find((entry) => entry.retryOfId === failed.id);
+      if (earlier) return { status: "duplicate" as const, conversationMessageId: earlier.id };
       if (failed.deliveryStatus !== "failed" && failed.deliveryStatus !== "undelivered") {
         return { status: "not_failed" as const };
       }
-      const earlier = conversationMessages.find((entry) => entry.retryOfId === failed.id);
-      if (earlier) return { status: "duplicate" as const, conversationMessageId: earlier.id };
       const to = failed.toNumber;
       if (!to || !numberSavedTo(to, organizationId)) return { status: "no_number" as const };
       if (optedOutNow(to)) return { status: "opted_out" as const, to };
@@ -902,6 +906,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         retryOfId: failed.id,
         createdAt: at,
       });
+      if (!failed.ticketId) replyAnswers.set(saved.id, pendingNow(organizationId));
       return { status: "claimed" as const, conversationMessageId: saved.id, to, body: failed.body };
     },
 
@@ -1278,6 +1283,8 @@ export interface RecordingSmsGateway extends SmsGateway {
   timingOut: boolean;
   /** Act like the gateway before A2P approval: log, send nothing. */
   disabled: boolean;
+  /** Runs at the start of each send, as other requests would while Twilio answers. */
+  onSend: ((message: OutboundSms) => Promise<void> | void) | null;
 }
 
 /** A provider's answer that proves nothing was done (Twilio or Notion said 503). */
@@ -1299,7 +1306,9 @@ export function createRecordingSmsGateway(): RecordingSmsGateway {
     failing: false,
     timingOut: false,
     disabled: false,
+    onSend: null,
     async send(message) {
+      await fake.onSend?.(message);
       if (fake.failing) throw providerRefusal("twilio send");
       if (fake.disabled) return { providerMessageId: null };
       sent.push(

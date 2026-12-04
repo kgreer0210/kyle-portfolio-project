@@ -185,6 +185,33 @@ describe("ticket desk: Kyle replies in a client's conversation", () => {
     expect(store.conversationFor("org-1").filter((message) => message.direction === "out")).toHaveLength(1);
   });
 
+  it("doesn't answer a text assigned to the client while the reply was sending", async () => {
+    const { desk, store, sms, clock } = setup();
+    const strangerPhone = "+14785550999";
+    clock.set("2026-12-02T10:00:00.000Z");
+    const unknown = await desk.receiveClientText(text("this is Sam, new number", strangerPhone));
+    if (unknown.status !== "unmatched") throw new Error(unknown.status);
+    clock.set("2026-12-02T11:00:00.000Z");
+    await desk.receiveClientText(text("is the site down?"));
+    clock.set("2026-12-02T11:10:00.000Z");
+    sms.onSend = async () => {
+      sms.onSend = null;
+      await desk.assignUnmatchedText({
+        unmatchedTextId: unknown.unmatchedText.id,
+        organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
+        contactName: "Sam",
+      });
+    };
+
+    expect(await desk.replyInConversation(reply("Looking now"))).toMatchObject({ status: "sent", to: janePhone });
+
+    const inbound = store.conversationFor("org-1").filter((message) => message.direction === "in");
+    expect(inbound.map((message) => [message.body, message.pendingState])).toEqual([
+      ["this is Sam, new number", "pending"],
+      ["is the site down?", "answered"],
+    ]);
+  });
+
   it("only answers texts received up to the reply", async () => {
     const { desk, store, clock } = setup();
     await desk.receiveClientText(text("is the site down?"));

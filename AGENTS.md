@@ -420,7 +420,9 @@ are no live updates. Every action is a route under
   (`no_number`, `opted_out`, `texting_off`, `failed`). Each draft carries a
   `requestId`, so a double-submit sends once. A sent reply (or one whose
   send timed out and may have gone out) marks the client's Pending texts
-  received up to it answered.
+  answered: those pending when it was claimed (`answers_pending_ids`), so
+  a text assigned from Unmatched while it sends stays pending. A send
+  stopped before Twilio (a failed opt-out lookup) is "Not sent".
 - `dismiss` → `dismissPendingTexts`: No reply needed archives the client's
   current Pending group silently. Safe to repeat.
 - `convert` → `convertPendingTexts`: Convert to Ticket opens a Text Ticket
@@ -443,7 +445,10 @@ are no live updates. Every action is a route under
 
 The action bar (Convert to Ticket, Add to Ticket, and while pending No
 reply needed) acts on the client's latest Pending group while any of its
-texts is in no Ticket. Convert and Add to Ticket never move a text that is
+texts is in no Ticket. Older groups with texts still in no Ticket are
+listed under "Earlier texts in no Ticket", each with its own Convert and
+Add to Ticket. Group counts and titles are read whole, apart from the
+200 texts shown. Convert and Add to Ticket never move a text that is
 already in a Ticket, so a double-submit returns the first result.
 
 Delivery status: quick replies, texted Ticket replies and retries set each
@@ -834,12 +839,13 @@ migrations or touch production data.
    the current deploy's daily cron resumes those under 7 days old; check
    older ones' Tickets by hand. Open `assignment` rows are fine: the new
    sweep still resumes them (and `convert` rows can't exist yet).
-2. Apply the five add-only migrations, in order:
+2. Apply the six add-only migrations, in order:
    `20261204120000_inbox_text_conversations.sql`,
    `20261204140000_inbox_quick_replies.sql`,
    `20261204150000_unmatched_assignment_pending.sql`,
    `20261204160000_inbox_convert_and_attach.sql`,
-   `20261204170000_text_delivery_status.sql`. The new code calls their
+   `20261204170000_text_delivery_status.sql`,
+   `20261204190000_inbox_review_fixes.sql`. The new code calls their
    functions on every client text, so without them every client text
    fails with a 500. Run `supabase migration list` first (see
    `--include-all` above).
