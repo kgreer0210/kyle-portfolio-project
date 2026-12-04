@@ -253,7 +253,11 @@ in `src/lib/contactPhones.ts` (numbers without `+` are read as US/NANP);
 `src/lib/contactPhoneStore.ts` checks stored numbers and replaces an
 organization's list through the `replace_contact_phones` database function
 (service role only): one transaction, serialized per client, so a failed
-save changes nothing. Each number has a texting switch (`texting_enabled`,
+save changes nothing. It locks every number it saves or removes before
+the client's lock, then checks under that lock that no save committed
+meanwhile added a number it holds no lock for; if one did it refuses with
+40001 and `replaceContactPhones` saves again (up to three tries, then
+`NUMBERS_CHANGED_MESSAGE`). Each number has a texting switch (`texting_enabled`,
 on by default). The admin form saves the whole list through
 `PUT /api/admin/clients/[organizationId]/phones`; validation errors come back
 per field (`fieldErrors`) so the form marks the right input.
@@ -421,12 +425,18 @@ are no live updates. Every action is a route under
   the number its send button showed (`expectedTo`): if another number
   texted since the page loaded, nothing is sent and the route answers 409
   (`number_changed`); the page refreshes to name the new number and keeps
-  the draft. Each draft carries a `requestId`, so a double-submit sends
+  the draft. The reply number is read apart from the 200 texts shown (the
+  latest inbound text with a number, `created_at desc, id desc`, as the
+  desk picks it). Each draft carries a `requestId`, so a double-submit sends
   once: a repeat answers ok only once the first has Twilio's MessageSid;
   while it is still going out (unfinished, claimed under a minute ago) it
   answers 409 `in_flight`, and with no MessageSid otherwise (it timed out,
   or its request died) 409 `unknown`, never ok. The same `requestId` with
-  another body or from another client is a 409 `conflict`. Right before
+  another body or from another client is a 409 `conflict`. The composer
+  (`ChatComposer`) keeps the `requestId` while the draft is unchanged, so
+  after a lost connection (its outcome unknown; the box says so) the same
+  text can be sent again without going out twice; an edited draft, or a
+  409 `conflict` or `unknown`, starts a new one. Right before
   the Twilio call the claim is re-checked under the number's lock
   (`desk_confirm_conversation_text`, as Ticket replies are, see "Texting
   opt-out") and becomes a short reservation (`sending_at`) that Client
@@ -460,7 +470,9 @@ are no live updates. Every action is a route under
   failed text is retried once (a double-submit gets the first retry, as
   `in_flight` or `unknown` like a quick reply's repeat until it has a
   MessageSid); no email fallback. It is re-checked and reserved before the
-  send like a quick reply. A retried quick reply answers what the original
+  send like a quick reply, and the re-check also checks the original under
+  its row lock: if a late callback moved it past failed (say `delivered`),
+  the retry's claim is deleted and nothing is sent (`not_retryable`). A retried quick reply answers what the original
   answered (its `answers_pending_ids`), not texts that came in since; a
   retried Ticket reply doesn't mark Pending texts answered.
 
@@ -485,9 +497,14 @@ ignores statuses it doesn't know. Twilio can post before the desk has
 saved the SID: such a status is kept, forward only, in
 `text_delivery_early_statuses` (service role only) and applied when the SID
 is saved; the callback and the save serialize on the advisory lock
-`'text_delivery:' || SID`. Bubbles show Sending, Sent, Delivered, Not
-delivered (red) with the reason and Try again, or Status unknown for an
-outbound text with no status (`textChatDelivery`). Welcome texts, Done notices,
+`'text_delivery:' || SID`. The daily cron deletes staged statuses no text
+picked up within 7 days (`sweepStagedTextDeliveries`). Bubbles show
+Sending, Sent, Delivered, Not delivered (red) with the reason and Try
+again, or, for an outbound text with no status, Sending while its send is
+under way (not finished, claimed under 60 seconds ago, as the desk counts
+a claim in flight) and Status unknown after (`textChatDelivery`). A 2xx
+from Twilio with no usable MessageSid counts as an unknown outcome (the
+claim is kept), never "Not sent". Welcome texts, Done notices,
 Relay alerts and the auto-answer set no callback.
 
 Follow-ups (`ticket_follow_ups`): the steps a new Ticket still owes after
@@ -872,14 +889,15 @@ migrations or touch production data.
    the current deploy's daily cron resumes those under 7 days old; check
    older ones' Tickets by hand. Open `assignment` rows are fine: the new
    sweep still resumes them (and `convert` rows can't exist yet).
-2. Apply the seven add-only migrations, in order:
+2. Apply the eight add-only migrations, in order:
    `20261204120000_inbox_text_conversations.sql`,
    `20261204140000_inbox_quick_replies.sql`,
    `20261204150000_unmatched_assignment_pending.sql`,
    `20261204160000_inbox_convert_and_attach.sql`,
    `20261204170000_text_delivery_status.sql`,
    `20261204190000_inbox_review_fixes.sql`,
-   `20261204200000_council_round1_fixes.sql`. The new code calls their
+   `20261204200000_council_round1_fixes.sql`,
+   `20261204210000_council_round2_fixes.sql`. The new code calls their
    functions on every client text, so without them every client text
    fails with a 500. Run `supabase migration list` first (see
    `--include-all` above).
@@ -936,7 +954,9 @@ one collapsed triage card where the Ticket opened, delivery status and Try
 again on texted replies, and a composer whose Text client / Internal note
 switch resets after each send. Its send button names the destination
 (`ticketReplyDestination`: "Text (478) …-1234", "Email client", or "Save
-reply" on a Logged ticket). Ticket details sit in a sheet on narrow screens
+reply" on a Logged ticket); it says "Email client" when the number that
+last texted is opted out, checked on the server with the service role
+(the desk checks again when it sends). Ticket details sit in a sheet on narrow screens
 and a right column on wide ones.
 
 ## UI and content
