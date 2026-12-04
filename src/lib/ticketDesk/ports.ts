@@ -163,7 +163,7 @@ export interface HeldAnswer {
 }
 
 /** What became of a text the desk authorized to a client (`outbound_client_texts.outcome`). */
-export type OutboundClientTextOutcome = "authorized" | "sending" | "revoked" | "sent" | "not_sent";
+export type OutboundClientTextOutcome = "authorized" | "sending" | "revoked" | "sent" | "not_sent" | "released";
 
 /** `TicketStore.authorizeHeldAnswer`'s outcome. */
 export type HeldAnswerAuthorization =
@@ -403,7 +403,9 @@ export interface TicketStore {
    * must still be saved to `organizationId` with texting on and not opted
    * out. The send is recorded in `outbound_client_texts` keyed by the Relay
    * reply's MessageSid, so a retry of the same reply gets `resumed` with
-   * the earlier send's outcome instead of a second send. `settled` when the
+   * the earlier send's outcome instead of a second send; a `released` send
+   * of this same conversation is checked again and authorized in place
+   * (or revoked when it can't be sent now). `settled` when the
    * conversation is approved or ignored. Confirm it with `confirmClientText`.
    */
   authorizeHeldAnswer(input: {
@@ -417,8 +419,9 @@ export interface TicketStore {
   }): Promise<HeldAnswerAuthorization>;
   /**
    * Give back an answer send this attempt authorized but never confirmed
-   * (it failed before the gateway call): the row is removed only while it
-   * is still `authorized`, so the reply's next delivery authorizes afresh.
+   * (it failed before the gateway call): marked `released` while it is
+   * still `authorized`, never removed, so the reply stays bound to its
+   * conversation and its next delivery re-authorizes it there.
    */
   releaseHeldAnswer(outboundId: string): Promise<void>;
   /**
@@ -442,21 +445,29 @@ export interface TicketStore {
      * is complete; with no profile it isn't posted.
      */
     authorId: string | null;
+    /**
+     * The admin-author lookup failed (not merely found none): if the
+     * conversation is approved, nothing is written and this throws, so a
+     * retry posts the answer on the Ticket.
+     */
+    authorLookupFailed?: boolean;
     at: string;
   }): Promise<HeldConversationState | null>;
   /**
-   * The daily backstop's work: answer sends still `authorized` or
-   * `sending` since before `before` (past the send reservation) whose Relay
-   * reply was never logged, because every delivery of it died.
+   * The daily backstop's work: answer sends, whatever their outcome, since
+   * before `before` (past the send reservation) whose Relay reply was never
+   * logged, because every delivery of it died.
    */
   listStaleHeldAnswers(before: string): Promise<string[]>;
   /**
    * Settle one stale answer send in one transaction, under the reply's
    * lock, if it is still stale and unlogged (else `skipped`): one never
-   * confirmed is revoked and the reply logged `rejected`
-   * (`held_not_sendable`), so `not_sent`; one cut off mid-send is recorded
-   * as an answer, like `answerHeldConversation`, so `uncertain`. Nothing is
-   * ever sent. `state` is the conversation's state after it.
+   * sent (`authorized` or `released`, revoked now; `revoked`; `not_sent`)
+   * has its reply logged `rejected` (`held_not_sendable`), so `not_sent`;
+   * one cut off mid-send is recorded as an answer, like
+   * `answerHeldConversation`, so `uncertain`; one `sent` is recorded the
+   * same way, so `answered`. Nothing is ever sent. `state` is the
+   * conversation's state after it.
    */
   settleStaleHeldAnswer(input: {
     outboundId: string;
@@ -464,7 +475,7 @@ export interface TicketStore {
     authorId: string | null;
     at: string;
   }): Promise<
-    | { status: "not_sent" | "uncertain"; heldConversationId: string; state: HeldConversationState }
+    | { status: "not_sent" | "uncertain" | "answered"; heldConversationId: string; state: HeldConversationState }
     | { status: "skipped" }
   >;
   /**
@@ -684,11 +695,14 @@ export interface TicketStore {
   /**
    * Log a rejected Relay reply (it posted nothing): its claim
    * and outcome in one write, never a bare claim. Returns false, writing
-   * nothing, when the reply is already logged (a retried webhook).
+   * nothing, when the reply is already logged (a retried webhook), or
+   * another path claimed it. With `settles`, the answer send Twilio refused
+   * is marked `not_sent` in the same transaction, before the fence.
    */
   recordRelayReply(
     claim: RelayReplyClaim,
     outcome: RelayReplyOutcome & { outcome: "rejected" },
+    settles?: { outboundId: string },
   ): Promise<boolean>;
   /**
    * Kyle's IGNORE to an "[unknown]" alert, in one transaction keyed by the

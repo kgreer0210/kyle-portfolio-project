@@ -601,6 +601,15 @@ describe("Supabase ticket store: held-text answers", () => {
       p_author_id: "admin-1",
       p_at: claim.receivedAt,
     });
+    const answered = storeWith({
+      data: [{ out_status: "answered", out_held_conversation_id: "h-1", out_state: "answered" }],
+      error: null,
+    });
+    expect(await answered.store.settleStaleHeldAnswer(settleInput)).toEqual({
+      status: "answered",
+      heldConversationId: "h-1",
+      state: "answered",
+    });
     const skipped = storeWith({ data: [{ out_status: "skipped" }], error: null });
     expect(await skipped.store.settleStaleHeldAnswer(settleInput)).toEqual({ status: "skipped" });
     const weird = storeWith({ data: [{ out_status: "uncertain", out_held_conversation_id: null }], error: null });
@@ -628,8 +637,16 @@ describe("Supabase ticket store: held-text answers", () => {
       p_message_id: null,
       p_unmatched_text_id: null,
       p_held_conversation_id: heldConversationRow.id,
+      p_outbound_id: null,
     });
     expect(await storeWith({ data: false, error: null }).store.recordRelayReply(replyClaim, outcome)).toBe(false);
+    // A refused answer send is settled in the log row's transaction.
+    const settling = storeWith({ data: true, error: null });
+    await settling.store.recordRelayReply(replyClaim, outcome, { outboundId: "o-1" });
+    expect(settling.rpc).toHaveBeenCalledWith(
+      "desk_record_relay_reply",
+      expect.objectContaining({ p_outbound_id: "o-1" }),
+    );
   });
 
   it("maps a retry to the earlier send and its outcome", async () => {
@@ -742,8 +759,15 @@ describe("Supabase ticket store: held-text answers", () => {
       p_body: "Yes",
       p_outbound_id: "o-1",
       p_author_id: "admin-1",
+      p_author_lookup_failed: false,
       p_at: claim.receivedAt,
     });
+    const unknownAuthor = storeWith({ data: "answered", error: null });
+    await unknownAuthor.store.answerHeldConversation({ ...answer, authorId: null, authorLookupFailed: true });
+    expect(unknownAuthor.rpc).toHaveBeenCalledWith(
+      "desk_answer_held_conversation",
+      expect.objectContaining({ p_author_id: null, p_author_lookup_failed: true }),
+    );
     expect(await storeWith({ data: "held", error: null }).store.answerHeldConversation(answer)).toBe("held");
     expect(await storeWith({ data: "duplicate", error: null }).store.answerHeldConversation(answer)).toBeNull();
   });

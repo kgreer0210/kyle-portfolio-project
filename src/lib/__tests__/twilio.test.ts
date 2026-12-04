@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { providerOutcomeUncertain } from "@/lib/ticketDesk/rules";
 import {
   createTwilioSmsGateway,
   getTwilioConfig,
@@ -185,5 +186,24 @@ describe("createTwilioSmsGateway", () => {
     expect(JSON.stringify({ ...(error as object), message: (error as Error).message })).not.toMatch(
       /4785550101|Got it/,
     );
+  });
+
+  it.each([
+    ["an unreadable body", () => new Response("<html>oops</html>", { status: 201 })],
+    ["no SID", () => Response.json({ status: "queued" }, { status: 201 })],
+  ])("counts a success with %s as an uncertain outcome, never a refusal", async (_name, respond) => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => respond());
+
+    const sending = createTwilioSmsGateway({ ...config, smsMode: "live" }, fetchImpl).send({
+      to: "+14785550101",
+      body: "Got it",
+    });
+
+    const error = await sending.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).not.toBeNull();
+    expect(providerOutcomeUncertain(error)).toBe(true);
   });
 });

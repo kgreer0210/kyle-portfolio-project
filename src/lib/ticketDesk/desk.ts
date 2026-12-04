@@ -252,8 +252,11 @@ export type SendTextResult =
   | { status: "sent" }
   | { status: "opted_out" }
   | { status: "texting_off" }
-  /** `failed`: the gateway errored (worth retrying), not merely disabled. */
-  | { status: "not_sent"; failed?: true };
+  /**
+   * `failed`: the gateway refused it (worth retrying), not merely disabled.
+   * `uncertain`: it may have gone out (a timeout), so it is never resent.
+   */
+  | { status: "not_sent"; failed?: true; uncertain?: true };
 
 export type WelcomeTextResult = SendTextResult | { status: "already_sent" };
 
@@ -505,7 +508,9 @@ export function createTicketDesk(ports: DeskPorts) {
       return providerMessageId ? { status: "sent" } : { status: "not_sent" };
     } catch (error) {
       logFailure("text failed")(error);
-      return { status: "not_sent", failed: true };
+      return providerOutcomeUncertain(error)
+        ? { status: "not_sent", uncertain: true }
+        : { status: "not_sent", failed: true };
     }
   }
 
@@ -756,6 +761,11 @@ export function createTicketDesk(ports: DeskPorts) {
     } catch (error) {
       failure = providerOutcomeUncertain(error) ? "uncertain" : "failed";
       logFailure(`text failed on ticket #${ticket.number}; ${then}`)(error);
+    }
+    if (failure === "uncertain") {
+      // It may be on the client's phone: the row stays `sending`, never
+      // marked not sent.
+      return failure;
     }
     await store
       .recordClientTextResult(authorization.outboundId, providerMessageId)
@@ -1446,6 +1456,11 @@ export function createTicketDesk(ports: DeskPorts) {
         logged?: boolean;
         /** Texted to Kyle instead of the reason's standard notice. */
         notice?: string;
+        /**
+         * The answer send Twilio refused: marked `not_sent` in the log row's
+         * own transaction (`recordRelayReply`'s `settles`).
+         */
+        settlesOutboundId?: string;
       }
     | { status: "duplicate" }
     | Exclude<
@@ -1600,12 +1615,13 @@ export function createTicketDesk(ports: DeskPorts) {
   ): Promise<RoutedReply> {
     const heldConversationId = conversation.id;
     if (!body) return { status: "rejected", reason: "empty", ticketId: null, heldConversationId };
-    const notSent = (refusal: HeldAnswerRefusal): RoutedReply => ({
+    const notSent = (refusal: HeldAnswerRefusal, settlesOutboundId?: string): RoutedReply => ({
       status: "rejected",
       reason: "held_not_sendable",
       ticketId: null,
       heldConversationId,
       notice: formatHeldAnswerNotSentNotice(conversation, refusal),
+      ...(settlesOutboundId ? { settlesOutboundId } : {}),
     });
 
     const authorization: HeldAnswerAuthorization = await store.authorizeHeldAnswer({
@@ -1686,7 +1702,8 @@ export function createTicketDesk(ports: DeskPorts) {
         });
       } catch (error) {
         // This attempt owns the send and failed before the gateway call:
-        // give the send back so Twilio's immediate retry redoes it.
+        // give it back (marked released, still bound to this conversation)
+        // so Twilio's immediate retry re-authorizes it here.
         await store
           .releaseHeldAnswer(outboundId)
           .catch(logFailure(`answer to ${heldLabel(conversation.number)} release failed`));
@@ -1725,19 +1742,32 @@ export function createTicketDesk(ports: DeskPorts) {
         await store
           .recordClientTextResult(outboundId, providerMessageId)
           .catch(logFailure("client text result record failed"));
-        if (!providerMessageId) return notSent("not_sent");
+        // A definite refusal: the log row marks the send not sent in its
+        // own transaction too, so a failed save above can't leave it
+        // `sending` (and the rejection fenced off).
+        if (!providerMessageId) return notSent("not_sent", outboundId);
       }
     }
 
     // For an approval that landed while the answer was in flight: the
-    // answer is posted on its Ticket as Kyle's. A failed read posts nothing.
-    const author = await store.findAdminAuthor().catch(() => null);
+    // answer is posted on its Ticket as Kyle's. With no profile it isn't;
+    // a failed lookup makes an approved conversation's write throw, so the
+    // retry posts it from the stored send result (never texting again).
+    let authorId: string | null = null;
+    let authorLookupFailed = false;
+    try {
+      authorId = (await store.findAdminAuthor())?.id ?? null;
+    } catch (error) {
+      authorLookupFailed = true;
+      logFailure("admin author lookup failed")(error);
+    }
     const state = await store.answerHeldConversation({
       claim,
       heldConversationId,
       body,
       outboundId,
-      authorId: author?.id ?? null,
+      authorId,
+      authorLookupFailed,
       at: nowIso(),
     });
     if (!state) return { status: "duplicate" };
@@ -2268,14 +2298,18 @@ export function createTicketDesk(ports: DeskPorts) {
       if (routed.status === "rejected") {
         const recorded =
           routed.logged ||
-          (await store.recordRelayReply(claim, {
-            outcome: "rejected",
-            reason: routed.reason,
-            ticketId: routed.ticketId,
-            messageId: null,
-            ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
-            ...(routed.heldConversationId ? { heldConversationId: routed.heldConversationId } : {}),
-          }));
+          (await store.recordRelayReply(
+            claim,
+            {
+              outcome: "rejected",
+              reason: routed.reason,
+              ticketId: routed.ticketId,
+              messageId: null,
+              ...(routed.unmatchedTextId ? { unmatchedTextId: routed.unmatchedTextId } : {}),
+              ...(routed.heldConversationId ? { heldConversationId: routed.heldConversationId } : {}),
+            },
+            routed.settlesOutboundId ? { outboundId: routed.settlesOutboundId } : undefined,
+          ));
         if (!recorded) return { status: "duplicate" };
         console.warn(`[ticket-desk] Relay reply rejected: ${routed.reason}`);
         await noticeToKyle(routed.notice ?? relayRejectionNotices[routed.reason]);
@@ -2328,7 +2362,8 @@ export function createTicketDesk(ports: DeskPorts) {
       if (!claimed) return { status: "already_sent" };
 
       const result = await sendText({ to: phoneE164, body: WELCOME_TEXT });
-      if (result.status !== "sent") {
+      // An uncertain send may have arrived: it keeps its claim, never resent.
+      if (result.status !== "sent" && !(result.status === "not_sent" && result.uncertain)) {
         await store
           .releaseWelcomeText(phoneE164)
           .catch(logFailure("welcome text release failed"));
@@ -2339,7 +2374,7 @@ export function createTicketDesk(ports: DeskPorts) {
     /** Kyle resends the welcome text from the admin. Opted-out numbers get nothing. */
     async resendWelcomeText(phoneE164: string): Promise<SendTextResult> {
       const result = await sendText({ to: phoneE164, body: WELCOME_TEXT });
-      if (result.status === "sent") {
+      if (result.status === "sent" || (result.status === "not_sent" && result.uncertain)) {
         await store
           .claimWelcomeText(phoneE164, nowIso())
           .catch(logFailure("welcome text record failed"));
@@ -2564,12 +2599,14 @@ export function createTicketDesk(ports: DeskPorts) {
     /**
      * The daily backstop for Kyle's held answers: Twilio's retries of a
      * Relay reply all land within seconds, so an answer whose every
-     * delivery died mid-way stays `authorized` or `sending`. Past the send
-     * reservation, with no log row for its reply: one never confirmed is
-     * revoked and Kyle gets the not-sent notice; one cut off mid-send is
-     * recorded as an uncertain answer (answered, unless the client texted
-     * again) and Kyle gets the uncertain notice. Nothing is ever resent.
-     * Never throws.
+     * delivery died mid-way is left with no log row. Past the send
+     * reservation, with no log row for its reply: one never sent
+     * (`authorized` or `released`, now revoked; `revoked`; `not_sent`) is
+     * logged rejected and Kyle gets the not-sent notice; one cut off
+     * mid-send is recorded as an uncertain answer (answered, unless the
+     * client texted again) and Kyle gets the uncertain notice; one `sent`
+     * is recorded as answered the same way, telling no one. Nothing is ever
+     * resent. Never throws.
      */
     async settleStaleHeldAnswers(): Promise<{ settled: number; errors: number }> {
       const result = { settled: 0, errors: 0 };
@@ -2593,6 +2630,8 @@ export function createTicketDesk(ports: DeskPorts) {
           });
           if (settled.status === "skipped") continue;
           result.settled += 1;
+          // It went out; only its log row was lost: nothing to tell Kyle.
+          if (settled.status === "answered") continue;
           const conversation = await store.getHeldConversation(settled.heldConversationId);
           if (!conversation) continue;
           await noticeToKyle(

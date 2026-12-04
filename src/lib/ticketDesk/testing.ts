@@ -19,6 +19,7 @@ import type {
   DeskTicket,
   HeldAnswer,
   HeldConversation,
+  HeldAnswerAuthorization,
   HeldText,
   OutboundClientTextOutcome,
   InboundTextClaim,
@@ -286,6 +287,28 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
   }
 
   /** sms_is_opted_out: the latest keyword row decides; on a tie, STOP wins. */
+  /** The newest held text by insertion order (held_texts.seq), never by received_at. */
+  function latestHeldTextOf(heldConversationId: string): HeldText | null {
+    return heldTexts.filter((text) => text.heldConversationId === heldConversationId).at(-1) ?? null;
+  }
+
+  /** desk_authorize_held_answer's checks: why this answer can't be sent now, or null. */
+  function heldAnswerRefusal(
+    heldConversationId: string,
+    organizationId: string,
+  ): HeldAnswerAuthorization | null {
+    const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
+    if (!conversation || conversation.organizationId !== organizationId) return { status: "wrong_client" };
+    if (conversation.state !== "held" && conversation.state !== "answered") return { status: "settled" };
+    const latest = latestHeldTextOf(heldConversationId);
+    if (!latest) return { status: "no_number" };
+    const phone = contactPhones.find((entry) => entry.phoneE164 === latest.fromNumber);
+    if (!phone || phone.organizationId !== organizationId) return { status: "not_client_number" };
+    if (phone.textingEnabled === false) return { status: "texting_off" };
+    if (optedOutNow(latest.fromNumber)) return { status: "opted_out" };
+    return null;
+  }
+
   function optedOutNow(phoneE164: string): boolean {
     let latest: TextKeywordConsent | null = null;
     for (const row of smsConsents) {
@@ -366,8 +389,13 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
     claim: RelayReplyClaim,
     outcome: Partial<RelayReplyOutcome>,
   ): InMemoryTicketStore["relayReplies"][number] | null {
-    // Only the answer's own write may log a reply whose answer send is live.
-    if (outcome.outcome === "answered" ? replyLogged(claim.providerMessageId) : replyClaimed(claim.providerMessageId)) {
+    // Only the answer's own write may log a reply that has an answer send,
+    // except where a settled one (revoked, not sent) says the reply goes.
+    if (
+      outcome.outcome === "answered"
+        ? replyLogged(claim.providerMessageId)
+        : replyClaimed(claim.providerMessageId) && !settledAnswerAllows(claim.providerMessageId, outcome)
+    ) {
       return null;
     }
     if (store.interruptNextIntake) {
@@ -384,26 +412,42 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
   }
 
   /**
-   * Like the database's per-MessageSid fence: the reply is logged, or an
-   * answer send for it is live or went out (`authorized`, `sending`,
-   * `sent`), so no other path may write it.
+   * Like the database's per-MessageSid fence: the reply is logged, or it
+   * has an answer send (whatever its outcome), so no other path may write it.
    */
   function replyClaimed(providerMessageId: string): boolean {
-    return (
-      replyLogged(providerMessageId) ||
-      outboundTexts.some(
-        (text) =>
-          text.kind === "answer" &&
-          text.relayProviderMessageId === providerMessageId &&
-          (text.outcome === "authorized" || text.outcome === "sending" || text.outcome === "sent"),
-      )
+    return replyLogged(providerMessageId) || answerSendOf(providerMessageId) !== undefined;
+  }
+
+  function answerSendOf(providerMessageId: string) {
+    return outboundTexts.find(
+      (text) => text.kind === "answer" && text.relayProviderMessageId === providerMessageId,
     );
   }
 
+  /**
+   * An unlogged reply whose answer send was settled without reaching the
+   * client (`revoked`, `not_sent`) may still be logged where its state says,
+   * like desk_post_relay_reply and desk_record_relay_reply: posted on the
+   * Ticket its own conversation was approved into, or rejected about its
+   * own conversation. Nowhere else.
+   */
+  function settledAnswerAllows(providerMessageId: string, outcome: Partial<RelayReplyOutcome>): boolean {
+    if (replyLogged(providerMessageId)) return false;
+    const send = answerSendOf(providerMessageId);
+    if (!send || (send.outcome !== "revoked" && send.outcome !== "not_sent")) return false;
+    const conversation = heldConversations.find((held) => held.id === send.heldConversationId);
+    if (outcome.outcome === "relayed") {
+      return conversation?.state === "approved" && !!outcome.ticketId && conversation.ticketId === outcome.ticketId;
+    }
+    if (outcome.outcome === "rejected") return outcome.heldConversationId === send.heldConversationId;
+    return false;
+  }
+
   function staleHeldAnswer(text: InMemoryTicketStore["outboundTexts"][number], before: string): boolean {
+    // Every outcome: an answer whose reply was never logged is settled.
     return (
       text.kind === "answer" &&
-      (text.outcome === "authorized" || text.outcome === "sending") &&
       (text.sendingAt ?? text.authorizedAt) < before &&
       !replyLogged(text.relayProviderMessageId ?? "")
     );
@@ -907,6 +951,25 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
             ? { status: "other_conversation", heldConversationId: earlier.heldConversationId }
             : { status: "wrong_client" };
         }
+        if (earlier.outcome === "released") {
+          // Given back before its re-check: checked again and authorized in
+          // place, or revoked when it can't be sent now.
+          const refused = heldAnswerRefusal(heldConversationId, organizationId);
+          if (refused) {
+            earlier.outcome = "revoked";
+            return refused;
+          }
+          Object.assign(earlier, {
+            outcome: "authorized",
+            authorizedAt: at,
+            sendingAt: null,
+            to: latestHeldTextOf(heldConversationId)!.fromNumber,
+            latestHeldTextId: latestHeldTextOf(heldConversationId)!.id,
+            replyText,
+            answerBody: body,
+          });
+          return { status: "authorized", to: earlier.to, outboundId: earlier.id };
+        }
         return {
           status: "resumed",
           outboundId: earlier.id,
@@ -915,17 +978,10 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
           sendingAt: earlier.sendingAt,
         };
       }
-      const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
-      if (!conversation || conversation.organizationId !== organizationId) return { status: "wrong_client" };
-      if (conversation.state !== "held" && conversation.state !== "answered") return { status: "settled" };
-      // The newest by insertion order (held_texts.seq), never by received_at.
-      const latest = heldTexts.filter((text) => text.heldConversationId === heldConversationId).at(-1) ?? null;
-      if (!latest) return { status: "no_number" };
+      const refused = heldAnswerRefusal(heldConversationId, organizationId);
+      if (refused) return refused;
+      const latest = latestHeldTextOf(heldConversationId)!;
       const to = latest.fromNumber;
-      const phone = contactPhones.find((entry) => entry.phoneE164 === to);
-      if (!phone || phone.organizationId !== organizationId) return { status: "not_client_number" };
-      if (phone.textingEnabled === false) return { status: "texting_off" };
-      if (optedOutNow(to)) return { status: "opted_out" };
       const outboundId = `outbound-${outboundTexts.length + 1}`;
       outboundTexts.push({
         id: outboundId,
@@ -962,8 +1018,21 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
         body: entry.replyText ?? entry.answerBody ?? "",
         receivedAt: entry.authorizedAt,
       };
-      if (entry.outcome === "authorized") {
-        entry.outcome = "revoked";
+      if (entry.outcome === "sent") {
+        // It went out; only its log row was lost: answered, no notice.
+        const state = await store.answerHeldConversation({
+          claim,
+          heldConversationId,
+          body: entry.answerBody ?? "",
+          outboundId,
+          authorId,
+          at,
+        });
+        return { status: "answered", heldConversationId, state: state! };
+      }
+      if (entry.outcome !== "sending") {
+        // Never sent (authorized, released, revoked, not sent).
+        if (entry.outcome === "authorized" || entry.outcome === "released") entry.outcome = "revoked";
         claimRelayInTransaction(claim, {
           outcome: "rejected",
           reason: "held_not_sendable",
@@ -986,15 +1055,20 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
     },
 
     async releaseHeldAnswer(outboundId) {
-      const index = outboundTexts.findIndex((text) => text.id === outboundId && text.outcome === "authorized");
-      if (index >= 0) outboundTexts.splice(index, 1);
+      // Marked released, never removed: the reply stays bound to its conversation.
+      const entry = outboundTexts.find((text) => text.id === outboundId && text.outcome === "authorized");
+      if (entry) entry.outcome = "released";
     },
 
-    async answerHeldConversation({ claim, heldConversationId, body, outboundId, authorId, at }) {
+    async answerHeldConversation({ claim, heldConversationId, body, outboundId, authorId, authorLookupFailed, at }) {
       // One transaction under the client's intake lock, like
       // desk_answer_held_conversation.
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
       if (!conversation) throw new Error(`No held conversation ${heldConversationId}`);
+      // Approved, with Kyle's profile unread: rolled back, so the retry posts it.
+      if (conversation.state === "approved" && !replyLogged(claim.providerMessageId) && authorLookupFailed) {
+        throw new Error("admin author unknown");
+      }
       const row = claimRelayInTransaction(claim, {
         outcome: "answered",
         reason: null,
@@ -1426,8 +1500,20 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
       return message.id;
     },
 
-    async recordRelayReply(claim, outcome) {
-      return claimRelayInTransaction(claim, outcome) !== null;
+    async recordRelayReply(claim, outcome, settles) {
+      // One transaction, like desk_record_relay_reply: a refused answer send
+      // is marked not sent first, and rolls back with the log row.
+      const send = settles ? outboundTexts.find((text) => text.id === settles.outboundId) : undefined;
+      const before = send ? { ...send } : null;
+      if (send && send.outcome === "sending" && send.relayProviderMessageId === claim.providerMessageId) {
+        Object.assign(send, { outcome: "not_sent", providerMessageId: null });
+      }
+      try {
+        return claimRelayInTransaction(claim, outcome) !== null;
+      } catch (error) {
+        if (send && before) Object.assign(send, before);
+        throw error;
+      }
     },
 
     async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {

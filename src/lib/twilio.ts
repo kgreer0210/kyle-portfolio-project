@@ -144,8 +144,14 @@ export function createTwilioSmsGateway(
         const error = (await response.json().catch(() => null)) as { code?: unknown } | null;
         throw new SafeOperationError("twilio send", safeTwilioCode(error?.code), response.status);
       }
-      const data = (await response.json().catch(() => null)) as { sid?: string } | null;
-      return { providerMessageId: data?.sid ?? null };
+      // Twilio took it, so a body we can't read or one without a SID is an
+      // unknown outcome (no status: providerOutcomeUncertain), never a
+      // refusal: the text may be on its way and must not be resent.
+      const data = (await response.json().catch(() => null)) as { sid?: unknown } | null;
+      if (typeof data?.sid !== "string" || !data.sid) {
+        throw new SafeOperationError("twilio send", "no_sid");
+      }
+      return { providerMessageId: data.sid };
     },
   };
 }

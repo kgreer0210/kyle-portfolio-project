@@ -102,6 +102,7 @@ const OUTBOUND_OUTCOMES: readonly OutboundClientTextOutcome[] = [
   "revoked",
   "sent",
   "not_sent",
+  "released",
 ];
 
 function isHeldConversationState(value: string | null): value is HeldConversationState {
@@ -567,7 +568,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw new SafeOperationError("authorize held answer");
     },
 
-    async answerHeldConversation({ claim, heldConversationId, body, outboundId, authorId, at }) {
+    async answerHeldConversation({ claim, heldConversationId, body, outboundId, authorId, authorLookupFailed, at }) {
       const { data, error } = await supabase.rpc("desk_answer_held_conversation", {
         p_provider_message_id: claim.providerMessageId,
         p_reply_text: claim.body,
@@ -576,6 +577,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_body: body,
         p_outbound_id: outboundId,
         p_author_id: authorId,
+        p_author_lookup_failed: authorLookupFailed ?? false,
         p_at: at,
       });
       if (error) throw safeOperationError("answer held conversation", error);
@@ -623,6 +625,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           return { status: "skipped" };
         case "not_sent":
         case "uncertain":
+        case "answered":
           if (!row.out_held_conversation_id || !isHeldConversationState(row.out_state ?? null)) break;
           return {
             status: row.out_status,
@@ -1082,10 +1085,11 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       }
     },
 
-    async recordRelayReply(claim, outcome) {
+    async recordRelayReply(claim, outcome, settles) {
       // The claim and its outcome in one insert: never a bare claim. Fenced
-      // on the MessageSid: false when it is logged, or another delivery of
-      // it has a live answer send.
+      // on the MessageSid: false when it is logged, or another path claimed
+      // it. With `settles`, the refused answer send is marked not sent in
+      // the same transaction.
       const { data, error } = await supabase.rpc("desk_record_relay_reply", {
         p_provider_message_id: claim.providerMessageId,
         p_body: claim.body,
@@ -1096,6 +1100,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_message_id: outcome.messageId,
         p_unmatched_text_id: outcome.unmatchedTextId ?? null,
         p_held_conversation_id: outcome.heldConversationId ?? null,
+        p_outbound_id: settles?.outboundId ?? null,
       });
       if (error) throw safeOperationError("record relay reply", error);
       if (typeof data !== "boolean") throw new SafeOperationError("record relay reply");

@@ -535,8 +535,11 @@ Kyle's text back to the Business number is a Relay reply:
   transaction advisory lock on the reply's MessageSid
   (`relay_reply:<MessageSid>`, before any other lock) and refuses, as a
   duplicate, a reply another path already claimed: its `relay_replies`
-  row, or an answer send for it that is `authorized`, `sending` or `sent`
-  (`desk_fence_relay_reply`). So overlapping deliveries of one reply
+  row, or any answer send for it, whatever its outcome
+  (`desk_fence_relay_reply`). Once that send was `revoked` or `not_sent`,
+  the reply may still be posted on the Ticket its own conversation was
+  approved into (`desk_post_relay_reply`) or rejected about its own
+  conversation (`desk_record_relay_reply`), and nowhere else. So overlapping deliveries of one reply
   routed to different places can't text two clients, log a false
   rejection, or lose the answer's record. So an
   interrupted request leaves nothing and the retry does the work; a retry
@@ -623,15 +626,22 @@ Kyle's text back to the Business number is a Relay reply:
   `received_at`, which is the app server's clock) leaves it `held`. If
   the conversation was approved while the answer was in flight, the
   answer is also posted as Kyle's public message on its Ticket (never
-  sent again), so the Ticket's history is complete.
+  sent again), so the Ticket's history is complete. If reading Kyle's admin
+  profile fails (not merely finds none), that write raises and commits
+  nothing (`p_author_lookup_failed`), so the retry records it from the
+  stored send result without texting again.
   Opted out, texting off, a moved or removed number, or a Twilio refusal:
   nothing is sent, the conversation stays as it was (`held` or
   `answered`), the reply is logged
-  `rejected` (`held_not_sendable`) and Kyle gets a notice
+  `rejected` (`held_not_sendable`; for a Twilio refusal the send is marked
+  `not_sent` in that same fenced transaction, `desk_record_relay_reply`'s
+  `p_outbound_id`, and if even that fails the request throws so Twilio
+  retries) and Kyle gets a notice
   (`formatHeldAnswerNotSentNotice`: the client and the reason; for a held
   conversation also `#ok H7`, for an answered one that it stays answered).
   There is no email fallback. An unknown outcome
-  (`providerOutcomeUncertain`) counts as answered, is never resent, and Kyle
+  (`providerOutcomeUncertain`; a Twilio success whose body can't be read or
+  has no SID counts too) counts as answered, is never resent, and Kyle
   is told it may not have arrived (`formatHeldAnswerUncertainNotice`). A
   retry after the log row is a duplicate. A retry with no log row whose
   MessageSid already has an answer send (`findHeldAnswerSend`) resumes it on
@@ -649,17 +659,29 @@ Kyle's text back to the Business number is a Relay reply:
   finds the row already moved returns `already_started` and throws the
   same way); only a stale `sending` counts as uncertain. An attempt that
   authorized the send and then failed before the Twilio call (its
-  re-check threw) gives it back (`desk_release_held_answer` removes the
-  row while it is still `authorized`) and throws, so Twilio's immediate
-  retry redoes it. Twilio's retries all land within about 15 seconds, so
-  an answer whose every delivery died stays `authorized` or `sending`; the
-  daily cron's backstop (`settleStaleHeldAnswers`,
+  re-check threw) gives it back (`desk_release_held_answer` marks the row
+  `released` while it is still `authorized`; it is never deleted, so it
+  keeps its conversation and MessageSid) and throws. Twilio's immediate
+  retry finds the send (`findHeldAnswerSend`), so it resumes on the same
+  conversation however many alerts arrived since, and
+  `desk_authorize_held_answer` checks the state, number and opt-out again,
+  then authorizes the same row again (a fresh `authorized_at`), or revokes
+  it when it can't be sent now. Twilio's retries all land within about 15
+  seconds, so an answer whose every delivery died is left with no log row;
+  the daily cron's backstop (`settleStaleHeldAnswers`,
   `desk_list_stale_held_answers`, `desk_settle_stale_held_answer`, from
-  Kyle's reply and the answer kept on the send) settles those past the
-  reservation with no log row: `authorized` is revoked, the reply logged
-  `held_not_sendable` and Kyle gets the not-sent notice; `sending` is
+  Kyle's reply and the answer kept on the send) settles every answer send
+  past the reservation with no log row: never sent (`authorized` or
+  `released`, revoked now; `revoked`; `not_sent`): the reply logged
+  `held_not_sendable` and Kyle gets the not-sent notice; `sending`:
   recorded as an uncertain answer (answered unless the client texted
-  again) and Kyle gets the uncertain notice. It never sends twice.
+  again) and Kyle gets the uncertain notice; `sent` (only its log row was
+  lost): recorded as answered the same way, with no notice. It never
+  texts the client and never sends twice. Accepted: a re-check that
+  committed but whose response was lost leaves the row `sending` with
+  nothing sent; it is not released, every retry finds it in progress, and
+  the backstop settles it a day later as an uncertain answer (Kyle gets
+  the uncertain notice). It is never resent.
 - Ignoring: IGNORE whose latest alert is a held-text alert, or `#H7
   IGNORE`, marks a `held` conversation `ignored` and texts nobody (outcome
   `ignored`). `desk_ignore_held_conversation` (the store's
@@ -753,7 +775,9 @@ Email replies and the admin Ticket page remain as backup reply paths.
   `desk_confirm_client_text` checks all of it again under the same locks
   (with the expected client) and turns the row into a short reservation
   (outcome `sending`, `sending_at`); Twilio gets the number it returns.
-  The result is recorded after. Anything but `authorized` and then
+  The result is recorded after, except an unknown outcome
+  (`providerOutcomeUncertain`): that row stays `sending`, never marked
+  `not_sent`. Anything but `authorized` and then
   `confirmed` (or an error) emails the client instead, and a failed
   re-check marks the row `revoked`. `replace_contact_phones` takes the
   per-number lock for every number it saves or removes (sorted, before the
@@ -772,7 +796,8 @@ Email replies and the admin Ticket page remain as backup reply paths.
   texting on for a saved one (client creation or the client record), sends
   `WELCOME_TEXT` after the response, once per number
   (`contact_phone_welcome_texts`; removing a number clears it). A welcome
-  that wasn't sent (gateway disabled, Twilio error) isn't recorded. Kyle can
+  that wasn't sent (gateway disabled, Twilio refusal) isn't recorded; one
+  whose outcome is unknown (a timeout) is, so it is never resent. Kyle can
   resend it per number on the client record
   (`POST /api/admin/clients/[organizationId]/phones/welcome`).
 - `sms_consents` and `contact_phone_welcome_texts` are service-role only,
