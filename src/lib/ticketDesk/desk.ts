@@ -1808,10 +1808,16 @@ export function createTicketDesk(ports: DeskPorts) {
           : { status: "already_in_ticket", ticketId: converted.ticketId };
       }
       // The convert returns its new Ticket: no read after the commit. Its
-      // follow-up is claimed here; if this request dies before finishing
-      // it, converting again or the daily sweep resumes it.
+      // follow-up is claimed here; if the claim fails or this request dies
+      // before finishing it, converting again or the daily sweep resumes it.
+      // The Ticket exists either way, so the result says so.
       const { ticket } = converted;
-      const followUp = await store.claimTicketFollowUp(ticket.id);
+      const followUp = await store
+        .claimTicketFollowUp(ticket.id)
+        .catch((error: unknown) => {
+          logFailure(`follow-up claim for converted ticket #${ticket.number} failed; left for the sweep`)(error);
+          return null;
+        });
       return {
         status: "converted",
         ticket,

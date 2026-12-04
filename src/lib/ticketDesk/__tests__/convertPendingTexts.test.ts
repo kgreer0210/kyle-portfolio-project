@@ -46,6 +46,23 @@ function convert(world: ReturnType<typeof setup>, overrides: { title?: string | 
 }
 
 describe("ticket desk: Convert to Ticket", () => {
+  it("returns the new Ticket when claiming its follow-up fails, leaving the follow-up for later", async () => {
+    const world = setup();
+    const { desk, store, notion } = world;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await desk.receiveClientText(text("the form is broken"));
+    store.failNextFollowUpClaim = true;
+
+    const result = await convert(world);
+    if (result.status !== "converted") throw new Error(`expected converted, got ${result.status}`);
+    await result.followUp();
+    expect(notion.taskFor(result.ticket.id)).toBeNull();
+
+    // Still owed: the sweep (or converting again) finishes it.
+    await desk.resumeUnfinishedFollowUps();
+    expect(notion.taskFor(result.ticket.id)).not.toBeNull();
+  });
+
   it("orders an assigned Unmatched text by when it was received, for the reply and the opener", async () => {
     const world = setup();
     const { desk, store, sms, clock } = world;

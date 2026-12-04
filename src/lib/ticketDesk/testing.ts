@@ -97,6 +97,8 @@ export interface InMemoryTicketStore extends TicketStore {
   loseNextCommitResponse: boolean;
   /** Make the opt-out lookup before a send fail, as a lost database connection would. */
   failOptOutLookup: boolean;
+  /** Make the next follow-up claim fail, as a lost database connection would. */
+  failNextFollowUpClaim: boolean;
   /** Every text the desk authorized to a client (`outbound_client_texts`). */
   readonly outboundTexts: Array<{
     id: string;
@@ -434,6 +436,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     interruptNextIntake: false,
     loseNextCommitResponse: false,
     failOptOutLookup: false,
+    failNextFollowUpClaim: false,
     outboundTexts,
     followUps,
     organizations,
@@ -789,6 +792,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async claimTicketFollowUp(ticketId) {
+      if (store.failNextFollowUpClaim) {
+        store.failNextFollowUpClaim = false;
+        throw new Error("connection to the database lost");
+      }
       const entry = followUps.get(ticketId);
       if (!entry || entry.done || entry.claimed) return null;
       entry.claimed = true;
