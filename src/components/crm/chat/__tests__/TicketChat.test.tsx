@@ -238,6 +238,26 @@ describe("TicketChat Details", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("keeps Tab focus inside the open sheet", () => {
+    renderChat({ details: <a href="/x">Edit cost</a> });
+
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    const dialog = screen.getByRole("dialog", { name: "Ticket details" });
+    const close = within(dialog).getByRole("button", { name: "Close" });
+    const last = within(dialog).getByRole("link", { name: "Edit cost" });
+    expect(close).toHaveFocus();
+
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(close).toHaveFocus();
+
+    // Focus that escaped (e.g. a click behind the sheet) comes back on Tab.
+    screen.getByPlaceholderText("Write a reply").focus();
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(close).toHaveFocus();
+  });
+
   it("hides the Details button on wide screens, where details stay in the right column", () => {
     renderChat();
 

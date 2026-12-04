@@ -163,7 +163,7 @@ export default function ChatView({
       </div>
 
       {actionBar || composer ? (
-        <div className="chat-safe-bottom shrink-0 border-t border-penn-blue bg-oxford-blue/40 px-3 pt-3 sm:px-4">
+        <div className="chat-safe-bottom max-h-[70%] shrink-0 overflow-y-auto overscroll-contain border-t border-penn-blue bg-oxford-blue/40 px-3 pt-3 sm:px-4">
           {actionBar ? <div className="mb-3">{actionBar}</div> : null}
           {composer}
         </div>

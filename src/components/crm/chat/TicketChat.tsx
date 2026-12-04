@@ -63,6 +63,7 @@ export default function TicketChat({
   const retryInFlight = useRef(false);
   const detailsButton = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
+  const detailsSheet = useRef<HTMLElement>(null);
   const titleId = useId();
 
   useBodyScrollLock(detailsOpen);
@@ -72,10 +73,36 @@ export default function TicketChat({
     closeButton.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") closeDetails();
+      if (event.key === "Tab") keepFocusInDetails(event);
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [detailsOpen]);
+
+  /** `aria-modal` doesn't hold focus: Tab wraps inside the open sheet. */
+  function keepFocusInDetails(event: KeyboardEvent) {
+    const sheet = detailsSheet.current;
+    if (!sheet) return;
+    const focusable = Array.from(
+      sheet.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    const first = focusable[0];
+    const last = focusable.at(-1);
+    if (!first || !last) return;
+    const active = document.activeElement;
+    if (!sheet.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    } else if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
 
   function closeDetails() {
     setDetailsOpen(false);
@@ -218,6 +245,7 @@ export default function TicketChat({
 
       {/* One element: a bottom sheet below xl when open, the right column at xl and up. */}
       <aside
+        ref={detailsSheet}
         id={titleId}
         data-testid="ticket-details"
         role={detailsOpen ? "dialog" : undefined}

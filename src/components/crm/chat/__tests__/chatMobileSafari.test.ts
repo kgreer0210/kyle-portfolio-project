@@ -46,6 +46,13 @@ describe("chat view on mobile Safari", () => {
     expect(source("ChatView.tsx").match(/chat-bubble-body/g)!.length).toBeGreaterThanOrEqual(4);
   });
 
+  it("lets a tall reply area scroll instead of clipping its controls", () => {
+    const footer = source("ChatView.tsx").match(/<div className="(chat-safe-bottom [^"]*)"/);
+    expect(footer).not.toBeNull();
+    expect(footer![1].split(/\s+/)).toEqual(expect.arrayContaining(["overflow-y-auto", "overscroll-contain"]));
+    expect(footer![1]).toMatch(/\bmax-h-\[[^\]]+\]/);
+  });
+
   it("uses a 16px or larger text box", () => {
     const textarea = source("ChatComposer.tsx").match(/<textarea[\s\S]*?className=\{`([^`]*)`/);
     expect(textarea).not.toBeNull();

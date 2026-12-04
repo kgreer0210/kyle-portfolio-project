@@ -395,6 +395,35 @@ describe("ChatComposer", () => {
     expect(onSend).toHaveBeenCalledTimes(1);
   });
 
+  it("doesn't send on Ctrl+Enter while an IME is still composing", async () => {
+    const onSend = vi.fn(async () => ({ ok: true as const }));
+    render(<ChatComposer modes={modes.slice(0, 1)} onSend={onSend} />);
+
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "こんにちは" } });
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true, isComposing: true });
+    expect(onSend).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+  });
+
+  it("freezes the draft while it sends, so nothing typed meanwhile is lost", async () => {
+    let finish: (value: { ok: true }) => void = () => {};
+    const onSend = vi.fn(() => new Promise<{ ok: true }>((resolve) => (finish = resolve)));
+    render(<ChatComposer modes={modes.slice(0, 1)} onSend={onSend} attachments />);
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "draft A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Text (478) …-1234" }));
+
+    expect(screen.getByRole("textbox")).toHaveAttribute("readonly");
+    expect(screen.getByLabelText("Attach files")).toBeDisabled();
+    finish({ ok: true });
+
+    await waitFor(() => expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly"));
+    expect(screen.getByLabelText("Attach files")).not.toBeDisabled();
+  });
+
   it("uses a 16px or larger text box so iOS Safari doesn't zoom", () => {
     render(<ChatComposer modes={modes} onSend={async () => ({ ok: true })} />);
 

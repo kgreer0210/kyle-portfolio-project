@@ -110,6 +110,8 @@ export default function ChatComposer({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    // Enter that confirms an IME composition isn't a send.
+    if (event.nativeEvent.isComposing) return;
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       void send();
@@ -160,7 +162,8 @@ export default function ChatComposer({
           value={body}
           onChange={(event) => setBody(event.target.value)}
           onKeyDown={onKeyDown}
-          readOnly={locked}
+          // Frozen while sending: a success clears the box, so nothing typed meanwhile may be in it.
+          readOnly={locked || sending}
           rows={2}
           maxLength={maxLength}
           placeholder={mode.placeholder ?? "Write a message"}
@@ -189,6 +192,7 @@ export default function ChatComposer({
             name="attachments"
             multiple
             aria-label="Attach files"
+            disabled={sending}
             onChange={(event) => setFiles(Array.from(event.target.files ?? []))}
             className="sr-only"
           />
