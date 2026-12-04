@@ -19,8 +19,19 @@ export const textMessageAuthorName = "Text message";
 export async function resolveTicketAuthorNames(
   authorIds: Array<string | null | undefined>,
 ): Promise<Map<string, string>> {
+  const authors = await resolveTicketAuthors(authorIds);
+  return new Map([...authors].map(([id, author]) => [id, author.name]));
+}
+
+/**
+ * Like `resolveTicketAuthorNames`, with whether each author is an admin
+ * (which side of the chat their messages go on). Names only, never emails.
+ */
+export async function resolveTicketAuthors(
+  authorIds: Array<string | null | undefined>,
+): Promise<Map<string, { name: string; isAdmin: boolean }>> {
   const ids = [...new Set(authorIds.filter((id): id is string => Boolean(id)))];
-  const names = new Map<string, string>();
+  const names = new Map<string, { name: string; isAdmin: boolean }>();
 
   if (ids.length === 0) {
     return names;
@@ -46,7 +57,10 @@ export async function resolveTicketAuthorNames(
 
     // Deliberately never falls back to the email address — that would leak an
     // admin's address to every client on the thread.
-    names.set(id, fullName || (role === "admin" ? fallbackAdminName : unknownAuthorName));
+    names.set(id, {
+      name: fullName || (role === "admin" ? fallbackAdminName : unknownAuthorName),
+      isAdmin: role === "admin",
+    });
   });
 
   return names;

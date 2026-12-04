@@ -69,10 +69,41 @@ describe("chat view on mobile Safari", () => {
     expect(inbox).toContain("flex-wrap");
   });
 
+  it("sizes the Ticket's Details sheet to the visible viewport on narrow screens only", () => {
+    const media = css.match(/@media \(max-width: 79\.99rem\)\s*\{\s*\.ticket-details-sheet\s*\{([^}]*)\}/);
+    expect(media, "globals.css has no narrow-screen .ticket-details-sheet rule").not.toBeNull();
+    const heights = [...media![1].matchAll(/max-height:\s*([^;]+);/g)].map((m) => m[1].trim());
+    expect(heights).toEqual(["85vh", "85svh", "85dvh"]);
+    const ticket = source("TicketChat.tsx");
+    // The sheet scrolls inside itself, clears the home indicator and locks the page behind it.
+    expect(ticket).toMatch(/ticket-details-sheet chat-safe-bottom fixed inset-x-0 bottom-0[^"]*overflow-y-auto overscroll-contain/);
+    expect(ticket).toContain("useBodyScrollLock(detailsOpen)");
+  });
+
+  it("keeps the Details forms' fields at 16px or larger", () => {
+    expect(source("TicketChat.tsx")).toMatch(/className=\{`min-w-0 text-base /);
+    for (const file of ["../TicketStatusForm.tsx", "../TicketMetaForm.tsx"]) {
+      const form = source(file);
+      const fields = [...form.matchAll(/<(?:input|select|textarea)\b[\s\S]*?className="([^"]*)"/g)].map((m) => m[1]);
+      expect(fields.length, `no fields in ${file}`).toBeGreaterThan(0);
+      for (const classes of fields) expect(classes).not.toMatch(/\btext-(xs|sm)\b/);
+    }
+  });
+
+  it("uses 16px or larger fields in the Ticket reply box's tools", () => {
+    const ticket = source("TicketChat.tsx");
+    const inputs = [...ticket.matchAll(/<input\b[\s\S]*?className="([^"]*)"/g)].map((m) => m[1]);
+    expect(inputs.length).toBeGreaterThan(0);
+    for (const classes of inputs) {
+      expect(classes.split(/\s+/)).toContain("text-base");
+    }
+  });
+
   it("depends on no :has() selector", () => {
     const chatRules = css.slice(css.indexOf("/* Chat view"));
     expect(chatRules).not.toContain(":has(");
     expect(source("ChatView.tsx")).not.toContain("has-[");
     expect(source("ChatComposer.tsx")).not.toContain("has-[");
+    expect(source("TicketChat.tsx")).not.toContain("has-[");
   });
 });

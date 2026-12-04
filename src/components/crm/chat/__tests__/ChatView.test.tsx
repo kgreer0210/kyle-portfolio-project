@@ -121,6 +121,80 @@ describe("ChatView in admin mode", () => {
     expect(onRetry).toHaveBeenCalledWith("d4");
   });
 
+  it("passes the text to resend when Try again's target isn't the bubble's own", () => {
+    const onRetry = vi.fn();
+    render(
+      <ChatView
+        mode="admin"
+        items={[outbound("ticket-msg-1", { state: "not_delivered", retryable: true, retryId: "cm-1" })]}
+        onRetry={onRetry}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(onRetry).toHaveBeenCalledWith("cm-1");
+  });
+
+  it("shows an internal note as a centered amber card with a lock and Only you see this", () => {
+    render(
+      <ChatView
+        mode="admin"
+        items={[
+          {
+            id: "n1",
+            kind: "internal_note",
+            body: "Check DNS first",
+            authorLabel: "Kyle Greer",
+            attachments: [{ id: "a9", fileName: "dns.txt", sizeLabel: null, href: "https://files.test/dns.txt" }],
+            at: "2026-12-04T16:00:00.000Z",
+            timeLabel: "11:00 AM",
+            ...day2,
+          },
+        ]}
+      />,
+    );
+
+    const card = bubble("Check DNS first");
+    expect(card).toHaveAttribute("data-side", "center");
+    expect(card).toHaveAttribute("data-private", "note");
+    expect(card.className).toMatch(/justify-center/);
+    expect(within(card).getByText(/Only you see this/)).toBeInTheDocument();
+    expect(within(card).getByTestId("lock-icon")).toBeInTheDocument();
+    expect(within(card).getByText("Internal note")).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "dns.txt" })).toBeInTheDocument();
+    expect(within(card).getByText("11:00 AM")).toBeInTheDocument();
+    expect(card.innerHTML).toMatch(/amber/);
+  });
+
+  it("shows AI triage as one collapsed card, its full note one tap away", () => {
+    render(
+      <ChatView
+        mode="admin"
+        items={[
+          {
+            id: "tr1",
+            kind: "triage_summary",
+            summary: "The footer link points to the old domain.",
+            flags: ["High priority", "Likely out of scope"],
+            detail: "AI TRIAGE\n\nMissing info:\n- which page",
+            at: "2026-12-04T16:01:00.000Z",
+            timeLabel: "11:01 AM",
+            ...day2,
+          },
+        ]}
+      />,
+    );
+
+    const card = screen.getByText("AI triage").closest("[data-chat-item]") as HTMLElement;
+    expect(card).toHaveAttribute("data-side", "center");
+    const details = card.querySelector("details")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(within(card).getByText("The footer link points to the old domain.")).toBeInTheDocument();
+    expect(within(card).getByText("High priority")).toBeInTheDocument();
+    expect(within(card).getByText(/Only you see this/)).toBeInTheDocument();
+    expect(details.textContent).toContain("Missing info:");
+  });
+
   it("puts client messages on the left and mine on the right, each with its time", () => {
     render(<ChatView mode="admin" items={timeline} />);
 

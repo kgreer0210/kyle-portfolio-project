@@ -45,6 +45,11 @@ export interface ChatDelivery {
   /** Why it wasn't delivered, when known. */
   detail?: string | null;
   retryable?: boolean;
+  /**
+   * The conversation text Try again resends, when it isn't the item's own
+   * id (a Ticket reply's text). Defaults to the item's id.
+   */
+  retryId?: string;
 }
 
 /**
@@ -93,6 +98,8 @@ export interface ChatTriageItem extends ChatItemTime {
   summary: string;
   /** Short flags ("likely out of scope", "urgent"). */
   flags: string[];
+  /** The full triage note, shown when the card is opened. */
+  detail?: string | null;
 }
 
 /** A status change or other event, centered and quiet. */

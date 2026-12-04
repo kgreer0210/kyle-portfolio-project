@@ -187,40 +187,55 @@ function ChatItem({
       return <MessageBubble item={item} mode={mode} onRetry={onRetry} />;
     case "internal_note":
       return (
-        <li data-chat-item={item.id} data-side="center" className="flex justify-center">
-          <div className="w-full max-w-[90%] rounded-xl border border-amber-400/40 bg-amber-400/10 px-4 py-3 sm:max-w-[75%]">
-            <p className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-3.5 w-3.5">
-                <rect x="5" y="11" width="14" height="10" rx="2" />
-                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-              </svg>
-              Only you see this
-              {item.authorLabel ? <span className="font-normal text-amber-200/80">· {item.authorLabel}</span> : null}
+        <li data-chat-item={item.id} data-side="center" data-private="note" className="flex justify-center">
+          <div className="w-full max-w-[92%] rounded-xl border border-amber-400/50 bg-amber-400/10 px-4 py-3 text-center sm:max-w-[75%]">
+            <p className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-xs font-semibold text-amber-200">
+              <LockIcon />
+              <span>Internal note</span>
+              <span aria-hidden="true">·</span>
+              <span>Only you see this</span>
             </p>
-            <p className="chat-bubble-body mt-1.5 whitespace-pre-wrap text-base leading-6 text-text-primary">
+            <p className="chat-bubble-body mt-1.5 whitespace-pre-wrap text-left text-base leading-6 text-text-primary">
               {item.body}
             </p>
             <Attachments attachments={item.attachments} />
-            <p className="mt-1.5 text-xs text-amber-200/70">{item.timeLabel}</p>
+            <p className="mt-1.5 text-xs text-amber-200/70">
+              {item.authorLabel ? `${item.authorLabel} · ` : null}
+              <time dateTime={item.at}>{item.timeLabel}</time>
+            </p>
           </div>
         </li>
       );
     case "triage_summary":
       return (
-        <li data-chat-item={item.id} data-side="center" className="flex justify-center">
-          <details className="w-full max-w-[90%] rounded-xl border border-penn-blue bg-oxford-blue/60 px-4 py-3 sm:max-w-[75%]">
-            <summary className="cursor-pointer text-xs font-semibold text-text-secondary">
-              AI triage · Only you see this · {item.timeLabel}
+        <li data-chat-item={item.id} data-side="center" data-private="triage" className="flex justify-center">
+          <details className="w-full max-w-[92%] rounded-xl border border-amber-400/30 bg-oxford-blue/60 px-4 py-3 sm:max-w-[75%]">
+            <summary className="cursor-pointer list-item text-xs text-amber-200">
+              <span className="inline-flex flex-wrap items-center gap-x-1.5 align-middle font-semibold">
+                <LockIcon />
+                <span>AI triage</span>
+                <span aria-hidden="true">·</span>
+                <span>Only you see this</span>
+                <span aria-hidden="true">·</span>
+                <time dateTime={item.at} className="font-normal text-amber-200/70">
+                  {item.timeLabel}
+                </time>
+              </span>
+              <span className="chat-bubble-body mt-1.5 block text-sm leading-6 text-text-primary">{item.summary}</span>
+              {item.flags.length > 0 ? (
+                <span className="mt-2 flex flex-wrap gap-2">
+                  {item.flags.map((flag) => (
+                    <span key={flag} className="rounded-full bg-amber-400/15 px-2 py-0.5 text-xs text-amber-200">
+                      {flag}
+                    </span>
+                  ))}
+                </span>
+              ) : null}
             </summary>
-            <p className="chat-bubble-body mt-2 whitespace-pre-wrap text-sm leading-6 text-text-primary">{item.summary}</p>
-            {item.flags.length > 0 ? (
-              <ul className="mt-2 flex flex-wrap gap-2">
-                {item.flags.map((flag) => (
-                  <li key={flag} className="rounded-full bg-amber-400/15 px-2 py-0.5 text-xs text-amber-200">
-                    {flag}
-                  </li>
-                ))}
-              </ul>
+            {item.detail ? (
+              <p className="chat-bubble-body mt-3 whitespace-pre-wrap border-t border-penn-blue pt-3 text-sm leading-6 text-text-primary">
+                {item.detail}
+              </p>
             ) : null}
           </details>
         </li>
@@ -298,7 +313,7 @@ function MessageBubble({
           {delivery?.retryable && onRetry ? (
             <button
               type="button"
-              onClick={() => onRetry(item.id)}
+              onClick={() => onRetry(delivery.retryId ?? item.id)}
               className="rounded-full border border-current px-2 py-px font-semibold hover:bg-white/10"
             >
               Try again
@@ -307,6 +322,23 @@ function MessageBubble({
         </div>
       </div>
     </li>
+  );
+}
+
+function LockIcon() {
+  return (
+    <svg
+      data-testid="lock-icon"
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      className="h-3.5 w-3.5 shrink-0"
+    >
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </svg>
   );
 }
 
