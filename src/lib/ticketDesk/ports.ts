@@ -275,6 +275,12 @@ export interface TicketStore {
     consent: Omit<TextKeywordConsent, "phoneE164" | "occurredAt"> | null;
   }): Promise<boolean>;
   /**
+   * Claim a (non-keyword) text from Kyle's personal phone by its provider
+   * message ID in `inbound_texts`, linked to nothing. Returns false,
+   * writing nothing, when already claimed (a retried webhook).
+   */
+  claimKylePhoneText(claim: InboundTextClaim): Promise<boolean>;
+  /**
    * The number that most recently texted about this Ticket. For reads
    * only: a text to it must be authorized with `authorizeClientText`.
    */
@@ -408,108 +414,13 @@ export interface TicketStore {
 
   /**
    * Log a Relay alert as pending, right before it is texted to Kyle's phone
-   * (admin-only). Returns its ID. Until `finishRelayAlert` records Twilio's
-   * answer, it counts as Kyle's latest alert, so a plain reply can't be
-   * routed by an older one while it may be on his phone.
+   * (admin-only). Returns its ID; `finishRelayAlert` records Twilio's answer.
    */
-  startRelayAlert(alert: Omit<RelayAlert, "providerMessageId" | "pending">): Promise<string>;
-  /**
-   * Record a pending alert's outcome: Twilio's SID (sent, answerable), or
-   * null (not sent: it no longer counts).
-   */
+  startRelayAlert(alert: Omit<RelayAlert, "providerMessageId">): Promise<string>;
+  /** Record a pending alert's outcome: Twilio's SID (sent), or null (not sent). */
   finishRelayAlert(alertId: string, providerMessageId: string | null): Promise<void>;
   /** Forget a pending alert that was never sent (Kyle's phone opted out). */
   discardRelayAlert(alertId: string): Promise<void>;
-  /**
-   * The most recent routable Relay alert sent at or after `since`,
-   * optionally only alerts about one Ticket. Alerts Twilio accepted (a
-   * non-null `providerMessageId`) and pending ones (`pending`: sent or
-   * being sent, but Twilio's answer was never recorded) count; an alert
-   * known not to have gone can't be answered.
-   */
-  findLatestRelayAlert(query: { since: string; ticketId?: string }): Promise<RelayAlert | null>;
-  /**
-   * Whether any Relay alert sent at or after `since` is still pending (its
-   * send was started but Twilio's answer was never recorded), about any
-   * Ticket or Unmatched text. Such an alert may be on Kyle's phone, so a
-   * plain reply can't safely be routed by the latest alert.
-   */
-  hasPendingRelayAlert(query: { since: string }): Promise<boolean>;
-
-  /** A Ticket by its human-facing number (`#12`). */
-  findTicketByNumber(number: number): Promise<DeskTicket | null>;
-  /** Kyle's admin profile, the author of his Relay replies. */
-  findAdminAuthor(): Promise<{ id: string; email: string } | null>;
-  /**
-   * The latest Business-number text that joined this Ticket as a client
-   * message, found through the inbound text's direct link to its message.
-   * Never the Ticket's opener: the text that opened a Text Ticket, or one a
-   * `#new` split moved onto its own Ticket. For `#new` splits.
-   */
-  findLatestJoinedText(
-    ticketId: string,
-  ): Promise<{ messageId: string; body: string; fromNumber: string } | null>;
-  /**
-   * `#new`, in one transaction with the Relay reply's log row (its claim,
-   * outcome `split`): open a Text Ticket from the joined text, move its
-   * message and inbound link onto it (marking the text as that Ticket's
-   * opener), note the split on both Tickets, post Kyle's `reply` there
-   * if he wrote one, and record the new Ticket's follow-up. Returns the new
-   * Ticket (no read after the commit), or null, writing nothing, when the
-   * reply is already logged or the text is no longer a joined text on
-   * that Ticket.
-   */
-  splitText(input: {
-    claim: RelayReplyClaim;
-    messageId: string;
-    fromTicketId: string;
-    title: string;
-    reply: { authorId: string; body: string } | null;
-    at: string;
-  }): Promise<{ ticket: DeskTicket; replyMessageId: string | null } | null>;
-  /**
-   * Post Kyle's Relay reply on a Ticket, in one transaction with its log
-   * row (its claim, outcome `relayed`): his public message (Channel
-   * `text`), the row's `messageId`, and the Ticket's last activity. Returns
-   * null, writing nothing, when the reply is already logged.
-   */
-  postRelayReplyMessage(input: {
-    claim: RelayReplyClaim;
-    ticketId: string;
-    authorId: string;
-    body: string;
-    at: string;
-  }): Promise<string | null>;
-  /**
-   * A Relay reply's log row by its provider message ID, if it was logged:
-   * a retried webhook finds it and resumes a split's follow-up.
-   */
-  findRelayReply(
-    providerMessageId: string,
-  ): Promise<{ outcome: RelayReplyOutcome["outcome"]; ticketId: string | null } | null>;
-  /**
-   * Log a rejected Relay reply (it posted nothing): its claim
-   * and outcome in one write, never a bare claim. Returns false, writing
-   * nothing, when the reply is already logged (a retried webhook).
-   */
-  recordRelayReply(
-    claim: RelayReplyClaim,
-    outcome: RelayReplyOutcome & { outcome: "rejected" },
-  ): Promise<boolean>;
-  /**
-   * Kyle's IGNORE to an "[unknown]" alert, in one transaction keyed by the
-   * reply's provider message ID, which is checked first: `duplicate` when
-   * it is already logged (nothing changes, whatever alert the retry was
-   * routed to). Otherwise its log row is written with the outcome and a
-   * pending Unmatched text is dismissed: `ignored` (now or already
-   * ignored), or rejected as `already_assigned` or `not_found`.
-   */
-  ignoreUnmatchedTextByRelay(input: {
-    claim: RelayReplyClaim;
-    unmatchedTextId: string;
-    at: string;
-  }): Promise<"ignored" | "already_assigned" | "not_found" | "duplicate">;
-
   // Unmatched texts (#172). Admin-only data: never shown to clients.
 
   /**
@@ -551,7 +462,7 @@ export interface TicketStore {
     at: string;
   }): Promise<AssignUnmatchedTextsOutcome>;
 
-  // Follow-up a new Ticket owes after its transaction (`#new`, assignment).
+  // Follow-up a new Ticket owes after its transaction (an assignment).
 
   /**
    * Claim a Ticket's unfinished follow-up: only when nobody holds a live
@@ -559,29 +470,17 @@ export interface TicketStore {
    * done, held by someone else, or the Ticket has none.
    */
   claimTicketFollowUp(ticketId: string): Promise<TicketFollowUp | null>;
-  /** A Ticket message by ID (a split's reply, to deliver on resume). */
-  getMessage(messageId: string): Promise<DeskMessage | null>;
-  /**
-   * Record that a follow-up send (Kyle's reply to the client, or his
-   * confirming alert) is about to go out. Returns false when an attempt is
-   * already recorded or it was delivered, so it is never started twice.
-   */
-  startTicketFollowUpSend(ticketId: string, send: TicketFollowUpSend): Promise<boolean>;
-  /**
-   * Record a started send's outcome: `sent` marks it delivered; `failed`
-   * clears the attempt, so it stays owed for the next resume.
-   */
-  settleTicketFollowUpSend(ticketId: string, send: TicketFollowUpSend, outcome: "sent" | "failed"): Promise<void>;
   /** Close the follow-up: nothing is owed and nothing failed. */
   markTicketFollowUpDone(ticketId: string): Promise<void>;
   /**
    * Save what triage found for a follow-up's Ticket, so a resumed follow-up
-   * still gives Kyle's alert its flags and the Notion task its summary.
+   * still gives the Notion task its summary.
    */
   saveTicketFollowUpTriage(ticketId: string, triage: FollowUpTriage): Promise<void>;
   /**
-   * Ticket IDs of follow-ups that are not done, that nobody holds a live
-   * claim on, and that were made within `withinDays` (the daily sweep).
+   * Ticket IDs of assignment follow-ups that are not done, that nobody
+   * holds a live claim on, and that were made within `withinDays` (the
+   * daily sweep). Rows of the retired `split` kind are never listed.
    */
   listUnfinishedTicketFollowUps(withinDays: number): Promise<string[]>;
 }
@@ -592,8 +491,6 @@ export interface FollowUpTriage {
   flags: string[];
 }
 
-export type TicketFollowUpSend = "reply" | "kyle_alert";
-
 export type NotionTaskCreateClaim =
   | { status: "started" }
   | { status: "attempted"; attemptedAt: string; taskId: string | null; uncertainNoticed: boolean };
@@ -601,18 +498,9 @@ export type NotionTaskCreateClaim =
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
   ticketId: string;
-  kind: "split" | "assignment";
-  /** A split: the Ticket it came from, and Kyle's reply to deliver (if any). */
-  splitFromTicketId: string | null;
-  replyMessageId: string | null;
+  kind: "assignment";
   /** An assignment that newly saved the number: welcome it. */
   welcomePhone: string | null;
-  /** Kyle's reply: an attempt was started (`*_attempted_at`) / it was delivered. */
-  replyAttempted: boolean;
-  replyDelivered: boolean;
-  /** Kyle's confirming alert for a split, likewise. */
-  kyleAlertAttempted: boolean;
-  kyleAlerted: boolean;
   /** Saved once triage ran, for a resume after it. */
   triage: FollowUpTriage | null;
 }
@@ -696,48 +584,6 @@ export interface WatchedNotionTask extends TicketNotionTask {
   ticketRevision: string;
 }
 
-/** A text from Kyle's personal phone to the Business number. */
-export interface RelayReplyClaim {
-  /** Provider message ID (Twilio MessageSid). Admin-only. */
-  providerMessageId: string;
-  body: string;
-  receivedAt: string;
-}
-
-export type RelayReplyRejection =
-  | "no_recent_alert"
-  | "unknown_ticket"
-  | "empty"
-  | "nothing_to_split"
-  | "no_admin_profile"
-  /** The alert was about an Unmatched text: only IGNORE is accepted. */
-  | "unmatched_text"
-  /** IGNORE for an Unmatched text that was already assigned. */
-  | "already_assigned"
-  /**
-   * A plain reply while Kyle's latest alert is pending (its send's outcome
-   * was never recorded): it may answer that alert, so it isn't routed by
-   * an older one. A `#12` reply still works.
-   */
-  | "unconfirmed_alert"
-  /**
-   * The alert was about a Pending text (no Ticket): answer it from the
-   * Inbox, never by a Relay reply.
-   */
-  | "pending_text";
-
-/** The Relay reply log's record of what happened to a reply. */
-export interface RelayReplyOutcome {
-  outcome: "relayed" | "split" | "ignored" | "rejected";
-  reason: RelayReplyRejection | null;
-  /** The Unmatched text it answered, if its alert was "[unknown]". */
-  unmatchedTextId?: string | null;
-  /** The Ticket it was routed to, when routing got that far. */
-  ticketId: string | null;
-  /** Kyle's message posted on the Ticket, if any. */
-  messageId: string | null;
-}
-
 /**
  * One Relay alert: a text to Kyle's personal phone about a Ticket event, or
  * an "[unknown]" alert about an Unmatched text (then `ticketId` is null).
@@ -753,16 +599,8 @@ export interface RelayAlert {
   body: string;
   sentAt: string;
   /**
-   * Set by `findLatestRelayAlert` on an alert whose send was started but
-   * whose outcome was never recorded (a timeout, a lost save): it may be on
-   * Kyle's phone. Routing checks `hasPendingRelayAlert`, so a plain reply
-   * is rejected while any alert in the window is pending, not just this one.
-   */
-  pending?: boolean;
-  /**
    * Provider message ID (Twilio SID); null when nothing was sent (texting
-   * off or the gateway disabled). Such an alert is logged but can't be
-   * answered.
+   * off or the gateway disabled).
    */
   providerMessageId: string | null;
 }
@@ -864,8 +702,9 @@ export interface DeskConfig {
   /** Kyle's notification addresses (CONTACT_EMAIL / CRM_ADMIN_EMAILS). */
   adminEmails: string[];
   /**
-   * Kyle's personal phone (E.164), where Relay alerts go and Relay replies
-   * come from. Null turns Relay alerts off.
+   * Kyle's personal phone (E.164), where Relay alerts go. His texts to the
+   * Business number get one auto-answer, never relayed. Null turns Relay
+   * alerts off.
    */
   kylePersonalPhone: string | null;
   /** The site's absolute URL (`NEXT_PUBLIC_SITE_URL`), for admin links in alerts. */

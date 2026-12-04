@@ -25,8 +25,6 @@ import type {
   NotionTasks,
   NotionTaskStatus,
   RelayAlert,
-  RelayReplyClaim,
-  RelayReplyOutcome,
   SmsGateway,
   TicketFollowUp,
   TicketNotionTask,
@@ -67,14 +65,10 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly contactPhones: FakeContactPhone[];
   /** The Relay alert log: every alert texted to Kyle's phone. */
   readonly relayAlerts: RelayAlert[];
-  /** The Relay reply log: every text from Kyle's phone and what became of it. */
-  readonly relayReplies: Array<RelayReplyClaim & Partial<RelayReplyOutcome>>;
-  /** Kyle's admin profile, the author of his Relay replies; null to remove it. */
-  adminAuthor: { id: string; email: string } | null;
   /**
    * Claimed inbound texts, with the Ticket and client message each was
-   * linked to, whether it opened that Ticket (never split), and the
-   * conversation message it became.
+   * linked to, whether it opened that Ticket, and the conversation message
+   * it became. A text from Kyle's phone is claimed and linked to nothing.
    */
   readonly inboundTexts: Array<
     InboundTextClaim & {
@@ -89,14 +83,14 @@ export interface InMemoryTicketStore extends TicketStore {
   /** One client's text conversation, oldest first. */
   conversationFor(organizationId: string): ConversationMessage[];
   /**
-   * Make the next text intake (opening a Ticket, a keyword, an Unmatched
-   * text, or a Relay reply's log row) fail after its claim is written, as
+   * Make the next text intake (a client text, a keyword, an Unmatched
+   * text, or a text from Kyle's phone) fail after its claim is written, as
    * an interrupted transaction would: the whole write rolls back and the
    * call throws.
    */
   interruptNextIntake: boolean;
   /**
-   * Make the next `#new` split or Unmatched assignment commit and then
+   * Make the next Unmatched assignment commit and then
    * throw, as when the database committed but its response was lost.
    */
   loseNextCommitResponse: boolean;
@@ -149,18 +143,11 @@ export interface InMemoryTicketStore extends TicketStore {
   messagesFor(ticketId: string): DeskMessage[];
 }
 
-/** A follow-up send's attempt and delivery flags (`*_attempted_at`, `*_delivered_at`). */
-const followUpSendKeys = {
-  reply: ["replyAttempted", "replyDelivered"],
-  kyle_alert: ["kyleAlertAttempted", "kyleAlerted"],
-} as const;
-
 export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
   const contactPhones: FakeContactPhone[] = [];
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
   const relayAlerts: RelayAlert[] = [];
-  const relayReplies: InMemoryTicketStore["relayReplies"] = [];
   const smsConsents: TextKeywordConsent[] = [];
   const welcomeTexts = new Map<string, string>();
   const tickets = new Map<string, DeskTicket>();
@@ -293,7 +280,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     return latest ? !latest.consent : false;
   }
 
-  /** A split or assignment committed: the caller loses the response. */
+  /** An assignment committed: the caller loses the response. */
   function maybeLoseResponse() {
     if (store.loseNextCommitResponse) {
       store.loseNextCommitResponse = false;
@@ -349,27 +336,6 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     return true;
   }
 
-  /**
-   * Log a Relay reply inside a fake transaction: false when its provider
-   * message ID is already logged; with `interruptNextIntake`, nothing is
-   * written and the call throws. Returns the new log row.
-   */
-  function claimRelayInTransaction(
-    claim: RelayReplyClaim,
-    outcome: Partial<RelayReplyOutcome>,
-  ): InMemoryTicketStore["relayReplies"][number] | null {
-    if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-      return null;
-    }
-    if (store.interruptNextIntake) {
-      store.interruptNextIntake = false;
-      throw new Error("Relay reply interrupted");
-    }
-    const row = { ...claim, ...outcome };
-    relayReplies.push(row);
-    return row;
-  }
-
   function organizationName(organizationId: string) {
     return organizations.get(organizationId)?.name ?? "Unknown organization";
   }
@@ -401,8 +367,6 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     contactPhones,
     inboundTexts,
     relayAlerts,
-    relayReplies,
-    adminAuthor: { id: "admin-1", email: testAdminEmail },
     smsConsents,
     welcomeTexts,
     tickets,
@@ -641,6 +605,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return true;
     },
 
+    async claimKylePhoneText(claim) {
+      // One insert into inbound_texts, linked to nothing.
+      return claimInTransaction(claim);
+    },
+
     async findTextNumberForTicket(ticketId) {
       return latestTextNumber(ticketId);
     },
@@ -697,12 +666,6 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
     },
 
-    async findRelayReply(providerMessageId) {
-      const row = relayReplies.find((entry) => entry.providerMessageId === providerMessageId);
-      if (!row) return null;
-      return { outcome: row.outcome ?? "rejected", ticketId: row.ticketId ?? null };
-    },
-
     async claimTicketFollowUp(ticketId) {
       const entry = followUps.get(ticketId);
       if (!entry || entry.done || entry.claimed) return null;
@@ -725,31 +688,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return [...followUps.values()].filter((entry) => !entry.done && !entry.claimed).map((entry) => entry.ticketId);
     },
 
-    async startTicketFollowUpSend(ticketId, send) {
-      const entry = followUps.get(ticketId);
-      if (!entry) return false;
-      const [attempted, delivered] = followUpSendKeys[send];
-      if (entry[attempted] || entry[delivered]) return false;
-      entry[attempted] = true;
-      return true;
-    },
-
-    async settleTicketFollowUpSend(ticketId, send, outcome) {
-      const entry = followUps.get(ticketId);
-      const [attempted, delivered] = followUpSendKeys[send];
-      if (!entry || entry[delivered]) return;
-      if (outcome === "sent") entry[delivered] = true;
-      else entry[attempted] = false;
-    },
-
     async markTicketFollowUpDone(ticketId) {
       const entry = followUps.get(ticketId);
       if (entry) entry.done = true;
-    },
-
-    async getMessage(messageId) {
-      const message = messages.find((entry) => entry.id === messageId);
-      return message ? { ...message } : null;
     },
 
     expireFollowUpClaims() {
@@ -917,170 +858,6 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       relayAlerts.splice(relayAlerts.indexOf(row), 1);
     },
 
-    async findLatestRelayAlert({ since, ticketId }) {
-      // Latest sent wins; among equal times, the one recorded last.
-      let latest: RelayAlert | null = null;
-      for (const alert of relayAlerts) {
-        // Only alerts Twilio accepted, or still pending, can be answered.
-        if (alert.providerMessageId === null && !pendingAlerts.has(alert)) continue;
-        if (alert.sentAt < since) continue;
-        if (ticketId !== undefined && alert.ticketId !== ticketId) continue;
-        if (!latest || alert.sentAt >= latest.sentAt) latest = alert;
-      }
-      if (!latest) return null;
-      return pendingAlerts.has(latest) ? { ...latest, pending: true } : { ...latest };
-    },
-
-    async hasPendingRelayAlert({ since }) {
-      return [...pendingAlerts].some((alert) => alert.sentAt >= since);
-    },
-
-    async findTicketByNumber(number) {
-      const ticket = [...tickets.values()].find((entry) => entry.number === number);
-      return ticket ? { ...ticket } : null;
-    },
-
-    async findAdminAuthor() {
-      return this.adminAuthor ? { ...this.adminAuthor } : null;
-    },
-
-    async findLatestJoinedText(ticketId) {
-      // Through the inbound text's direct link to its message.
-      let latest: (typeof inboundTexts)[number] | null = null;
-      for (const text of inboundTexts) {
-        // A Ticket's opener (including a split-off text) is never split.
-        if (text.ticketId !== ticketId || !text.messageId || text.opensTicket) continue;
-        if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
-      }
-      const message = latest && messages.find((entry) => entry.id === latest.messageId);
-      if (!latest || !message) return null;
-      return { messageId: message.id, body: message.body, fromNumber: latest.fromNumber };
-    },
-
-    async splitText({ claim, messageId, fromTicketId, title, reply, at }) {
-      // One transaction, like desk_split_text: all or nothing.
-      const from = tickets.get(fromTicketId);
-      const inbound = inboundTexts.find(
-        (entry) => entry.messageId === messageId && entry.ticketId === fromTicketId && !entry.opensTicket,
-      );
-      const message = messages.find((entry) => entry.id === messageId && entry.ticketId === fromTicketId);
-      if (!from || !inbound || !message) return null;
-      const row = claimRelayInTransaction(claim, { outcome: "split", reason: null });
-      if (!row) return null;
-
-      const ticket = insertTicket({
-        organizationId: from.organizationId,
-        createdBy: null,
-        type: "request",
-        channel: "text",
-        priority: "normal",
-        category: null,
-        title,
-        description: message.body,
-        createdAt: at,
-      });
-      message.ticketId = ticket.id;
-      // It now opens the new Ticket, so no later `#new` moves it again.
-      Object.assign(inbound, { ticketId: ticket.id, opensTicket: true });
-      const note = (ticketId: string, body: string) =>
-        insertMessage({
-          ticketId,
-          organizationId: from.organizationId,
-          authorId: null,
-          visibility: "internal",
-          channel: "text",
-          body,
-          isSystem: true,
-          createdAt: at,
-        });
-      note(from.id, `Split into #${ticket.number}.`);
-      note(ticket.id, `Split from #${from.number}.`);
-      const replyMessage = reply
-        ? insertMessage({
-            ticketId: ticket.id,
-            organizationId: from.organizationId,
-            authorId: reply.authorId,
-            visibility: "public",
-            channel: "text",
-            body: reply.body,
-            isSystem: false,
-            createdAt: at,
-          })
-        : null;
-      Object.assign(row, { ticketId: ticket.id, messageId: replyMessage?.id ?? null });
-      followUps.set(ticket.id, {
-        ticketId: ticket.id,
-        kind: "split",
-        splitFromTicketId: from.id,
-        replyMessageId: replyMessage?.id ?? null,
-        welcomePhone: null,
-        claimed: false,
-        replyAttempted: false,
-        replyDelivered: false,
-        kyleAlertAttempted: false,
-        kyleAlerted: false,
-        done: false,
-        triage: null,
-      });
-      maybeLoseResponse();
-      return { ticket: { ...tickets.get(ticket.id)! }, replyMessageId: replyMessage?.id ?? null };
-    },
-
-    async postRelayReplyMessage({ claim, ticketId, authorId, body, at }) {
-      // One transaction, like desk_post_relay_reply.
-      const ticket = tickets.get(ticketId);
-      if (!ticket) throw new Error(`No ticket ${ticketId}`);
-      const row = claimRelayInTransaction(claim, { outcome: "relayed", reason: null, ticketId });
-      if (!row) return null;
-      const message = insertMessage({
-        ticketId,
-        organizationId: ticket.organizationId,
-        authorId,
-        visibility: "public",
-        channel: "text",
-        body,
-        isSystem: false,
-        createdAt: at,
-      });
-      row.messageId = message.id;
-      patchTicket(ticketId, { lastActivityAt: at });
-      return message.id;
-    },
-
-    async recordRelayReply(claim, outcome) {
-      return claimRelayInTransaction(claim, outcome) !== null;
-    },
-
-    async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {
-      // One transaction, like desk_ignore_unmatched_text_by_relay: the
-      // MessageSid is checked before anything is dismissed.
-      if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return "duplicate";
-      }
-      const entry = unmatchedTexts.find((text) => text.id === unmatchedTextId);
-      const result = !entry ? "not_found" : entry.outcome === "assigned" ? "already_assigned" : "ignored";
-      const before = entry ? { ...entry } : null;
-      if (entry?.outcome === "pending") {
-        Object.assign(entry, { outcome: "ignored", resolvedAt: at });
-      }
-      try {
-        // With `interruptNextIntake`, this fails after the dismissal: the
-        // whole transaction rolls back.
-        claimRelayInTransaction(claim, {
-          outcome: result === "ignored" ? "ignored" : "rejected",
-          reason:
-            result === "not_found" ? "unmatched_text" : result === "already_assigned" ? "already_assigned" : null,
-          ticketId: null,
-          messageId: null,
-          unmatchedTextId: entry ? unmatchedTextId : null,
-        });
-      } catch (error) {
-        if (entry && before) Object.assign(entry, before);
-        throw error;
-      }
-      return result;
-    },
-
     async recordUnmatchedText(input) {
       // One transaction, like desk_record_unmatched_text.
       const { providerMessageId, fromNumber, receivedAt } = input;
@@ -1176,14 +953,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       followUps.set(ticket.id, {
         ticketId: ticket.id,
         kind: "assignment",
-        splitFromTicketId: null,
-        replyMessageId: null,
         welcomePhone: owner ? null : clicked.fromNumber,
         claimed: false,
-        replyAttempted: false,
-        replyDelivered: false,
-        kyleAlertAttempted: false,
-        kyleAlerted: false,
         done: false,
         triage: null,
       });
@@ -1403,7 +1174,7 @@ export function fixedClock(iso = "2026-12-02T15:00:00.000Z"): FixedClock {
 export const testAdminEmail = "kyle@kygrsolutions.com";
 /** The site's URL in tests: alert links start with it. */
 export const testSiteUrl = "https://kygrsolutions.test";
-/** Kyle's personal phone in tests: Relay alerts go here, Relay replies come from here. */
+/** Kyle's personal phone in tests: Relay alerts go here; his texts get one auto-answer. */
 export const testKylePhone = "+14785550199";
 
 /** A desk wired to fresh fakes, plus the fakes for seeding and assertions. */

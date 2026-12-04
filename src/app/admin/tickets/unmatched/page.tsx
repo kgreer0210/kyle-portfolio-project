@@ -42,7 +42,7 @@ export default async function UnmatchedTextsPage() {
         <h2 className="mt-3 text-3xl font-semibold text-white">Unmatched texts</h2>
         <p className="mt-2 text-sm leading-6 text-text-secondary">
           Texts from numbers not saved to any client. Assign one to save the number and open a
-          ticket, or ignore it. You can also reply IGNORE to its alert.
+          ticket, or ignore it.
         </p>
       </div>
 

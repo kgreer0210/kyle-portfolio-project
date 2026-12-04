@@ -20,7 +20,7 @@ export interface TwilioConfig {
   messagingServiceSid: string | null;
   /** The Business number, E.164. */
   businessNumber: string | null;
-  /** Kyle's personal phone, E.164. Its texts are Relay replies, never client texts. */
+  /** Kyle's personal phone, E.164. Its texts are never client texts or relayed (one auto-answer). */
   kylePersonalPhone: string | null;
   /** `disabled` (the default) logs texts instead of sending them, until A2P approval. */
   smsMode: SmsGatewayMode;

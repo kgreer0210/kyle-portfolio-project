@@ -34,10 +34,9 @@ function sign(rawBody: string, authToken = config.authToken) {
 
 function deps(result: ClientTextResult = { status: "duplicate" }) {
   const receiveClientText = vi.fn(async () => result);
-  const runAfter = vi.fn();
-  const receiveRelayReply = vi.fn(async () => ({ status: "duplicate" as const }));
-  const value: InboundSmsDeps = { config, url, receiveClientText, receiveRelayReply, runAfter };
-  return { value, receiveClientText, runAfter };
+  const receiveKylePhoneText = vi.fn(async () => ({ status: "duplicate" as const }));
+  const value: InboundSmsDeps = { config, url, receiveClientText, receiveKylePhoneText };
+  return { value, receiveClientText };
 }
 
 describe("handleInboundSms", () => {
@@ -73,8 +72,8 @@ describe("handleInboundSms", () => {
     expect(receiveClientText).not.toHaveBeenCalled();
   });
 
-  it("hands a signed client text to the desk, with nothing left to run later", async () => {
-    const { value, receiveClientText, runAfter } = deps({
+  it("hands a signed client text to the desk", async () => {
+    const { value, receiveClientText } = deps({
       status: "pending",
       organizationId: "org-1",
       conversationMessageId: "cm-1",
@@ -91,10 +90,9 @@ describe("handleInboundSms", () => {
       providerMessageId: "SM123",
       mediaCount: 2,
     });
-    expect(runAfter).not.toHaveBeenCalled();
   });
 
-  it("hands texts from Kyle's personal number to the desk as Relay replies, never client texts", async () => {
+  it("auto-answers a text from Kyle's personal number once, never as a client text", async () => {
     const world = createTestDesk({ kylePersonalPhone: config.kylePersonalPhone });
     world.store.addOrganization({ id: "org-1", name: "Acme", memberEmails: ["jane@acme.com"] });
     // Even if Kyle's number were saved as a client contact, it never opens a Ticket.
@@ -103,23 +101,23 @@ describe("handleInboundSms", () => {
       contactName: "Kyle",
       phoneE164: config.kylePersonalPhone!,
     });
-    const runAfter = vi.fn();
     const value: InboundSmsDeps = {
       config,
       url,
       receiveClientText: (input) => world.desk.receiveClientText(input),
-      receiveRelayReply: (input) => world.desk.receiveRelayReply(input),
-      runAfter,
+      receiveKylePhoneText: (input) => world.desk.receiveKylePhoneText(input),
     };
     const rawBody = form({ From: "(478) 555-0199", Body: "Sounds good", MessageSid: "SMkyle" });
 
     const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
+    const replay = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
 
-    // No alert in the last 7 days, so the reply is rejected and logged.
-    expect(result).toEqual({ status: 200, outcome: "relay_rejected" });
+    expect(result).toEqual({ status: 200, outcome: "kyle_auto_answered" });
+    expect(replay).toEqual({ status: 200, outcome: "kyle_duplicate" });
     expect(world.store.tickets.size).toBe(0);
-    expect(world.store.relayReplies).toEqual([
-      expect.objectContaining({ providerMessageId: "SMkyle", body: "Sounds good", outcome: "rejected" }),
+    expect(world.store.conversationMessages).toEqual([]);
+    expect(world.sms.sent).toEqual([
+      { to: config.kylePersonalPhone, body: expect.stringContaining("/admin/inbox") },
     ]);
   });
 
@@ -129,8 +127,7 @@ describe("handleInboundSms", () => {
       config,
       url,
       receiveClientText: (input) => world.desk.receiveClientText(input),
-      receiveRelayReply: (input) => world.desk.receiveRelayReply(input),
-      runAfter: vi.fn(),
+      receiveKylePhoneText: (input) => world.desk.receiveKylePhoneText(input),
     };
     const rawBody = form({ From: "(478) 555-0999", Body: "Do you build websites?" });
 
@@ -142,37 +139,6 @@ describe("handleInboundSms", () => {
       expect.objectContaining({ fromNumber: "+14785550999", body: "Do you build websites?", outcome: "pending" }),
     ]);
     expect(world.sms.sent.map((message) => message.to)).toEqual([config.kylePersonalPhone]);
-  });
-
-  it("runs a split's follow-up after the response", async () => {
-    const followUp = vi.fn(async () => {});
-    const { value, receiveClientText, runAfter } = deps();
-    value.receiveRelayReply = vi.fn(async () => ({
-      status: "split" as const,
-      ticket: {} as never,
-      from: {} as never,
-      messageId: null,
-      followUp,
-    }));
-    const rawBody = form({ From: "+14785550199", Body: "#new" });
-
-    const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
-
-    expect(result).toEqual({ status: 200, outcome: "relay_split" });
-    expect(runAfter).toHaveBeenCalledWith(followUp);
-    expect(receiveClientText).not.toHaveBeenCalled();
-  });
-
-  it("runs a retried `#new`'s resumed follow-up after the response", async () => {
-    const followUp = vi.fn(async () => {});
-    const { value, runAfter } = deps();
-    value.receiveRelayReply = vi.fn(async () => ({ status: "duplicate" as const, followUp }));
-    const rawBody = form({ From: "+14785550199", Body: "#new" });
-
-    const result = await handleInboundSms({ rawBody, signature: sign(rawBody) }, value);
-
-    expect(result).toEqual({ status: 200, outcome: "relay_duplicate" });
-    expect(runAfter).toHaveBeenCalledWith(followUp);
   });
 
   it("answers 200 to a signed request with no sender or message ID, doing nothing", async () => {
