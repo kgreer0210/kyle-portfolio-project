@@ -536,6 +536,8 @@ describe("Supabase ticket store: held-text answers", () => {
     heldConversationId: heldConversationRow.id,
     organizationId: ticketRow.organization_id,
     providerMessageId: "SMkylesynthetic1",
+    replyText: "#H7 Yes",
+    body: "Yes",
     at: claim.receivedAt,
   };
 
@@ -553,8 +555,81 @@ describe("Supabase ticket store: held-text answers", () => {
       p_organization_id: ticketRow.organization_id,
       p_provider_message_id: "SMkylesynthetic1",
       p_at: claim.receivedAt,
+      p_reply_text: "#H7 Yes",
+      p_body: "Yes",
     });
     expect(from).not.toHaveBeenCalled();
+  });
+
+  it("maps a send naming another conversation, and a reply already logged", async () => {
+    const other = storeWith({
+      data: [{ out_status: "other_conversation", out_held_conversation_id: "h-2" }],
+      error: null,
+    });
+    expect(await other.store.authorizeHeldAnswer(input)).toEqual({
+      status: "other_conversation",
+      heldConversationId: "h-2",
+    });
+    const logged = storeWith({ data: [{ out_status: "duplicate" }], error: null });
+    expect(await logged.store.authorizeHeldAnswer(input)).toEqual({ status: "duplicate" });
+  });
+
+  it("releases an unconfirmed answer send in one RPC", async () => {
+    const { store, rpc } = storeWith({ data: true, error: null });
+    await store.releaseHeldAnswer("o-1");
+    expect(rpc).toHaveBeenCalledWith("desk_release_held_answer", { p_outbound_id: "o-1" });
+  });
+
+  it("lists and settles stale answer sends for the daily backstop", async () => {
+    const listed = storeWith({ data: [{ out_outbound_id: "o-1" }, { out_outbound_id: "o-2" }], error: null });
+    expect(await listed.store.listStaleHeldAnswers(claim.receivedAt)).toEqual(["o-1", "o-2"]);
+    expect(listed.rpc).toHaveBeenCalledWith("desk_list_stale_held_answers", { p_before: claim.receivedAt });
+
+    const settled = storeWith({
+      data: [{ out_status: "uncertain", out_held_conversation_id: "h-1", out_state: "answered" }],
+      error: null,
+    });
+    const settleInput = { outboundId: "o-1", before: claim.receivedAt, authorId: "admin-1", at: claim.receivedAt };
+    expect(await settled.store.settleStaleHeldAnswer(settleInput)).toEqual({
+      status: "uncertain",
+      heldConversationId: "h-1",
+      state: "answered",
+    });
+    expect(settled.rpc).toHaveBeenCalledWith("desk_settle_stale_held_answer", {
+      p_outbound_id: "o-1",
+      p_before: claim.receivedAt,
+      p_author_id: "admin-1",
+      p_at: claim.receivedAt,
+    });
+    const skipped = storeWith({ data: [{ out_status: "skipped" }], error: null });
+    expect(await skipped.store.settleStaleHeldAnswer(settleInput)).toEqual({ status: "skipped" });
+    const weird = storeWith({ data: [{ out_status: "uncertain", out_held_conversation_id: null }], error: null });
+    await expect(weird.store.settleStaleHeldAnswer(settleInput)).rejects.toThrow();
+  });
+
+  it("logs a rejected reply through the fenced RPC; false when another path has it", async () => {
+    const outcome = {
+      outcome: "rejected" as const,
+      reason: "unconfirmed_alert" as const,
+      ticketId: null,
+      messageId: null,
+      heldConversationId: heldConversationRow.id,
+    };
+    const replyClaim = { providerMessageId: "SMkylesynthetic1", body: "Yes", receivedAt: claim.receivedAt };
+    const written = storeWith({ data: true, error: null });
+    expect(await written.store.recordRelayReply(replyClaim, outcome)).toBe(true);
+    expect(written.rpc).toHaveBeenCalledWith("desk_record_relay_reply", {
+      p_provider_message_id: "SMkylesynthetic1",
+      p_body: "Yes",
+      p_received_at: claim.receivedAt,
+      p_outcome: "rejected",
+      p_reason: "unconfirmed_alert",
+      p_ticket_id: null,
+      p_message_id: null,
+      p_unmatched_text_id: null,
+      p_held_conversation_id: heldConversationRow.id,
+    });
+    expect(await storeWith({ data: false, error: null }).store.recordRelayReply(replyClaim, outcome)).toBe(false);
   });
 
   it("maps a retry to the earlier send and its outcome", async () => {
@@ -654,6 +729,7 @@ describe("Supabase ticket store: held-text answers", () => {
       heldConversationId: heldConversationRow.id,
       body: "Yes",
       outboundId: "o-1",
+      authorId: "admin-1",
       at: claim.receivedAt,
     };
     const recorded = storeWith({ data: "answered", error: null });
@@ -665,6 +741,7 @@ describe("Supabase ticket store: held-text answers", () => {
       p_held_conversation_id: heldConversationRow.id,
       p_body: "Yes",
       p_outbound_id: "o-1",
+      p_author_id: "admin-1",
       p_at: claim.receivedAt,
     });
     expect(await storeWith({ data: "held", error: null }).store.answerHeldConversation(answer)).toBe("held");

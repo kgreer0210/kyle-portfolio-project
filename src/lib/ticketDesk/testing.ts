@@ -125,6 +125,9 @@ export interface InMemoryTicketStore extends TicketStore {
     sendingAt: string | null;
     /** For an answer: the newest held text when it was authorized. */
     latestHeldTextId: string | null;
+    /** For an answer: Kyle's whole Relay reply and the answer in it (the backstop's). */
+    replyText?: string | null;
+    answerBody?: string | null;
   }>;
   /** Kyle's SMS answers to held conversations (admin-only), oldest first. */
   readonly heldAnswers: HeldAnswer[];
@@ -363,7 +366,8 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
     claim: RelayReplyClaim,
     outcome: Partial<RelayReplyOutcome>,
   ): InMemoryTicketStore["relayReplies"][number] | null {
-    if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
+    // Only the answer's own write may log a reply whose answer send is live.
+    if (outcome.outcome === "answered" ? replyLogged(claim.providerMessageId) : replyClaimed(claim.providerMessageId)) {
       return null;
     }
     if (store.interruptNextIntake) {
@@ -373,6 +377,36 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
     const row = { ...claim, ...outcome };
     relayReplies.push(row);
     return row;
+  }
+
+  function replyLogged(providerMessageId: string): boolean {
+    return relayReplies.some((entry) => entry.providerMessageId === providerMessageId);
+  }
+
+  /**
+   * Like the database's per-MessageSid fence: the reply is logged, or an
+   * answer send for it is live or went out (`authorized`, `sending`,
+   * `sent`), so no other path may write it.
+   */
+  function replyClaimed(providerMessageId: string): boolean {
+    return (
+      replyLogged(providerMessageId) ||
+      outboundTexts.some(
+        (text) =>
+          text.kind === "answer" &&
+          text.relayProviderMessageId === providerMessageId &&
+          (text.outcome === "authorized" || text.outcome === "sending" || text.outcome === "sent"),
+      )
+    );
+  }
+
+  function staleHeldAnswer(text: InMemoryTicketStore["outboundTexts"][number], before: string): boolean {
+    return (
+      text.kind === "answer" &&
+      (text.outcome === "authorized" || text.outcome === "sending") &&
+      (text.sendingAt ?? text.authorizedAt) < before &&
+      !replyLogged(text.relayProviderMessageId ?? "")
+    );
   }
 
   function organizationName(organizationId: string) {
@@ -662,9 +696,7 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
       // One transaction, like desk_approve_held_conversation: all or nothing.
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
       if (!conversation) return { status: "not_found" as const };
-      if (claim && relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return { status: "duplicate" as const };
-      }
+      if (claim && replyClaimed(claim.providerMessageId)) return { status: "duplicate" as const };
       if (conversation.state === "answered" || conversation.state === "ignored") {
         return { status: conversation.state };
       }
@@ -863,13 +895,18 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
       if (entry) Object.assign(entry, { providerMessageId, outcome: providerMessageId ? "sent" : "not_sent" });
     },
 
-    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId, at }) {
-      // One transaction under the number's lock, like
+    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId, replyText, body, at }) {
+      // One transaction under the reply's and the number's locks, like
       // desk_authorize_held_answer.
+      if (replyLogged(providerMessageId)) return { status: "duplicate" };
       const earlier = outboundTexts.find((text) => text.relayProviderMessageId === providerMessageId);
       if (earlier) {
         // This reply's send is about one conversation only.
-        if (earlier.heldConversationId !== heldConversationId) return { status: "wrong_client" };
+        if (earlier.heldConversationId !== heldConversationId) {
+          return earlier.heldConversationId
+            ? { status: "other_conversation", heldConversationId: earlier.heldConversationId }
+            : { status: "wrong_client" };
+        }
         return {
           status: "resumed",
           outboundId: earlier.id,
@@ -881,11 +918,8 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
       if (!conversation || conversation.organizationId !== organizationId) return { status: "wrong_client" };
       if (conversation.state !== "held" && conversation.state !== "answered") return { status: "settled" };
-      let latest: HeldText | null = null;
-      for (const text of heldTexts) {
-        if (text.heldConversationId !== heldConversationId) continue;
-        if (!latest || text.receivedAt >= latest.receivedAt) latest = text;
-      }
+      // The newest by insertion order (held_texts.seq), never by received_at.
+      const latest = heldTexts.filter((text) => text.heldConversationId === heldConversationId).at(-1) ?? null;
       if (!latest) return { status: "no_number" };
       const to = latest.fromNumber;
       const phone = contactPhones.find((entry) => entry.phoneE164 === to);
@@ -906,11 +940,57 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
         authorizedAt: at,
         sendingAt: null,
         latestHeldTextId: latest.id,
+        replyText,
+        answerBody: body,
       });
       return { status: "authorized", to, outboundId };
     },
 
-    async answerHeldConversation({ claim, heldConversationId, body, outboundId, at }) {
+    async listStaleHeldAnswers(before) {
+      return outboundTexts
+        .filter((text) => staleHeldAnswer(text, before))
+        .map((text) => text.id);
+    },
+
+    async settleStaleHeldAnswer({ outboundId, before, authorId, at }) {
+      // One transaction under the reply's lock, like desk_settle_stale_held_answer.
+      const entry = outboundTexts.find((text) => text.id === outboundId);
+      if (!entry || !staleHeldAnswer(entry, before) || !entry.heldConversationId) return { status: "skipped" };
+      const heldConversationId = entry.heldConversationId;
+      const claim = {
+        providerMessageId: entry.relayProviderMessageId!,
+        body: entry.replyText ?? entry.answerBody ?? "",
+        receivedAt: entry.authorizedAt,
+      };
+      if (entry.outcome === "authorized") {
+        entry.outcome = "revoked";
+        claimRelayInTransaction(claim, {
+          outcome: "rejected",
+          reason: "held_not_sendable",
+          ticketId: null,
+          messageId: null,
+          heldConversationId,
+        });
+        const state = heldConversations.find((held) => held.id === heldConversationId)!.state;
+        return { status: "not_sent", heldConversationId, state };
+      }
+      const state = await store.answerHeldConversation({
+        claim,
+        heldConversationId,
+        body: entry.answerBody ?? "",
+        outboundId,
+        authorId,
+        at,
+      });
+      return { status: "uncertain", heldConversationId, state: state! };
+    },
+
+    async releaseHeldAnswer(outboundId) {
+      const index = outboundTexts.findIndex((text) => text.id === outboundId && text.outcome === "authorized");
+      if (index >= 0) outboundTexts.splice(index, 1);
+    },
+
+    async answerHeldConversation({ claim, heldConversationId, body, outboundId, authorId, at }) {
       // One transaction under the client's intake lock, like
       // desk_answer_held_conversation.
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
@@ -927,11 +1007,29 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
       heldAnswers.push({ id: `held-answer-${heldAnswerSeq}`, heldConversationId, body, answeredAt: at });
       // A client text that arrived after the answer was authorized keeps it
       // held: Kyle still decides.
+      // Newer by insertion order (held_texts.seq), never by received_at.
       const seenId = outboundTexts.find((text) => text.id === outboundId)?.latestHeldTextId ?? null;
-      const texts = heldTextsOf(heldConversationId);
-      const seenIndex = texts.findIndex((text) => text.id === seenId);
-      const newer = seenIndex >= 0 && seenIndex < texts.length - 1;
+      const seenIndex = heldTexts.findIndex((text) => text.id === seenId);
+      const newer =
+        seenIndex >= 0 &&
+        heldTexts.some((text, index) => index > seenIndex && text.heldConversationId === heldConversationId);
       if (conversation.state === "held" && !newer) conversation.state = "answered";
+      // Approved while the answer was in flight: it is on the Ticket too.
+      const ticket = conversation.state === "approved" ? tickets.get(conversation.ticketId ?? "") : undefined;
+      if (ticket && authorId) {
+        const message = insertMessage({
+          ticketId: ticket.id,
+          organizationId: ticket.organizationId,
+          authorId,
+          visibility: "public",
+          channel: "text",
+          body,
+          isSystem: false,
+          createdAt: at,
+        });
+        Object.assign(row, { ticketId: ticket.id, messageId: message.id });
+        patchTicket(ticket.id, { lastActivityAt: at });
+      }
       return conversation.state;
     },
 
@@ -943,9 +1041,7 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
     async ignoreHeldConversation({ heldConversationId, claim, settledBy }) {
       // One transaction, like desk_ignore_held_conversation: the MessageSid
       // is checked before anything changes.
-      if (claim && relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return "duplicate";
-      }
+      if (claim && replyClaimed(claim.providerMessageId)) return "duplicate";
       const conversation = heldConversations.find((entry) => entry.id === heldConversationId);
       const result = !conversation
         ? "not_found"
@@ -1337,9 +1433,7 @@ export function createInMemoryTicketStore(clock: Clock = fixedClock()): InMemory
     async ignoreUnmatchedTextByRelay({ claim, unmatchedTextId, at }) {
       // One transaction, like desk_ignore_unmatched_text_by_relay: the
       // MessageSid is checked before anything is dismissed.
-      if (relayReplies.some((entry) => entry.providerMessageId === claim.providerMessageId)) {
-        return "duplicate";
-      }
+      if (replyClaimed(claim.providerMessageId)) return "duplicate";
       const entry = unmatchedTexts.find((text) => text.id === unmatchedTextId);
       const result = !entry ? "not_found" : entry.outcome === "assigned" ? "already_assigned" : "ignored";
       const before = entry ? { ...entry } : null;

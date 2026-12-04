@@ -104,6 +104,10 @@ const OUTBOUND_OUTCOMES: readonly OutboundClientTextOutcome[] = [
   "not_sent",
 ];
 
+function isHeldConversationState(value: string | null): value is HeldConversationState {
+  return value === "held" || value === "approved" || value === "answered" || value === "ignored";
+}
+
 function isOutboundOutcome(value: string | null): value is OutboundClientTextOutcome {
   return OUTBOUND_OUTCOMES.includes(value as OutboundClientTextOutcome);
 }
@@ -514,12 +518,14 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("record client text result", error);
     },
 
-    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId, at }) {
+    async authorizeHeldAnswer({ heldConversationId, organizationId, providerMessageId, replyText, body, at }) {
       const { data, error } = await supabase.rpc("desk_authorize_held_answer", {
         p_held_conversation_id: heldConversationId,
         p_organization_id: organizationId,
         p_provider_message_id: providerMessageId,
         p_at: at,
+        p_reply_text: replyText,
+        p_body: body,
       });
       if (error) throw safeOperationError("authorize held answer", error);
       const row = (
@@ -530,6 +536,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           out_outcome: string | null;
           out_authorized_at: string | null;
           out_sending_at: string | null;
+          out_held_conversation_id?: string | null;
         }>
       )[0];
       switch (row?.out_status) {
@@ -545,6 +552,10 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
             authorizedAt: row.out_authorized_at,
             sendingAt: row.out_sending_at ?? null,
           };
+        case "other_conversation":
+          if (!row.out_held_conversation_id) break;
+          return { status: "other_conversation", heldConversationId: row.out_held_conversation_id };
+        case "duplicate":
         case "settled":
         case "wrong_client":
         case "no_number":
@@ -556,7 +567,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw new SafeOperationError("authorize held answer");
     },
 
-    async answerHeldConversation({ claim, heldConversationId, body, outboundId, at }) {
+    async answerHeldConversation({ claim, heldConversationId, body, outboundId, authorId, at }) {
       const { data, error } = await supabase.rpc("desk_answer_held_conversation", {
         p_provider_message_id: claim.providerMessageId,
         p_reply_text: claim.body,
@@ -564,6 +575,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_held_conversation_id: heldConversationId,
         p_body: body,
         p_outbound_id: outboundId,
+        p_author_id: authorId,
         p_at: at,
       });
       if (error) throw safeOperationError("answer held conversation", error);
@@ -578,6 +590,47 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         default:
           throw new SafeOperationError("answer held conversation");
       }
+    },
+
+    async releaseHeldAnswer(outboundId) {
+      const { error } = await supabase.rpc("desk_release_held_answer", { p_outbound_id: outboundId });
+      if (error) throw safeOperationError("release held answer", error);
+    },
+
+    async listStaleHeldAnswers(before) {
+      const { data, error } = await supabase.rpc("desk_list_stale_held_answers", { p_before: before });
+      if (error) throw safeOperationError("list stale held answers", error);
+      return ((data ?? []) as Array<{ out_outbound_id: string }>).map((row) => row.out_outbound_id);
+    },
+
+    async settleStaleHeldAnswer({ outboundId, before, authorId, at }) {
+      const { data, error } = await supabase.rpc("desk_settle_stale_held_answer", {
+        p_outbound_id: outboundId,
+        p_before: before,
+        p_author_id: authorId,
+        p_at: at,
+      });
+      if (error) throw safeOperationError("settle stale held answer", error);
+      const row = (
+        (data ?? []) as Array<{
+          out_status: string;
+          out_held_conversation_id?: string | null;
+          out_state?: string | null;
+        }>
+      )[0];
+      switch (row?.out_status) {
+        case "skipped":
+          return { status: "skipped" };
+        case "not_sent":
+        case "uncertain":
+          if (!row.out_held_conversation_id || !isHeldConversationState(row.out_state ?? null)) break;
+          return {
+            status: row.out_status,
+            heldConversationId: row.out_held_conversation_id,
+            state: row.out_state as HeldConversationState,
+          };
+      }
+      throw new SafeOperationError("settle stale held answer");
     },
 
     async findHeldAnswerSend(providerMessageId) {
@@ -1030,22 +1083,23 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     },
 
     async recordRelayReply(claim, outcome) {
-      // The claim and its outcome in one insert: never a bare claim.
-      const { error } = await supabase.from("relay_replies").insert({
-        provider_message_id: claim.providerMessageId,
-        body: claim.body,
-        received_at: claim.receivedAt,
-        outcome: outcome.outcome,
-        reason: outcome.reason,
-        ticket_id: outcome.ticketId,
-        message_id: outcome.messageId,
-        unmatched_text_id: outcome.unmatchedTextId ?? null,
-        held_conversation_id: outcome.heldConversationId ?? null,
+      // The claim and its outcome in one insert: never a bare claim. Fenced
+      // on the MessageSid: false when it is logged, or another delivery of
+      // it has a live answer send.
+      const { data, error } = await supabase.rpc("desk_record_relay_reply", {
+        p_provider_message_id: claim.providerMessageId,
+        p_body: claim.body,
+        p_received_at: claim.receivedAt,
+        p_outcome: outcome.outcome,
+        p_reason: outcome.reason,
+        p_ticket_id: outcome.ticketId,
+        p_message_id: outcome.messageId,
+        p_unmatched_text_id: outcome.unmatchedTextId ?? null,
+        p_held_conversation_id: outcome.heldConversationId ?? null,
       });
-      if (!error) return true;
-      // Unique violation on provider_message_id: a retried webhook.
-      if (error.code === "23505") return false;
-      throw safeOperationError("record relay reply", error);
+      if (error) throw safeOperationError("record relay reply", error);
+      if (typeof data !== "boolean") throw new SafeOperationError("record relay reply");
+      return data;
     },
 
     async recordUnmatchedText(input) {

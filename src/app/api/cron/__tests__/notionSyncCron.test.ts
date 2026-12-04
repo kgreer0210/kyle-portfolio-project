@@ -16,6 +16,10 @@ vi.mock("@/lib/ticketDesk/production", () => ({
       sweepOptions.push(options);
       return { resumed: 0, errors: 0 };
     },
+    async settleStaleHeldAnswers() {
+      calls.push("held-answers");
+      return { settled: 1, errors: 0 };
+    },
   }),
 }));
 
@@ -28,7 +32,7 @@ afterEach(() => {
 });
 
 describe("/api/cron/notion-sync", () => {
-  it("closes Tickets done in Notion before resuming follow-ups, which get a deadline inside the time limit", async () => {
+  it("closes Tickets done in Notion, settles stuck held answers, then resumes follow-ups within a deadline", async () => {
     vi.stubEnv("CRON_SECRET", "test-secret");
     const before = Date.now();
     const response = await GET(
@@ -36,7 +40,8 @@ describe("/api/cron/notion-sync", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(calls).toEqual(["sync", "follow-ups"]);
+    expect(calls).toEqual(["sync", "held-answers", "follow-ups"]);
+    expect(await response.json()).toMatchObject({ heldAnswers: { settled: 1, errors: 0 } });
     const deadline = sweepOptions[0].deadline!;
     expect(deadline).toBeGreaterThan(before);
     expect(deadline).toBeLessThan(before + maxDuration * 1000);

@@ -207,6 +207,45 @@ describe("ticket desk: approving a held conversation with #ok", () => {
     ).toEqual(["It shows an error on submit", "Joe here: same on my phone"]);
   });
 
+  it("gives triage the client's last text even when an earlier one is very long", async () => {
+    const world = await heldWorld([["A".repeat(6000)], ["B".repeat(300)], ["Sunday works too"]]);
+
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+    if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+    await result.followUp();
+
+    // Triage reads at most 5,000 characters of a description.
+    const description = world.triage.requests[0].ticket.description;
+    expect(description.length).toBeLessThanOrEqual(5000);
+    expect(description).toContain("B".repeat(300));
+    expect(description).toContain("Sunday works too");
+    expect(description.startsWith("AAAA")).toBe(true);
+  });
+
+  it("leaves triage owed, not run on the first text alone, when the held texts can't be read", async () => {
+    const world = await heldWorld([["The contact form is broken"], ["It shows an error on submit"]]);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const list = world.store.listHeldTextsForTicket.bind(world.store);
+    world.store.listHeldTextsForTicket = async () => {
+      throw new Error("database unavailable");
+    };
+
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+    if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+    await result.followUp();
+
+    expect(world.store.tickets.get(result.ticket.id)?.aiTriagedAt).toBeNull();
+    expect(world.store.followUps.get(result.ticket.id)).toMatchObject({ done: false });
+
+    world.store.listHeldTextsForTicket = list;
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+
+    expect(world.store.tickets.get(result.ticket.id)?.aiTriagedAt).not.toBeNull();
+    expect(world.triage.requests.at(-1)?.ticket.description).toContain("It shows an error on submit");
+    expect(world.store.followUps.get(result.ticket.id)).toMatchObject({ done: true });
+  });
+
   it("lets a later text from the client within 3 days join the new Ticket", async () => {
     const world = await heldWorld();
     const result = await world.desk.receiveRelayReply(kyleText("#ok"));
@@ -217,6 +256,97 @@ describe("ticket desk: approving a held conversation with #ok", () => {
 
     expect(later).toMatchObject({ status: "joined", ticket: { id: result.ticket.id } });
     expect(world.store.heldConversations).toHaveLength(1);
+  });
+});
+
+describe("ticket desk: the approval's acknowledgement", () => {
+  const sentToJane = (world: { sms: { sent: Array<{ to: string; body: string }> } }) =>
+    world.sms.sent.filter((message) => message.to === janePhone);
+
+  it("is re-checked right before it is sent: texting turned off just then stops it", async () => {
+    const world = await heldWorld();
+    const confirm = world.store.confirmClientText.bind(world.store);
+    world.store.confirmClientText = async (input) => {
+      world.store.contactPhones[0].textingEnabled = false;
+      return confirm(input);
+    };
+
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+    if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+    await result.followUp();
+
+    expect(sentToJane(world)).toEqual([]);
+    expect(world.mailer.sent).toEqual([]);
+    // Not sendable: settled, not retried.
+    expect(world.store.followUps.get(result.ticket.id)).toMatchObject({ replyDelivered: true, done: true });
+  });
+
+  it("is recorded as a text to the client", async () => {
+    const world = await heldWorld();
+
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+
+    expect(result.status).toBe("approved");
+    expect(world.store.outboundTexts).toEqual([
+      expect.objectContaining({ to: janePhone, outcome: "sent", providerMessageId: expect.any(String) }),
+    ]);
+  });
+
+  it("is retried by the daily sweep when Twilio refused it", async () => {
+    const world = await heldWorld();
+    world.sms.failing = true;
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+    if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+    world.sms.failing = false;
+    await result.followUp();
+    expect(sentToJane(world)).toEqual([]);
+    expect(world.store.followUps.get(result.ticket.id)).toMatchObject({ done: false });
+
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+
+    expect(sentToJane(world)).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
+    expect(world.store.followUps.get(result.ticket.id)).toMatchObject({ done: true });
+    expect(world.mailer.sent).toEqual([]);
+  });
+
+  it("is never resent when its outcome is unknown", async () => {
+    const world = await heldWorld();
+    world.sms.timingOut = true;
+    const result = await world.desk.receiveRelayReply(kyleText("#ok"));
+    if (result.status !== "approved") throw new Error(`expected approved, got ${result.status}`);
+    world.sms.timingOut = false;
+    await result.followUp();
+
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+
+    expect(sentToJane(world)).toEqual([{ to: janePhone, body: TEXT_ACKNOWLEDGEMENT }]);
+    expect(world.store.followUps.get(result.ticket.id)).toMatchObject({ replyDelivered: true });
+  });
+
+  it("never tells Kyle his reply may not have arrived when an acknowledgement was cut off", async () => {
+    const world = await heldWorld();
+    const send = world.sms.send;
+    world.sms.send = async (message) => {
+      // The request dies mid-send: it never returns.
+      if (message.to === janePhone) return new Promise(() => {});
+      return send(message);
+    };
+    const ok = kyleText("#ok");
+    void world.desk.receiveRelayReply(ok);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    world.sms.send = send;
+    const [ticket] = world.store.tickets.values();
+
+    world.store.expireFollowUpClaims();
+    await world.desk.resumeUnfinishedFollowUps();
+
+    expect(world.sms.sent.filter((message) => message.to === testKylePhone).map((message) => message.body)).not.toContainEqual(
+      expect.stringContaining("may not have reached"),
+    );
+    expect(sentToJane(world)).toEqual([]);
+    expect(world.store.followUps.get(ticket.id)).toMatchObject({ replyDelivered: true, done: true });
   });
 });
 

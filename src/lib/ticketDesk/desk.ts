@@ -43,6 +43,7 @@ import {
   formatRelayAlert,
   formatUnmatchedAlert,
   heldLabel,
+  heldTextsTriageDescription,
   isIgnoreReply,
   messagesClient,
   newTicketAlertText,
@@ -63,6 +64,7 @@ import {
   formatTriageNote,
   resolveTriagedCategory,
   resolveTriagedPriority,
+  TRIAGE_DESCRIPTION_MAX_CHARS,
 } from "@/lib/ticketTriage";
 import type {
   BillingType,
@@ -689,6 +691,27 @@ export function createTicketDesk(ports: DeskPorts) {
     body: string,
     kind: "reply" | "done",
   ): Promise<boolean> {
+    return (await textClientGuarded(ticket, body, kind, "emailing")) === "sent";
+  }
+
+  /**
+   * `textReplyToClient`'s guarded send, saying how it ended (`then`: what
+   * the caller does next, for the log):
+   * - `sent`: Twilio took it;
+   * - `not_sendable`: nothing was sent, and retrying won't change that
+   *   (no number, a former contact, texting off, opted out, the gateway
+   *   disabled);
+   * - `failed`: nothing was sent, but a retry may send it (a failed
+   *   authorization or re-check, or Twilio refused it);
+   * - `uncertain`: it may have gone out (`providerOutcomeUncertain`).
+   * Never throws.
+   */
+  async function textClientGuarded(
+    ticket: DeskTicket,
+    body: string,
+    kind: "reply" | "done",
+    then: string,
+  ): Promise<"sent" | "not_sendable" | "failed" | "uncertain"> {
     let authorization: ClientTextAuthorization;
     try {
       authorization = await store.authorizeClientText({
@@ -698,14 +721,14 @@ export function createTicketDesk(ports: DeskPorts) {
         at: nowIso(),
       });
     } catch (error) {
-      logFailure(`text authorization failed for ticket #${ticket.number}; emailing`)(error);
-      return false;
+      logFailure(`text authorization failed for ticket #${ticket.number}; ${then}`)(error);
+      return "failed";
     }
     if (authorization.status !== "authorized") {
       console.info(
-        `[ticket-desk] text on ticket #${ticket.number} not authorized (${authorization.status}); emailing`,
+        `[ticket-desk] text on ticket #${ticket.number} not authorized (${authorization.status}); ${then}`,
       );
-      return false;
+      return "not_sendable";
     }
     let confirmation: ClientTextConfirmation;
     try {
@@ -714,32 +737,35 @@ export function createTicketDesk(ports: DeskPorts) {
         organizationId: ticket.organizationId,
       });
     } catch (error) {
-      logFailure(`text re-check failed for ticket #${ticket.number}; emailing`)(error);
-      return false;
+      logFailure(`text re-check failed for ticket #${ticket.number}; ${then}`)(error);
+      return "failed";
     }
     if (confirmation.status !== "confirmed") {
       console.info(
-        `[ticket-desk] text on ticket #${ticket.number} stopped at the re-check (${confirmation.status}); emailing`,
+        `[ticket-desk] text on ticket #${ticket.number} stopped at the re-check (${confirmation.status}); ${then}`,
       );
-      return false;
+      return "not_sendable";
     }
     let providerMessageId: string | null = null;
+    let failure: "failed" | "uncertain" | null = null;
     try {
       // The raw gateway: the re-check above checked the opt-out and
       // texting switch under the number's lock, and re-reading them here,
       // outside it, is the race it closes.
       ({ providerMessageId } = await ports.sms.send({ to: confirmation.to, body }));
     } catch (error) {
-      logFailure(`text failed on ticket #${ticket.number}; emailing`)(error);
+      failure = providerOutcomeUncertain(error) ? "uncertain" : "failed";
+      logFailure(`text failed on ticket #${ticket.number}; ${then}`)(error);
     }
     await store
       .recordClientTextResult(authorization.outboundId, providerMessageId)
       .catch(logFailure("client text result record failed"));
+    if (failure) return failure;
     if (!providerMessageId) {
-      console.warn(`[ticket-desk] text not sent on ticket #${ticket.number}; emailing`);
-      return false;
+      console.warn(`[ticket-desk] text not sent on ticket #${ticket.number}; ${then}`);
+      return "not_sendable";
     }
-    return true;
+    return "sent";
   }
 
   /**
@@ -1031,25 +1057,19 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * `TEXT_ACKNOWLEDGEMENT` for a bare approval, by SMS only (`sendText`), to
-   * the number that last texted about the Ticket while it is still saved
-   * to the Ticket's client. Never emailed. Never throws.
+   * `TEXT_ACKNOWLEDGEMENT` for a bare approval, by SMS only, through the
+   * guarded client-text path (`textClientGuarded`, like Kyle's replies):
+   * authorized for the number that last texted about the Ticket while it
+   * is still the client's, then re-checked right before the send. Never
+   * emailed. Returns whether it is settled: sent, not sendable (opted out,
+   * texting off, number moved) or of unknown outcome (never resent) are
+   * settled; a refusal or a failed check is not, so a resume retries it.
+   * Never throws.
    */
-  async function textAcknowledgement(ticket: DeskTicket): Promise<void> {
-    try {
-      const number = await store.findTextNumberForTicket(ticket.id);
-      const contact = number ? await store.findContactByPhone(number) : null;
-      if (!number || contact?.organizationId !== ticket.organizationId) {
-        console.info(`[ticket-desk] no number to acknowledge #${ticket.number} by text`);
-        return;
-      }
-      const sent = await sendText({ to: number, body: TEXT_ACKNOWLEDGEMENT });
-      if (sent.status !== "sent") {
-        console.info(`[ticket-desk] acknowledgement on #${ticket.number} not texted (${sent.status})`);
-      }
-    } catch (error) {
-      logFailure(`acknowledgement on #${ticket.number} failed`)(error);
-    }
+  async function textAcknowledgement(ticket: DeskTicket): Promise<boolean> {
+    const outcome = await textClientGuarded(ticket, TEXT_ACKNOWLEDGEMENT, "reply", "not emailed");
+    if (outcome === "failed") console.warn(`[ticket-desk] acknowledgement on #${ticket.number} stays owed`);
+    return outcome !== "failed";
   }
 
   /**
@@ -1077,16 +1097,17 @@ export function createTicketDesk(ports: DeskPorts) {
     try {
       if (followUp.replyAttempted) {
         await store.settleTicketFollowUpSend(ticket.id, "reply", "sent");
-        await noticeToKyle(followUpReplyUncertainNotice(ticket.number));
+        // Kyle wrote no reply for an acknowledgement: settled silently.
+        if (!owesAcknowledgement) await noticeToKyle(followUpReplyUncertainNotice(ticket.number));
         return true;
       }
       if (owesAcknowledgement) {
         // SMS only, at most once: no email fallback, since no Ticket
         // message holds it.
         if (!(await store.startTicketFollowUpSend(ticket.id, "reply"))) return false;
-        await textAcknowledgement(ticket);
-        await store.settleTicketFollowUpSend(ticket.id, "reply", "sent");
-        return true;
+        const settled = await textAcknowledgement(ticket);
+        await store.settleTicketFollowUpSend(ticket.id, "reply", settled ? "sent" : "failed");
+        return settled;
       }
       let delivery = reply;
       if (!delivery && followUp.replyMessageId) {
@@ -1180,9 +1201,16 @@ export function createTicketDesk(ports: DeskPorts) {
       let triage: FollowUpTriage | null = followUp.triage;
       let triaged = ticket;
       let triageComplete = true;
-      if (!ticket.aiTriagedAt) {
+      const toTriage = ticket.aiTriagedAt
+        ? null
+        : followUp.kind === "approval"
+          ? await withEveryHeldText(ticket)
+          : ticket;
+      // Unreadable held texts: never triaged on the first alone, run again on resume.
+      if (!ticket.aiTriagedAt && !toTriage) triageComplete = false;
+      if (toTriage) {
         const run = await triageTicket(
-          followUp.kind === "approval" ? await withEveryHeldText(ticket) : ticket,
+          toTriage,
           billingType === undefined ? await textTicketBillingType(ticket) : billingType,
           [],
           (found) =>
@@ -1224,17 +1252,24 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * What triage reads for a Ticket approved from a held conversation: its
    * description holds only the oldest held text (the rest are client
-   * messages), so triage gets every held text, oldest first. The Ticket
-   * itself is unchanged. On a failed read, the Ticket as it is.
+   * messages), so triage gets every held text, oldest first, within the
+   * length triage reads (`heldTextsTriageDescription`). The Ticket itself
+   * is unchanged. Null when they can't be read: triage then stays owed.
    */
-  async function withEveryHeldText(ticket: DeskTicket): Promise<DeskTicket> {
+  async function withEveryHeldText(ticket: DeskTicket): Promise<DeskTicket | null> {
     try {
       const texts = await store.listHeldTextsForTicket(ticket.id);
       if (texts.length < 2) return ticket;
-      return { ...ticket, description: texts.map((text) => text.body).join("\n\n") };
+      return {
+        ...ticket,
+        description: heldTextsTriageDescription(
+          texts.map((text) => text.body),
+          TRIAGE_DESCRIPTION_MAX_CHARS,
+        ),
+      };
     } catch (error) {
-      logFailure(`held texts for #${ticket.number} unreadable; triaging the first`)(error);
-      return ticket;
+      logFailure(`held texts for #${ticket.number} unreadable; triage stays owed`)(error);
+      return null;
     }
   }
 
@@ -1577,6 +1612,8 @@ export function createTicketDesk(ports: DeskPorts) {
       heldConversationId,
       organizationId: conversation.organizationId,
       providerMessageId: claim.providerMessageId,
+      replyText: claim.body,
+      body,
       at: nowIso(),
     });
     // Approved or ignored since routing read it: reply as its new state says.
@@ -1626,6 +1663,13 @@ export function createTicketDesk(ports: DeskPorts) {
         break;
       case "settled":
         return replyAsSettled();
+      case "other_conversation":
+        // An overlapping delivery of this reply sent it on another
+        // conversation: finish it there. Never logged, never texted to Kyle.
+        if (authorization.heldConversationId === heldConversationId) throw new HeldAnswerInProgressError();
+        return resumeHeldAnswer(authorization.heldConversationId, claim);
+      case "duplicate":
+        return { status: "duplicate" };
       case "opted_out":
       case "texting_off":
         return notSent(authorization.status);
@@ -1634,10 +1678,20 @@ export function createTicketDesk(ports: DeskPorts) {
     }
 
     if (confirm) {
-      const confirmation = await store.confirmClientText({
-        outboundId,
-        organizationId: conversation.organizationId,
-      });
+      let confirmation: ClientTextConfirmation;
+      try {
+        confirmation = await store.confirmClientText({
+          outboundId,
+          organizationId: conversation.organizationId,
+        });
+      } catch (error) {
+        // This attempt owns the send and failed before the gateway call:
+        // give the send back so Twilio's immediate retry redoes it.
+        await store
+          .releaseHeldAnswer(outboundId)
+          .catch(logFailure(`answer to ${heldLabel(conversation.number)} release failed`));
+        throw error;
+      }
       switch (confirmation.status) {
         case "confirmed":
           break;
@@ -1675,11 +1729,15 @@ export function createTicketDesk(ports: DeskPorts) {
       }
     }
 
+    // For an approval that landed while the answer was in flight: the
+    // answer is posted on its Ticket as Kyle's. A failed read posts nothing.
+    const author = await store.findAdminAuthor().catch(() => null);
     const state = await store.answerHeldConversation({
       claim,
       heldConversationId,
       body,
       outboundId,
+      authorId: author?.id ?? null,
       at: nowIso(),
     });
     if (!state) return { status: "duplicate" };
@@ -2498,6 +2556,53 @@ export function createTicketDesk(ports: DeskPorts) {
         } catch (error) {
           result.errors += 1;
           logFailure("follow-up resume failed")(error);
+        }
+      }
+      return result;
+    },
+
+    /**
+     * The daily backstop for Kyle's held answers: Twilio's retries of a
+     * Relay reply all land within seconds, so an answer whose every
+     * delivery died mid-way stays `authorized` or `sending`. Past the send
+     * reservation, with no log row for its reply: one never confirmed is
+     * revoked and Kyle gets the not-sent notice; one cut off mid-send is
+     * recorded as an uncertain answer (answered, unless the client texted
+     * again) and Kyle gets the uncertain notice. Nothing is ever resent.
+     * Never throws.
+     */
+    async settleStaleHeldAnswers(): Promise<{ settled: number; errors: number }> {
+      const result = { settled: 0, errors: 0 };
+      const before = new Date(clock.now().getTime() - CLIENT_TEXT_RESERVATION_MS).toISOString();
+      let outboundIds: string[];
+      try {
+        outboundIds = await store.listStaleHeldAnswers(before);
+      } catch (error) {
+        logFailure("held answer backstop failed")(error);
+        return { settled: 0, errors: 1 };
+      }
+      if (outboundIds.length === 0) return result;
+      const author = await store.findAdminAuthor().catch(() => null);
+      for (const outboundId of outboundIds) {
+        try {
+          const settled = await store.settleStaleHeldAnswer({
+            outboundId,
+            before,
+            authorId: author?.id ?? null,
+            at: nowIso(),
+          });
+          if (settled.status === "skipped") continue;
+          result.settled += 1;
+          const conversation = await store.getHeldConversation(settled.heldConversationId);
+          if (!conversation) continue;
+          await noticeToKyle(
+            settled.status === "uncertain"
+              ? formatHeldAnswerUncertainNotice(conversation)
+              : formatHeldAnswerNotSentNotice({ ...conversation, state: settled.state }, "not_sent"),
+          );
+        } catch (error) {
+          result.errors += 1;
+          logFailure("held answer backstop failed")(error);
         }
       }
       return result;

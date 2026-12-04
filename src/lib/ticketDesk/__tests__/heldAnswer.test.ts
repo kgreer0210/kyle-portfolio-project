@@ -226,7 +226,8 @@ describe("ticket desk: a retried held answer resumes its own conversation", () =
     expect(retried).toMatchObject({ status: "answered", conversation: { id: world.conversation.id, state: "approved" } });
     expect(world.sms.sent).toEqual([]);
     expect(world.mailer.sent).toEqual([]);
-    expect(world.store.messagesFor(approved.ticket.id)).toEqual([]);
+    // It went out before the approval, so it belongs in the Ticket's history.
+    expect(world.store.messagesFor(approved.ticket.id).map((message) => message.body)).toEqual(["Yes, 9 to 1."]);
     expect(world.store.heldConversations[0].state).toBe("approved");
     expect(world.store.heldAnswersFor(world.conversation.id)).toHaveLength(1);
   });
@@ -276,30 +277,27 @@ describe("ticket desk: a duplicate delivery of a held answer while it is being s
     expect(world.store.relayReplies).toEqual([expect.objectContaining({ outcome: "answered" })]);
   });
 
-  it("sends an answer whose first attempt died before its re-check once that attempt is stale", async () => {
+  it("lets Twilio's immediate retry send an answer whose first attempt failed before its re-check", async () => {
     const world = await heldWorld();
     const reply = kyleText("Yes, 9 to 1.");
     const confirm = world.store.confirmClientText.bind(world.store);
-    let died = false;
+    let failed = false;
     world.store.confirmClientText = async (input) => {
-      if (!died) {
-        died = true;
-        throw new Error("request died");
+      if (!failed) {
+        failed = true;
+        throw new Error("database unavailable");
       }
       return confirm(input);
     };
     await expect(world.desk.receiveRelayReply(reply)).rejects.toThrow();
-
-    // Still fresh: it may be another live attempt, so nothing is settled.
-    await expect(world.desk.receiveRelayReply(reply)).rejects.toThrow();
     expect(world.sms.sent).toEqual([]);
-    expect(world.store.relayReplies).toEqual([]);
 
-    world.clock.set("2026-12-02T15:01:01.000Z");
+    // Within seconds, as Twilio retries: the failed attempt left nothing in the way.
     const result = await world.desk.receiveRelayReply(reply);
 
     expect(result).toMatchObject({ status: "answered", uncertain: false });
     expect(world.sms.sent).toEqual([{ to: janePhone, body: "Yes, 9 to 1." }]);
+    expect(world.store.heldAnswersFor(world.conversation.id)).toHaveLength(1);
   });
 
   it("counts a send cut off mid-way as uncertain only once it is stale", async () => {
@@ -329,6 +327,102 @@ describe("ticket desk: a duplicate delivery of a held answer while it is being s
         body: `Check ${world.label}: your answer to Acme may not have arrived. I won't send it again, so text them yourself if they don't reply.`,
       },
     ]);
+  });
+});
+
+describe("ticket desk: an overlapping delivery of a held answer routed elsewhere", () => {
+  const hankPhone = "+14785550301";
+
+  /**
+   * Delivery B of Kyle's reply checks for an earlier answer send before
+   * delivery A authorizes one, then routes only once A is sending and
+   * `meanwhile` changed what B's routing sees.
+   */
+  async function overlap(world: Awaited<ReturnType<typeof heldWorld>>, meanwhile: () => Promise<unknown>) {
+    world.store.addOrganization({ id: "org-2", name: "Globex", billingType: null, memberEmails: ["hank@globex.com"] });
+    world.store.addContactPhone({ organizationId: "org-2", contactName: "Hank", phoneE164: hankPhone });
+    const reply = kyleText("Yes, 9 to 1.");
+    const find = world.store.findHeldAnswerSend.bind(world.store);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    world.store.findHeldAnswerSend = async (providerMessageId) => {
+      calls += 1;
+      const call = calls;
+      const found = await find(providerMessageId);
+      if (call === 1) await gate; // B, paused after finding nothing
+      return found;
+    };
+    const b = world.desk.receiveRelayReply(reply).then(
+      (result) => ({ result }),
+      (error: unknown) => ({ error }),
+    );
+    const send = world.sms.send;
+    let bOutcome: Awaited<typeof b> | null = null;
+    world.sms.send = async (message) => {
+      if (message.to === janePhone && !bOutcome) {
+        await meanwhile();
+        release();
+        bOutcome = await b;
+      }
+      return send(message);
+    };
+    const a = await world.desk.receiveRelayReply(reply);
+    return { a, b: bOutcome as Awaited<typeof b> | null };
+  }
+
+  it("never also posts it to a Ticket whose alert arrived meanwhile", async () => {
+    const world = await heldWorld();
+    let otherId = "";
+    const { a, b } = await overlap(world, async () => {
+      const other = world.store.seedTextTicket({ organizationId: "org-2", fromNumber: hankPhone, body: "help" });
+      otherId = other.id;
+      world.store.seedRelayAlert({ ticketId: other.id, body: `[#${other.number} Globex] help` });
+    });
+
+    expect(b).toEqual({ result: { status: "duplicate" } });
+    expect(a).toMatchObject({ status: "answered", conversation: { id: world.conversation.id } });
+    expect(world.sms.sent).toEqual([{ to: janePhone, body: "Yes, 9 to 1." }]);
+    expect(world.mailer.sent).toEqual([]);
+    expect(world.store.messagesFor(otherId)).toEqual([]);
+    expect(world.store.heldAnswersFor(world.conversation.id)).toHaveLength(1);
+  });
+
+  it("resumes on its own conversation, not a newer held one, and tells Kyle nothing", async () => {
+    const world = await heldWorld();
+    const { a, b } = await overlap(world, async () => {
+      const newer = await world.desk.receiveClientText(clientText("are you hiring?", hankPhone));
+      expect(newer.status).toBe("held");
+      world.sms.sent.length = 0;
+    });
+
+    // B finds A's send still running: it settles nothing and Twilio retries it.
+    expect(b).toMatchObject({ error: expect.any(Error) });
+    expect(a).toMatchObject({ status: "answered", conversation: { id: world.conversation.id } });
+    expect(world.sms.sent).toEqual([{ to: janePhone, body: "Yes, 9 to 1." }]);
+    expect(world.store.heldConversations.map((entry) => entry.state)).toEqual(["answered", "held"]);
+    expect(world.store.heldAnswersFor(world.conversation.id)).toHaveLength(1);
+    expect(world.store.relayReplies).toEqual([expect.objectContaining({ outcome: "answered" })]);
+  });
+
+  it("never logs a rejection over it, so the answer is still recorded", async () => {
+    const world = await heldWorld();
+    const { a, b } = await overlap(world, async () => {
+      // An alert whose send isn't confirmed yet: B's plain reply is refused.
+      await world.store.startRelayAlert({
+        ticketId: null,
+        heldConversationId: world.conversation.id,
+        messageId: null,
+        body: "[held] pending",
+        sentAt: "2026-12-02T15:00:00.000Z",
+      });
+    });
+
+    expect(b).toEqual({ result: { status: "duplicate" } });
+    expect(a).toMatchObject({ status: "answered" });
+    expect(world.sms.sent).toEqual([{ to: janePhone, body: "Yes, 9 to 1." }]);
+    expect(world.store.heldAnswersFor(world.conversation.id)).toHaveLength(1);
+    expect(world.store.relayReplies).toEqual([expect.objectContaining({ outcome: "answered" })]);
   });
 });
 
@@ -369,6 +463,32 @@ describe("ticket desk: a held answer racing an approve or ignore", () => {
       expect.objectContaining({ outcome: "revoked" }),
     ]);
     expect(world.store.messagesFor(ticketId).map((message) => message.body)).toEqual(["Yes, 9 to 1."]);
+  });
+
+  it("posts the answer on the new Ticket, without sending it again, when the admin approves while it is sent", async () => {
+    const world = await heldWorld();
+    const send = world.sms.send;
+    let ticketId = "";
+    world.sms.send = async (message) => {
+      if (message.to === janePhone && message.body === "Yes, 9 to 1." && !ticketId) {
+        const approved = await world.desk.approveHeldText({
+          heldConversationId: world.conversation.id,
+          admin: { id: "admin-1", email: "kyle@kygrsolutions.com" },
+        });
+        if (approved.status !== "approved") throw new Error("expected an approval");
+        ticketId = approved.ticket.id;
+      }
+      return send(message);
+    };
+
+    const result = await world.desk.receiveRelayReply(kyleText("Yes, 9 to 1."));
+
+    expect(result).toMatchObject({ status: "answered", conversation: { state: "approved" } });
+    expect(world.sms.sent.filter((message) => message.body === "Yes, 9 to 1.")).toHaveLength(1);
+    expect(world.store.messagesFor(ticketId)).toEqual([
+      expect.objectContaining({ body: "Yes, 9 to 1.", visibility: "public", authorId: world.store.adminAuthor?.id }),
+    ]);
+    expect(world.store.heldAnswersFor(world.conversation.id)).toHaveLength(1);
   });
 
   it("doesn't text the answer when the admin ignores the conversation before its re-check", async () => {
@@ -414,6 +534,26 @@ describe("ticket desk: a client text that arrives while Kyle's answer is sent", 
 
     const approved = await world.desk.receiveRelayReply(kyleText(`#ok ${world.label}`));
     expect(approved).toMatchObject({ status: "approved" });
+  });
+  it("keeps it held when the client's new text carries an earlier time than the one Kyle saw", async () => {
+    const world = await heldWorld();
+    const send = world.sms.send;
+    let joined = false;
+    world.sms.send = async (message) => {
+      if (message.to === janePhone && !joined) {
+        joined = true;
+        // The app server's clock reads earlier for the second text.
+        world.clock.set("2026-12-02T14:59:00.000Z");
+        const later = await world.desk.receiveClientText(clientText("also, Sunday?"));
+        expect(later).toMatchObject({ status: "held", conversation: { id: world.conversation.id } });
+      }
+      return send(message);
+    };
+
+    const result = await world.desk.receiveRelayReply(kyleText("Yes, 9 to 1."));
+
+    expect(result).toMatchObject({ status: "answered", conversation: { state: "held" } });
+    expect(world.store.heldConversations[0].state).toBe("held");
   });
 });
 

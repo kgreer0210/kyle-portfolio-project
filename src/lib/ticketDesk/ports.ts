@@ -184,6 +184,13 @@ export type HeldAnswerAuthorization =
     }
   /** The conversation is approved or ignored: there's nothing to answer. */
   | { status: "settled" }
+  /**
+   * This reply's answer send names another conversation (an overlapping
+   * delivery routed elsewhere): resume on that one, never this.
+   */
+  | { status: "other_conversation"; heldConversationId: string }
+  /** This reply is already logged (`relay_replies`): nothing to do. */
+  | { status: "duplicate" }
   | {
       status: "wrong_client" | "no_number" | "not_client_number" | "texting_off" | "opted_out";
     };
@@ -403,8 +410,17 @@ export interface TicketStore {
     heldConversationId: string;
     organizationId: string;
     providerMessageId: string;
+    /** Kyle's whole Relay reply and the answer in it, kept for the daily backstop. */
+    replyText: string;
+    body: string;
     at: string;
   }): Promise<HeldAnswerAuthorization>;
+  /**
+   * Give back an answer send this attempt authorized but never confirmed
+   * (it failed before the gateway call): the row is removed only while it
+   * is still `authorized`, so the reply's next delivery authorizes afresh.
+   */
+  releaseHeldAnswer(outboundId: string): Promise<void>;
   /**
    * Record Kyle's SMS answer, in one transaction with its Relay reply log
    * row (its claim, outcome `answered`, the conversation): the answer
@@ -419,8 +435,38 @@ export interface TicketStore {
     heldConversationId: string;
     body: string;
     outboundId: string;
+    /**
+     * Kyle's admin profile. When the conversation was approved while the
+     * answer was in flight, the answer is also posted as his public
+     * message on its Ticket (never sent again), so the Ticket's history
+     * is complete; with no profile it isn't posted.
+     */
+    authorId: string | null;
     at: string;
   }): Promise<HeldConversationState | null>;
+  /**
+   * The daily backstop's work: answer sends still `authorized` or
+   * `sending` since before `before` (past the send reservation) whose Relay
+   * reply was never logged, because every delivery of it died.
+   */
+  listStaleHeldAnswers(before: string): Promise<string[]>;
+  /**
+   * Settle one stale answer send in one transaction, under the reply's
+   * lock, if it is still stale and unlogged (else `skipped`): one never
+   * confirmed is revoked and the reply logged `rejected`
+   * (`held_not_sendable`), so `not_sent`; one cut off mid-send is recorded
+   * as an answer, like `answerHeldConversation`, so `uncertain`. Nothing is
+   * ever sent. `state` is the conversation's state after it.
+   */
+  settleStaleHeldAnswer(input: {
+    outboundId: string;
+    before: string;
+    authorId: string | null;
+    at: string;
+  }): Promise<
+    | { status: "not_sent" | "uncertain"; heldConversationId: string; state: HeldConversationState }
+    | { status: "skipped" }
+  >;
   /**
    * Kyle's answer send keyed by this Relay reply's MessageSid, if one was
    * authorized: a retry whose earlier attempt died before its log row

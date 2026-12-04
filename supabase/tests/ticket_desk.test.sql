@@ -2124,16 +2124,16 @@ begin
     'authenticated cannot insert held answers';
   assert not has_table_privilege('anon', 'public.held_answers', 'select'), 'anon cannot read held answers';
   assert not has_function_privilege('authenticated',
-    'public.desk_authorize_held_answer(uuid, uuid, text, timestamptz)', 'execute'),
+    'public.desk_authorize_held_answer(uuid, uuid, text, timestamptz, text, text)', 'execute'),
     'authenticated cannot authorize answers';
   assert not has_function_privilege('anon',
-    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz)', 'execute'),
+    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz, uuid)', 'execute'),
     'anon cannot record answers';
   assert not has_function_privilege('authenticated',
-    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz)', 'execute'),
+    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz, uuid)', 'execute'),
     'authenticated cannot record answers';
   assert has_function_privilege('service_role',
-    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz)', 'execute'),
+    'public.desk_answer_held_conversation(text, text, timestamptz, uuid, text, uuid, timestamptz, uuid)', 'execute'),
     'service_role records answers';
 end $$;
 
@@ -2495,7 +2495,9 @@ begin
   assert r.out_status = 'authorized', 'council auth: authorized, got ' || r.out_status;
   v_outbound := r.out_outbound_id;
   select * into r from public.desk_authorize_held_answer(v_other, v_other_org, 'SMkcouncil1', '2026-12-04 10:00Z');
-  assert r.out_status = 'wrong_client', 'council auth: another conversation is refused, got ' || r.out_status;
+  -- (Round 2: it names the send's own conversation instead of 'wrong_client'.)
+  assert r.out_status = 'other_conversation' and r.out_held_conversation_id = v_conversation,
+    'council auth: another conversation is refused, got ' || r.out_status;
   assert (select held_conversation_id from public.outbound_client_texts where id = v_outbound) = v_conversation,
     'council auth: the send keeps its conversation';
   select * into r from public.desk_authorize_held_answer(v_conversation, v_org, 'SMkcouncil1', '2026-12-04 10:00Z');
@@ -2563,6 +2565,383 @@ begin
   end loop;
 end $$;
 reset role;
+
+-- 31. Council round 2. A newer held text is told by insertion order
+--     (held_texts.seq), never by the app's received_at clock.
+reset role;
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c010', 'Raviga', 'raviga');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c010', 'Monica', '+14785552001');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c010'::uuid;
+  v_conversation uuid;
+  r record;
+begin
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SMr2order1', '+14785552001', '2026-12-04 10:00Z', v_org, 'first', '2026-12-01 10:00Z');
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2order1', '2026-12-04 10:05Z', '#H1 Yes', 'Yes');
+  assert r.out_status = 'authorized', 'r2 order: authorized, got ' || r.out_status;
+  -- Arrives after the authorization, but its clock reads earlier.
+  perform public.desk_hold_client_text(
+    'SMr2order2', '+14785552001', '2026-12-04 09:00Z', v_org, 'second', '2026-12-01 09:00Z');
+  assert public.desk_answer_held_conversation(
+    'SMkr2order1', '#H1 Yes', '2026-12-04 10:06Z', v_conversation, 'Yes', r.out_outbound_id, '2026-12-04 10:06Z')
+    = 'held', 'r2 order: a text inserted after the authorization keeps it held';
+  -- The text recorded at authorization is the last one inserted, not the latest clock.
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2order2', '2026-12-04 10:07Z', '#H1 Ok', 'Ok');
+  assert (select t.body from public.outbound_client_texts o join public.held_texts t on t.id = o.latest_held_text_id
+          where o.id = r.out_outbound_id) = 'second', 'r2 order: the last inserted text is recorded';
+end $$;
+reset role;
+
+-- 31b. Every Relay-reply write is fenced on the reply's MessageSid: while
+--      an answer send for it is live (or went out), no other path writes
+--      it; a send naming another conversation says which; a logged reply
+--      can't authorize an answer.
+reset role;
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c011', 'Aviato', 'aviato');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values
+  ('00000000-0000-0000-0000-00000000c011', 'Erlich', '+14785552101'),
+  ('00000000-0000-0000-0000-00000000c011', 'Jian', '+14785552102');
+insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
+values ('00000000-0000-0000-0000-0000000001f1'::uuid, '00000000-0000-0000-0000-00000000c011', null,
+  'text', 'open', 'Logo', 'new logo');
+insert into public.unmatched_texts (id, provider_message_id, from_number, body, received_at)
+values ('00000000-0000-0000-0000-0000000002f1'::uuid, 'SMr2unmatched', '+14785552199', 'who?', '2026-12-04 08:00Z');
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c012', 'Bachmanity', 'bachmanity');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c012', 'Big Head', '+14785552201');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c011'::uuid;
+  v_ticket uuid := '00000000-0000-0000-0000-0000000001f1'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_conversation uuid;
+  v_other uuid;
+  v_message uuid;
+  r record;
+  v_outbound uuid;
+begin
+  -- A joined text on the Ticket, so a split has something to move.
+  select out_message_id into v_message from public.desk_append_client_text(
+    'SMr2joined', '+14785552101', '2026-12-04 08:00Z', v_org, v_ticket, 'also the favicon');
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SMr2fence1', '+14785552102', '2026-12-04 08:01Z', v_org, 'hello?', '2026-12-04 08:00:30Z');
+
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2fence', '2026-12-04 08:02Z', 'Hi!', 'Hi!');
+  assert r.out_status = 'authorized', 'r2 fence: authorized, got ' || r.out_status;
+  v_outbound := r.out_outbound_id;
+
+  assert public.desk_post_relay_reply(
+    'SMkr2fence', 'Hi!', '2026-12-04 08:02Z', v_ticket, v_kyle, 'Hi!', '2026-12-04 08:02Z') is null,
+    'r2 fence: a post is refused while the answer send is live';
+  assert (select count(*) from public.desk_split_text(
+    'SMkr2fence', 'Hi!', '2026-12-04 08:02Z', v_message, v_ticket, 'Favicon', v_kyle, 'Hi!',
+    '2026-12-04 08:02Z')) = 0, 'r2 fence: a split is refused';
+  assert (select out_status from public.desk_approve_held_conversation(
+    v_conversation, 'SMkr2fence', 'Hi!', '2026-12-04 08:02Z', null, '{}'::jsonb, null, null,
+    '2026-12-04 08:02Z')) = 'duplicate', 'r2 fence: an approve is refused';
+  assert public.desk_ignore_held_conversation(
+    v_conversation, 'SMkr2fence', 'Hi!', '2026-12-04 08:02Z', null, '2026-12-04 08:02Z') = 'duplicate',
+    'r2 fence: an ignore is refused';
+  assert public.desk_ignore_unmatched_text_by_relay(
+    'SMkr2fence', 'Hi!', '2026-12-04 08:02Z', '00000000-0000-0000-0000-0000000002f1'::uuid,
+    '2026-12-04 08:02Z') = 'duplicate', 'r2 fence: an unmatched IGNORE is refused';
+  assert public.desk_record_relay_reply(
+    'SMkr2fence', 'Hi!', '2026-12-04 08:02Z', 'rejected', 'unconfirmed_alert', null, null, null, null) = false,
+    'r2 fence: a rejection is refused';
+  assert not exists (select 1 from public.relay_replies where provider_message_id = 'SMkr2fence'),
+    'r2 fence: nothing logged';
+  assert (select state from public.held_conversations where id = v_conversation) = 'held',
+    'r2 fence: the conversation is untouched';
+  assert (select outcome from public.unmatched_texts where id = '00000000-0000-0000-0000-0000000002f1') = 'pending',
+    'r2 fence: the unmatched text is untouched';
+
+  -- Another conversation: the send names its own.
+  select (out_conversation ->> 'id')::uuid into v_other from public.desk_hold_client_text(
+    'SMr2fence2', '+14785552201', '2026-12-04 08:03Z', '00000000-0000-0000-0000-00000000c012'::uuid,
+    'yo', '2026-12-04 08:00Z');
+  select * into r from public.desk_authorize_held_answer(
+    v_other, '00000000-0000-0000-0000-00000000c012'::uuid, 'SMkr2fence', '2026-12-04 08:03Z', 'Hi!', 'Hi!');
+  assert r.out_status = 'other_conversation' and r.out_held_conversation_id = v_conversation,
+    'r2 fence: another conversation names the send''s own, got ' || r.out_status;
+
+  -- The answer path itself still records it; then the reply is logged.
+  perform public.desk_confirm_client_text(v_outbound, v_org);
+  assert public.desk_answer_held_conversation(
+    'SMkr2fence', 'Hi!', '2026-12-04 08:04Z', v_conversation, 'Hi!', v_outbound, '2026-12-04 08:04Z')
+    = 'answered', 'r2 fence: the answer records';
+  select * into r from public.desk_authorize_held_answer(
+    v_other, '00000000-0000-0000-0000-00000000c012'::uuid, 'SMkr2fence', '2026-12-04 08:05Z', 'Hi!', 'Hi!');
+  assert r.out_status = 'duplicate', 'r2 fence: a logged reply authorizes nothing, got ' || r.out_status;
+
+  -- A revoked send is no claim: the reply can go where its new state says.
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2revoked', '2026-12-04 08:06Z', 'Ok', 'Ok');
+  perform set_config('desk_test.revoked_outbound', r.out_outbound_id::text, false);
+end $$;
+reset role;
+update public.contact_phone_numbers set texting_enabled = false where phone_e164 = '+14785552102';
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c011'::uuid;
+  v_conversation uuid := (select held_conversation_id from public.outbound_client_texts
+    where relay_provider_message_id = 'SMkr2revoked');
+begin
+  assert (select out_status from public.desk_confirm_client_text(
+    current_setting('desk_test.revoked_outbound')::uuid, v_org)) = 'texting_off',
+    'r2 fence: revoked at the re-check';
+  assert public.desk_record_relay_reply(
+    'SMkr2revoked', 'Ok', '2026-12-04 08:06Z', 'rejected', 'held_not_sendable', null, null, null, v_conversation),
+    'r2 fence: a revoked send lets the rejection be logged';
+  assert not public.desk_record_relay_reply(
+    'SMkr2revoked', 'Ok', '2026-12-04 08:06Z', 'rejected', 'held_not_sendable', null, null, null, v_conversation),
+    'r2 fence: logged once';
+end $$;
+reset role;
+update public.contact_phone_numbers set texting_enabled = true where phone_e164 = '+14785552102';
+
+-- 31c. A send this attempt never confirmed is given back, so the reply's
+--      next delivery authorizes afresh; a confirmed one is kept.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c011'::uuid;
+  v_conversation uuid := (select id from public.held_conversations
+    where organization_id = '00000000-0000-0000-0000-00000000c011' order by number desc limit 1);
+  r record;
+  v_first uuid;
+begin
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2release', '2026-12-04 08:10Z', 'Sure', 'Sure');
+  v_first := r.out_outbound_id;
+  assert public.desk_release_held_answer(v_first), 'r2 release: released';
+  assert not exists (select 1 from public.outbound_client_texts where id = v_first), 'r2 release: gone';
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2release', '2026-12-04 08:10:05Z', 'Sure', 'Sure');
+  assert r.out_status = 'authorized', 'r2 release: authorized afresh, got ' || r.out_status;
+  perform public.desk_confirm_client_text(r.out_outbound_id, v_org);
+  assert not public.desk_release_held_answer(r.out_outbound_id), 'r2 release: a confirmed send is kept';
+  assert (select outcome from public.outbound_client_texts where id = r.out_outbound_id) = 'sending',
+    'r2 release: still sending';
+end $$;
+reset role;
+
+-- 31d. The daily backstop: a stale answer send with no log row is revoked
+--      (never confirmed) or recorded as uncertain (cut off mid-send); a
+--      fresh or logged one is left alone. Nothing is ever sent.
+reset role;
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c013', 'Endframe', 'endframe');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c013', 'Laurie', '+14785552301');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c013'::uuid;
+  v_conversation uuid;
+  r record;
+  v_never uuid;
+  v_cut uuid;
+  v_later timestamptz := now() + interval '1 hour';
+  -- Confirming stamps sending_at with now(): a minute before it, the cut-off send is fresh.
+  v_fresh timestamptz := now() - interval '1 minute';
+  v_ids uuid[];
+begin
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SMr2stale1', '+14785552301', '2026-11-01 07:00Z', v_org, 'quote?', '2026-10-30 07:00Z');
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2never', '2026-11-01 07:01Z', '#H9 Tomorrow', 'Tomorrow');
+  v_never := r.out_outbound_id;
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2cut', '2026-11-01 07:02Z', '#H9 500 flat', '500 flat');
+  v_cut := r.out_outbound_id;
+  perform public.desk_confirm_client_text(v_cut, v_org);
+
+  select array_agg(out_outbound_id) into v_ids from public.desk_list_stale_held_answers(v_fresh);
+  assert v_never = any(v_ids) and not v_cut = any(v_ids), 'r2 backstop: only what is past the reservation is listed';
+  select array_agg(out_outbound_id order by out_outbound_id) into v_ids
+  from public.desk_list_stale_held_answers(v_later);
+  assert v_never = any(v_ids) and v_cut = any(v_ids), 'r2 backstop: both listed once stale';
+
+  select * into r from public.desk_settle_stale_held_answer(v_cut, v_fresh, null, v_later);
+  assert r.out_status = 'skipped', 'r2 backstop: a fresh send is skipped, got ' || r.out_status;
+
+  select * into r from public.desk_settle_stale_held_answer(v_never, v_later, null, v_later);
+  assert r.out_status = 'not_sent' and r.out_held_conversation_id = v_conversation and r.out_state = 'held',
+    'r2 backstop: never confirmed is not sent, got ' || r.out_status;
+  assert (select outcome from public.outbound_client_texts where id = v_never) = 'revoked',
+    'r2 backstop: revoked';
+  assert (select outcome || '/' || reason || '/' || body from public.relay_replies
+          where provider_message_id = 'SMkr2never') = 'rejected/held_not_sendable/#H9 Tomorrow',
+    'r2 backstop: the reply is logged as not sendable';
+
+  select * into r from public.desk_settle_stale_held_answer(v_cut, v_later, null, v_later);
+  assert r.out_status = 'uncertain' and r.out_state = 'answered', 'r2 backstop: cut off is uncertain, got '
+    || r.out_status;
+  assert (select ha.body from public.held_answers ha join public.relay_replies rr on rr.id = ha.relay_reply_id
+          where rr.provider_message_id = 'SMkr2cut') = '500 flat', 'r2 backstop: the answer is recorded';
+  assert (select state from public.held_conversations where id = v_conversation) = 'answered',
+    'r2 backstop: answered';
+
+  select * into r from public.desk_settle_stale_held_answer(v_cut, v_later, null, v_later);
+  assert r.out_status = 'skipped', 'r2 backstop: settled once';
+  assert not exists (select 1 from public.desk_list_stale_held_answers(v_later) s
+                     where s.out_outbound_id in (v_never, v_cut)), 'r2 backstop: nothing left to list';
+end $$;
+reset role;
+
+-- 31e. The answer's re-check reads the conversation under the client's
+--      intake lock and the conversation's row (desk_hold_client_text's
+--      order): an approve still open makes it wait, then see 'approved'.
+--      The other order: a re-check still open makes the approve wait. No
+--      deadlock either way.
+reset role;
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-00000000c014', 'Maleant', 'maleant');
+insert into public.contact_phone_numbers (organization_id, contact_name, phone_e164)
+values ('00000000-0000-0000-0000-00000000c014', 'Jack', '+14785552401');
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c014'::uuid;
+  v_conversation uuid;
+  r record;
+begin
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SMr2lock1', '+14785552401', '2026-12-04 07:00Z', v_org, 'conjoined?', '2026-12-01 07:00Z');
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2lock1', '2026-12-04 07:01Z', 'No', 'No');
+  perform set_config('desk_test.lock_conversation', v_conversation::text, false);
+  perform set_config('desk_test.lock_outbound', r.out_outbound_id::text, false);
+end $$;
+reset role;
+begin;
+set local role service_role;
+select * from public.desk_approve_held_conversation(current_setting('desk_test.lock_conversation')::uuid,
+  null, null, null, '00000000-0000-0000-0000-0000000000a1'::uuid, '{}'::jsonb, null, null,
+  '2026-12-04 07:02Z') \g /dev/null
+select dblink_connect('racer5', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer5', format($q$
+  select out_status from public.desk_confirm_client_text(%L::uuid, '00000000-0000-0000-0000-00000000c014'::uuid)
+$q$, current_setting('desk_test.lock_outbound'))) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer5') = 1, 'r2 confirm lock: the re-check waits for the approve';
+end $$;
+commit;
+do $$
+declare
+  v_status text;
+begin
+  select out_status into v_status from dblink_get_result('racer5') as t(out_status text);
+  assert v_status = 'revoked', 'r2 confirm lock: the re-check sees the approval, got ' || coalesce(v_status, 'null');
+end $$;
+select dblink_disconnect('racer5') \g /dev/null
+
+-- The other order: a re-check still open, then an ignore waits for it.
+reset role;
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c014'::uuid;
+  v_conversation uuid;
+  r record;
+begin
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SMr2lock2', '+14785552401', '2026-12-04 08:00Z', v_org, 'and now?', '2026-12-04 07:59Z');
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2lock2', '2026-12-04 08:01Z', 'Yes', 'Yes');
+  perform set_config('desk_test.lock_conversation', v_conversation::text, false);
+  perform set_config('desk_test.lock_outbound', r.out_outbound_id::text, false);
+end $$;
+reset role;
+begin;
+set local role service_role;
+select * from public.desk_confirm_client_text(current_setting('desk_test.lock_outbound')::uuid,
+  '00000000-0000-0000-0000-00000000c014'::uuid) \g /dev/null
+select dblink_connect('racer6', current_setting('desk_test.dsn')) \g /dev/null
+select dblink_send_query('racer6', format($q$
+  select public.desk_ignore_held_conversation(%L::uuid, null, null, null,
+    '00000000-0000-0000-0000-0000000000a1'::uuid, '2026-12-04 08:02Z')
+$q$, current_setting('desk_test.lock_conversation'))) \g /dev/null
+select pg_sleep(0.5) \g /dev/null
+do $$
+begin
+  assert dblink_is_busy('racer6') = 1, 'r2 confirm lock: the ignore waits for the re-check';
+end $$;
+commit;
+do $$
+declare
+  v_result text;
+begin
+  select res into v_result from dblink_get_result('racer6') as t(res text);
+  assert v_result = 'ignored', 'r2 confirm lock: the ignore lands after, got ' || coalesce(v_result, 'null');
+end $$;
+select dblink_disconnect('racer6') \g /dev/null
+
+-- 31f. An approve that landed while the answer was in flight: the answer
+--      is also Kyle's public message on the Ticket, never sent again.
+set role service_role;
+do $$
+declare
+  v_org uuid := '00000000-0000-0000-0000-00000000c013'::uuid;
+  v_kyle uuid := '00000000-0000-0000-0000-0000000000a1'::uuid;
+  v_conversation uuid;
+  v_ticket uuid;
+  r record;
+begin
+  select (out_conversation ->> 'id')::uuid into v_conversation from public.desk_hold_client_text(
+    'SMr2late1', '+14785552301', '2026-12-04 09:00Z', v_org, 'invoice?', '2026-12-01 09:00Z');
+  select * into r from public.desk_authorize_held_answer(
+    v_conversation, v_org, 'SMkr2late', '2026-12-04 09:01Z', 'Sent it', 'Sent it');
+  assert (select out_status from public.desk_confirm_client_text(r.out_outbound_id, v_org)) = 'confirmed',
+    'r2 late approve: confirmed';
+  select (out_ticket ->> 'id')::uuid into v_ticket from public.desk_approve_held_conversation(
+    v_conversation, null, null, null, v_kyle, '{}'::jsonb, null, null, '2026-12-04 09:02Z');
+  assert public.desk_answer_held_conversation(
+    'SMkr2late', 'Sent it', '2026-12-04 09:01Z', v_conversation, 'Sent it', r.out_outbound_id,
+    '2026-12-04 09:03Z', v_kyle) = 'approved', 'r2 late approve: recorded on the approved conversation';
+  assert (select count(*) from public.ticket_messages
+          where ticket_id = v_ticket and body = 'Sent it' and author_id = v_kyle and visibility = 'public'
+            and not is_system) = 1, 'r2 late approve: posted as Kyle''s public message';
+  assert (select ticket_id is not distinct from v_ticket and message_id is not null from public.relay_replies
+          where provider_message_id = 'SMkr2late'), 'r2 late approve: the reply links the message';
+end $$;
+reset role;
+
+-- 31g. The new functions are service-role only.
+do $$
+declare
+  v_fn text;
+begin
+  foreach v_fn in array array[
+    'public.desk_lock_relay_reply(text)',
+    'public.desk_fence_relay_reply(text)',
+    'public.desk_record_relay_reply(text, text, timestamptz, text, text, uuid, uuid, uuid, uuid)',
+    'public.desk_release_held_answer(uuid)',
+    'public.desk_list_stale_held_answers(timestamptz)',
+    'public.desk_settle_stale_held_answer(uuid, timestamptz, uuid, timestamptz)'
+  ] loop
+    assert has_function_privilege('service_role', v_fn, 'execute'), v_fn || ': service_role runs it';
+    assert not has_function_privilege('authenticated', v_fn, 'execute'), v_fn || ': authenticated cannot';
+    assert not has_function_privilege('anon', v_fn, 'execute'), v_fn || ': anon cannot';
+  end loop;
+  assert not has_table_privilege('authenticated', 'public.outbound_client_texts', 'delete'),
+    'authenticated cannot delete client texts';
+end $$;
 
 \o
 select 'ticket_desk database tests passed';

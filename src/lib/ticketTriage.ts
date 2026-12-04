@@ -255,6 +255,10 @@ export function formatTriageNote(
 }
 
 /** The per-ticket prompt. Exported for tests. */
+
+/** How much of a Ticket's description triage reads. */
+export const TRIAGE_DESCRIPTION_MAX_CHARS = 5000;
+
 export function buildTriageUserPrompt(input: TicketTriageInput): string {
   const lines = [
     `Organization: ${input.organizationName}`,
@@ -285,7 +289,7 @@ export function buildTriageUserPrompt(input: TicketTriageInput): string {
     lines.push("", "Project scope: none provided");
   }
 
-  lines.push("", `Title: ${input.title}`, "", "Description:", input.description.slice(0, 5000));
+  lines.push("", `Title: ${input.title}`, "", "Description:", input.description.slice(0, TRIAGE_DESCRIPTION_MAX_CHARS));
   return lines.join("\n");
 }
 

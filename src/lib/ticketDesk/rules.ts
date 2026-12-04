@@ -227,7 +227,7 @@ const heldAnswerRefusalPhrases: Record<HeldAnswerRefusal, string> = {
  * Texted to Kyle (a notice, not an alert) when his answer to a held text
  * wasn't sent: it names the client and why. A held conversation is still
  * waiting, so it says how to approve instead; an answered one stays
- * answered.
+ * answered; an approved one (the daily backstop) is a Ticket now.
  */
 export function formatHeldAnswerNotSentNotice(
   conversation: { number: number; organizationName: string; state: HeldConversationState },
@@ -235,9 +235,16 @@ export function formatHeldAnswerNotSentNotice(
 ): string {
   const label = heldLabel(conversation.number);
   const notSent = `Not sent: I couldn't text your answer to ${conversation.organizationName} because ${heldAnswerRefusalPhrases[reason]}.`;
-  return conversation.state === "answered"
-    ? `${notSent} ${label} stays answered.`
-    : `${notSent} ${label} is still waiting. Reply #ok ${label} to make it a ticket.`;
+  switch (conversation.state) {
+    case "answered":
+      return `${notSent} ${label} stays answered.`;
+    case "approved":
+      return `${notSent} ${label} is a ticket now, so reply there.`;
+    case "ignored":
+      return `${notSent} You dismissed ${label}.`;
+    default:
+      return `${notSent} ${label} is still waiting. Reply #ok ${label} to make it a ticket.`;
+  }
 }
 
 /**
@@ -291,4 +298,36 @@ export function providerOutcomeUncertain(error: unknown): boolean {
     error && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
   if (typeof status !== "number" || !Number.isInteger(status)) return true;
   return UNCERTAIN_PROVIDER_STATUSES.has(status);
+}
+
+/**
+ * What triage reads for a Ticket approved from a held conversation: every
+ * held text, oldest first, within `limit` characters, so a long early text
+ * never crowds out the later ones. Each text gets a fair share (a short
+ * one's unused share goes to the rest); a text over its share keeps its
+ * start and end and loses the middle.
+ */
+export function heldTextsTriageDescription(bodies: string[], limit: number): string {
+  const separator = "\n\n";
+  const whole = bodies.join(separator);
+  if (whole.length <= limit) return whole;
+  let available = Math.max(0, limit - separator.length * (bodies.length - 1));
+  const shares = new Array<number>(bodies.length).fill(0);
+  // Shortest first: each takes what it needs up to an even split of what is left.
+  const order = bodies.map((body, index) => index).sort((a, b) => bodies[a].length - bodies[b].length);
+  for (const [position, index] of order.entries()) {
+    const share = Math.floor(available / (order.length - position));
+    shares[index] = Math.min(bodies[index].length, share);
+    available -= shares[index];
+  }
+  return bodies.map((body, index) => trimMiddle(body, shares[index])).join(separator);
+}
+
+function trimMiddle(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const marker = " … ";
+  if (max <= marker.length + 1) return text.slice(0, max);
+  const keep = max - marker.length;
+  const head = Math.ceil(keep / 2);
+  return `${text.slice(0, head)}${marker}${text.slice(text.length - (keep - head))}`;
 }
