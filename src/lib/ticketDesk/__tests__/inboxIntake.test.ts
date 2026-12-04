@@ -385,17 +385,4 @@ describe("ticket desk: Kyle's alert about a client text", () => {
     expect(world.sms.sent).toEqual([]);
     expect(world.store.conversationFor("org-1")).toHaveLength(1);
   });
-
-  it("never routes a Relay reply to a pending text's alert", async () => {
-    const { desk, sms, store } = setup();
-    store.seedTicket({ organizationId: "org-1", status: "done" });
-    await desk.receiveClientText(text("got it, thanks"));
-    sms.sent.length = 0;
-
-    const reply = await desk.receiveRelayReply({ body: "You're welcome!", providerMessageId: "SMkyle1" });
-
-    expect(reply).toEqual({ status: "rejected", reason: "pending_text" });
-    expect(sms.sent.map((message) => message.to)).toEqual([testKylePhone]);
-    expect(store.messages).toEqual([]);
-  });
 });

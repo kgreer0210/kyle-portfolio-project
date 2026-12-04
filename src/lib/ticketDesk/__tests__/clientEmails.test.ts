@@ -56,16 +56,21 @@ describe("ticket desk: email fallback for a client with no portal members", () =
     ]);
   });
 
-  it("emails Kyle's Relay reply to the primary contact when the text fails", async () => {
+  it("emails Kyle's reply to the primary contact when the text fails", async () => {
     const world = setup();
-    await textTicket(world);
-    // Jane follows up, so Kyle's latest alert is about her Ticket.
+    const ticket = await textTicket(world);
     await world.desk.receiveClientText({ from: janePhone, body: "any news?", providerMessageId: "SMin2", mediaCount: 0 });
     world.sms.failing = true;
 
-    const result = await world.desk.receiveRelayReply({ body: "On it", providerMessageId: "SMkyle1" });
+    const result = await world.desk.recordKyleReply({
+      ticketId: ticket.id,
+      author: kyle,
+      body: "On it",
+      channel: "text",
+      visibility: "public",
+    });
 
-    expect(result).toMatchObject({ status: "relayed" });
+    expect(result).toMatchObject({ status: "posted" });
     expect(world.mailer.sentOf("reply")).toEqual([
       expect.objectContaining({ to: ["jane@acme.com"], audience: "direct", body: "On it" }),
     ]);
