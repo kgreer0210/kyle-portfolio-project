@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderToString } from "react-dom/server";
 import Header from "../Header";
+import { HIDDEN_OPACITY } from "@/test/hiddenStyle";
 
 vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
 
@@ -14,7 +15,7 @@ describe("Header entrance", () => {
     const header = doc.querySelector("header");
     expect(header).not.toBeNull();
     const style = header!.getAttribute("style") ?? "";
-    expect(style).not.toMatch(/opacity:\s*0(?![.\d])/);
+    expect(style).not.toMatch(HIDDEN_OPACITY);
     expect(style).not.toMatch(/translateY\(-/);
   });
 });

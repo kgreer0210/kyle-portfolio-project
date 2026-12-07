@@ -20,8 +20,7 @@ import ProjectsClient from "../projects/ProjectsClient";
 import ServicesClient from "../services/ServicesClient";
 import WebsiteDesignMiddleGeorgiaClient from "../website-design-middle-georgia/WebsiteDesignMiddleGeorgiaClient";
 import { projects } from "../../data/projects";
-
-const HIDDEN_STYLE = /opacity:\s*0(?![.\d])|visibility:\s*hidden|display:\s*none/;
+import { HIDDEN_STYLE } from "@/test/hiddenStyle";
 
 const PAGES: Array<{
   name: string;

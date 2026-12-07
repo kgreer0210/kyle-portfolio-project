@@ -7,6 +7,7 @@ import { renderToString } from "react-dom/server";
 import HomeClient from "../HomeClient";
 import { CONSULT_CALL_URL } from "../../data/contact";
 import { getFeaturedProjects } from "../../data/projects";
+import { HIDDEN_OPACITY } from "@/test/hiddenStyle";
 
 const sendGAEvent = vi.hoisted(() => vi.fn());
 vi.mock("@next/third-parties/google", () => ({ sendGAEvent }));
@@ -55,7 +56,7 @@ describe("home page server HTML", () => {
     const h1 = serverDocument().querySelector("h1");
     expect(h1).not.toBeNull();
     for (let el: Element | null = h1; el; el = el.parentElement) {
-      expect(el.getAttribute("style") ?? "").not.toMatch(/opacity:\s*0(?![.\d])/);
+      expect(el.getAttribute("style") ?? "").not.toMatch(HIDDEN_OPACITY);
     }
   });
 

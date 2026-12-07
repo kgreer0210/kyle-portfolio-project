@@ -20,8 +20,7 @@ import Footer from "@/components/Footer";
 import { SMS_CONSENT_TEXT, SMS_CONSENT_VERSION } from "@/data/smsConsent";
 import { NextRequest } from "next/server";
 import { handleSmsPageRequest, SMS_FORM_NOTICE_HEADER } from "@/lib/smsFormNotice";
-
-const HIDDEN_STYLE = /opacity:\s*0(?![.\d])|visibility:\s*hidden|display:\s*none/;
+import { HIDDEN_STYLE } from "@/test/hiddenStyle";
 
 /** Server HTML only: what a browser shows with JavaScript disabled. */
 function serverDocument(element: ReactElement, pathname: string) {

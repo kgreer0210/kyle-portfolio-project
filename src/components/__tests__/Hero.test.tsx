@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
 import Hero from "../Hero";
 import { CONSULT_CALL_URL } from "../../data/contact";
+import { HIDDEN_STYLE } from "@/test/hiddenStyle";
 
 const sendGAEvent = vi.hoisted(() => vi.fn());
 vi.mock("@next/third-parties/google", () => ({ sendGAEvent }));
@@ -29,7 +30,7 @@ describe("Hero server HTML", () => {
     for (let el: Element | null = h1; el; el = el.parentElement) {
       const style = el.getAttribute("style") ?? "";
       expect(style, `<${el.tagName.toLowerCase()}> style`).not.toMatch(
-        /opacity:\s*0(?![.\d])|visibility:\s*hidden|display:\s*none/,
+        HIDDEN_STYLE,
       );
       expect(el.hasAttribute("hidden")).toBe(false);
     }
