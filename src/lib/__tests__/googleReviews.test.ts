@@ -16,7 +16,7 @@ const fetchMock = vi.fn<typeof fetch>();
 
 type GoogleReview = {
   reviewId: string;
-  reviewer: { displayName: string };
+  reviewer: { displayName?: string; isAnonymous?: boolean };
   starRating: string;
   comment?: string;
   createTime: string;
@@ -310,19 +310,22 @@ describe("loadGoogleReviews", () => {
     expect(captureMessage).not.toHaveBeenCalled();
   });
 
-  it("follows the next page only until it has ten reviews with text", async () => {
+  it("reads every page so a newer review on a later page still makes the ten", async () => {
     let page = 0;
     fetchMock.mockImplementation(async (input) => {
       const url = new URL(String(input));
       if (url.hostname === "oauth2.googleapis.com") return json({ access_token: "access-token" });
       page++;
       return json({
+        // Google orders by update time: ten recently edited older reviews first.
         reviews:
           page === 1
-            ? [review("blank", "Rating Only", "2026-01-01T00:00:00Z")]
-            : [review("r2", "Pat", "2026-01-02T00:00:00Z", "Found on page two.")],
+            ? Array.from({ length: 10 }, (_, i) =>
+                review(`old${i}`, `Old ${i}`, `2024-01-${String(i + 1).padStart(2, "0")}T00:00:00Z`, "Older."),
+              )
+            : [review("newest", "Pat", "2026-11-01T00:00:00Z", "Found on page two.")],
         averageRating: 5,
-        totalReviewCount: 2,
+        totalReviewCount: 11,
         nextPageToken: page === 1 ? "next page" : undefined,
       });
     });
@@ -331,9 +334,58 @@ describe("loadGoogleReviews", () => {
       GOOGLE_GBP_ACCOUNT_ID: "1",
       GOOGLE_GBP_LOCATION_ID: "2",
     });
-    expect(result.reviews.map((r) => r.id)).toEqual(["r2"]);
+    expect(result.reviews[0]?.id).toBe("newest");
+    expect(result.reviews).toHaveLength(10);
     expect(requestedUrls().at(-1)).toBe(
       "https://mybusiness.googleapis.com/v4/accounts/1/locations/2/reviews?pageSize=50&pageToken=next%20page",
     );
+  });
+
+  it("follows pages of accounts and locations during discovery", async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const token = url.searchParams.get("pageToken");
+      if (url.hostname === "oauth2.googleapis.com") return json({ access_token: "access-token" });
+      if (url.hostname === "mybusinessaccountmanagement.googleapis.com") {
+        return token
+          ? json({ accounts: [{ name: "accounts/2" }] })
+          : json({ accounts: [{ name: "accounts/1" }], nextPageToken: "acc" });
+      }
+      if (url.hostname === "mybusinessbusinessinformation.googleapis.com") {
+        if (url.pathname.includes("accounts/1")) return json({ locations: [] });
+        return token
+          ? json({ locations: [{ name: "locations/9" }] })
+          : json({ locations: [], nextPageToken: "loc" });
+      }
+      return json({
+        reviews: [review("r1", "Pat", "2026-01-01T00:00:00Z", "Nice.")],
+        averageRating: 5,
+        totalReviewCount: 1,
+      });
+    });
+    const result = await loadGoogleReviews(ENV);
+    expect(result.status).toBe("live");
+    expect(requestedUrls().at(-1)).toBe(
+      "https://mybusiness.googleapis.com/v4/accounts/2/locations/9/reviews?pageSize=50",
+    );
+  });
+
+  it("keeps a text review from an anonymous reviewer without matching the overlay", async () => {
+    fakeGoogle({
+      reviews: [
+        {
+          reviewId: "anon",
+          reviewer: { isAnonymous: true } as GoogleReview["reviewer"],
+          starRating: "FIVE",
+          comment: "Great experience.",
+          createTime: "2026-01-01T00:00:00Z",
+        },
+      ],
+    });
+    const { status, reviews } = await loadGoogleReviews(ENV);
+    expect(status).toBe("live");
+    expect(reviews).toEqual([
+      { id: "anon", name: "A Google user", quote: "Great experience.", rating: 5, date: "2026-01-01T00:00:00Z" },
+    ]);
   });
 });

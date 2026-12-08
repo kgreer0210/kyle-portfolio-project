@@ -26,16 +26,22 @@ type Env = Record<string, string | undefined>;
 export const MAX_LIVE_REVIEWS = 10;
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
+const withPageToken = (url: string, pageToken?: string) =>
+  pageToken ? `${url}&pageToken=${encodeURIComponent(pageToken)}` : url;
 const ACCOUNTS_URL =
-  "https://mybusinessaccountmanagement.googleapis.com/v1/accounts";
+  "https://mybusinessaccountmanagement.googleapis.com/v1/accounts?pageSize=20";
 const LOCATIONS_URL = (account: string) =>
   `https://mybusinessbusinessinformation.googleapis.com/v1/${account}/locations?readMask=name&pageSize=100`;
-const REVIEWS_URL = (account: string, location: string, pageToken?: string) =>
-  `https://mybusiness.googleapis.com/v4/${account}/${location}/reviews?pageSize=50${
-    pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""
-  }`;
-/** Enough pages to find 10 reviews with text without unbounded paging. */
-const MAX_REVIEW_PAGES = 5;
+const REVIEWS_URL = (account: string, location: string) =>
+  `https://mybusiness.googleapis.com/v4/${account}/${location}/reviews?pageSize=50`;
+/**
+ * Upper bound on pages per list so a misbehaving API can't loop forever.
+ * Google orders reviews by update time, not creation time, so every page is
+ * read to find the newest ten; 20 pages is 1,000 reviews.
+ */
+const MAX_PAGES = 20;
+/** How Google itself labels a reviewer who chose to stay anonymous. */
+const ANONYMOUS_REVIEWER = "A Google user";
 const REQUEST_TIMEOUT_MS = 10_000;
 
 const STAR_RATINGS: Record<string, number> = {
@@ -61,7 +67,7 @@ class GoogleReviewsError extends Error {
 
 interface ApiReview {
   reviewId?: string;
-  reviewer?: { displayName?: string };
+  reviewer?: { displayName?: string; isAnonymous?: boolean };
   starRating?: string;
   comment?: string;
   createTime?: string;
@@ -100,6 +106,26 @@ async function requestJson<T>(
   } catch {
     throw new GoogleReviewsError(step, "invalid json", response.status);
   }
+}
+
+/** Every item across a paged list, following `nextPageToken`. */
+async function readAllPages<Page extends { nextPageToken?: string }>(
+  step: Step,
+  url: string,
+  init: RequestInit,
+): Promise<Page[]> {
+  const pages: Page[] = [];
+  let pageToken: string | undefined;
+  do {
+    const page = await requestJson<Page>(
+      step,
+      withPageToken(url, pageToken),
+      init,
+    );
+    pages.push(page);
+    pageToken = page.nextPageToken;
+  } while (pageToken && pages.length < MAX_PAGES);
+  return pages;
 }
 
 async function getAccessToken(
@@ -146,18 +172,23 @@ async function resolveLocation(
     };
   }
 
-  const { accounts } = await requestJson<{ accounts?: { name?: string }[] }>(
+  type AccountsPage = { accounts?: { name?: string }[]; nextPageToken?: string };
+  type LocationsPage = { locations?: { name?: string }[]; nextPageToken?: string };
+
+  const accountPages = await readAllPages<AccountsPage>(
     "accounts",
     ACCOUNTS_URL,
     { headers: authHeaders },
   );
   const found = new Map<string, string>();
-  for (const account of accounts ?? []) {
+  for (const account of accountPages.flatMap((p) => p.accounts ?? [])) {
     if (!account.name) continue;
-    const { locations } = await requestJson<{
-      locations?: { name?: string }[];
-    }>("locations", LOCATIONS_URL(account.name), { headers: authHeaders });
-    for (const location of locations ?? []) {
+    const locationPages = await readAllPages<LocationsPage>(
+      "locations",
+      LOCATIONS_URL(account.name),
+      { headers: authHeaders },
+    );
+    for (const location of locationPages.flatMap((p) => p.locations ?? [])) {
       if (location.name && !found.has(location.name)) {
         found.set(location.name, account.name);
       }
@@ -192,8 +223,8 @@ const overlayByName = new Map(
 
 function toTestimonial(review: ApiReview): Testimonial | null {
   const text = originalText(review.comment ?? "").trim();
-  const name = review.reviewer?.displayName?.trim();
-  if (!text || !name || !review.reviewId) return null;
+  if (!text || !review.reviewId) return null;
+  const name = review.reviewer?.displayName?.trim() || ANONYMOUS_REVIEWER;
 
   const paragraphs = text
     .split(/\n+/)
@@ -205,7 +236,10 @@ function toTestimonial(review: ApiReview): Testimonial | null {
     quote: paragraphs.length === 1 ? paragraphs[0]! : paragraphs,
   };
 
-  const curated = overlayByName.get(normalizeName(name));
+  const curated =
+    name === ANONYMOUS_REVIEWER
+      ? undefined
+      : overlayByName.get(normalizeName(name));
   if (curated?.role) result.role = curated.role;
   if (curated?.company) result.company = curated.company;
   // An excerpt only stands if the reviewer's current words still contain it.
@@ -235,33 +269,25 @@ async function fetchLiveReviews(
   const authHeaders = { authorization: `Bearer ${accessToken}` };
   const { account, location } = await resolveLocation(env, authHeaders);
 
-  const withText: Testimonial[] = [];
-  let summary: ReviewSummary | null = null;
-  let pageToken: string | undefined;
-  for (let page = 0; page < MAX_REVIEW_PAGES; page++) {
-    const body = await requestJson<ApiReviewsPage>(
-      "reviews",
-      REVIEWS_URL(account, location, pageToken),
-      { headers: authHeaders },
-    );
-    if (
-      summary === null &&
-      typeof body.averageRating === "number" &&
-      typeof body.totalReviewCount === "number" &&
-      body.totalReviewCount > 0
-    ) {
-      summary = {
-        averageRating: body.averageRating,
-        totalReviewCount: body.totalReviewCount,
-      };
-    }
-    for (const review of body.reviews ?? []) {
-      const testimonial = toTestimonial(review);
-      if (testimonial) withText.push(testimonial);
-    }
-    pageToken = body.nextPageToken;
-    if (!pageToken || withText.length >= MAX_LIVE_REVIEWS) break;
-  }
+  const pages = await readAllPages<ApiReviewsPage>(
+    "reviews",
+    REVIEWS_URL(account, location),
+    { headers: authHeaders },
+  );
+  const first = pages[0];
+  const summary: ReviewSummary | null =
+    typeof first?.averageRating === "number" &&
+    typeof first.totalReviewCount === "number" &&
+    first.totalReviewCount > 0
+      ? {
+          averageRating: first.averageRating,
+          totalReviewCount: first.totalReviewCount,
+        }
+      : null;
+  const withText = pages
+    .flatMap((p) => p.reviews ?? [])
+    .map(toTestimonial)
+    .filter((t): t is Testimonial => t !== null);
 
   if (withText.length === 0) return fallback("empty");
 

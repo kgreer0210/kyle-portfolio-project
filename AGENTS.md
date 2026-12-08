@@ -109,7 +109,9 @@ refresh token, and access token never leave that module.
   reads the v4 `accounts/{id}/locations/{id}/reviews` endpoint. Zero or several
   distinct locations count as a failure.
 - Shown: reviews with text, newest first, at most 10, with no star filter.
-  Rating-only reviews are skipped because there is nothing to quote.
+  Rating-only reviews are skipped because there is nothing to quote. Every
+  page is read (Google orders by update time, not creation time), and an
+  anonymous reviewer shows as "A Google user" with no overlay.
 - `src/data/testimonials.ts` is both the fallback list and the overlay: a live
   review whose reviewer name matches an entry (ignoring case and spacing)
   gains that entry's role, company, and excerpt. An excerpt that is no longer a
