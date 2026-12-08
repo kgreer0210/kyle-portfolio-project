@@ -48,14 +48,29 @@ export interface Skill {
   skills: string;
 }
 
+/**
+ * A Google review as the site shows it. Live reviews come from the Google
+ * Business Profile; the static list in `src/data/testimonials.ts` is both the
+ * fallback and the overlay that adds role, company, and excerpt by name.
+ */
 export interface Testimonial {
-  id: number;
+  id: number | string;
   name: string;
   role?: string;
   quote: string | string[];
   /** A short verbatim substring of `quote`, shown before the full review. */
   excerpt?: string;
-  company: string;
+  company?: string;
+  /** Star rating, 1 to 5. Omitted when unknown. */
+  rating?: number;
+  /** When the review was left, as an ISO 8601 date. Omitted when unknown. */
+  date?: string;
+}
+
+/** The Google Business Profile's overall rating, shown only on live data. */
+export interface ReviewSummary {
+  averageRating: number;
+  totalReviewCount: number;
 }
 
 export interface NavItem {

@@ -36,4 +36,12 @@ describe("TestimonialAuthor", () => {
       expect(lines).toEqual(["Nick Morgan", "Mid-State Baptist Association"]);
     },
   );
+
+  it("shows only the name for a reviewer outside the curated list", () => {
+    const { container } = render(<TestimonialAuthor name="Brand New" />);
+    const lines = Array.from(container.querySelectorAll("p")).map(
+      (p) => p.textContent,
+    );
+    expect(lines).toEqual(["Brand New"]);
+  });
 });

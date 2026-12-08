@@ -95,6 +95,36 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
 `diagnostic-questions.md` keeps its historical filename but now contains the
 visitor-intent response guide. Do not rename it without updating the loader.
 
+### Google reviews on the homepage
+
+The homepage carousel shows live Google reviews from the KYGR Solutions
+Google Business Profile (a service-area business). `src/app/page.tsx` calls
+`loadGoogleReviews()` in `src/lib/googleReviews.ts` on the server and passes
+plain review data to `HomeClient` and `Testimonials`; the OAuth client secret,
+refresh token, and access token never leave that module.
+
+- The server exchanges `GOOGLE_GBP_REFRESH_TOKEN` for an access token, then
+  finds the account and location by listing them (or uses
+  `GOOGLE_GBP_ACCOUNT_ID` and `GOOGLE_GBP_LOCATION_ID` when both are set) and
+  reads the v4 `accounts/{id}/locations/{id}/reviews` endpoint. Zero or several
+  distinct locations count as a failure.
+- Shown: reviews with text, newest first, at most 10, with no star filter.
+  Rating-only reviews are skipped because there is nothing to quote. Every
+  page is read (Google orders by update time, not creation time), and an
+  anonymous reviewer shows as "A Google user" with no overlay.
+- `src/data/testimonials.ts` is both the fallback list and the overlay: a live
+  review whose reviewer name matches an entry (ignoring case and spacing)
+  gains that entry's role, company, and excerpt. An excerpt that is no longer a
+  verbatim part of the live text is dropped and the full review shows.
+- Cards show stars and the month and year (UTC). The header adds "Rated X out
+  of 5 across N Google reviews" on live data only. Never imply Google partners
+  with, sponsors, or endorses KYGR Solutions LLC.
+- `page.tsx` sets `revalidate = 86400`. Missing credentials (Preview, local)
+  fall back to the static list quietly. Real failures send a Sentry warning
+  tagged with only the step, reason, and HTTP status. A failed background
+  refresh throws so Next keeps serving the last good page; the build never
+  throws, so a deploy shows the static list if Google is down.
+
 ### Legal pages and SMS consent (A2P 10DLC)
 
 `/privacy`, `/terms` (SMS program terms at `#sms-terms`), and `/sms` are what
@@ -1052,6 +1082,9 @@ Secret:
 - `NOTION_API_TOKEN` (Notion internal integration token, shared with the HQ
   Tasks database; server-only)
 - `CRON_SECRET` (bearer secret for `/api/cron/*`; Vercel Cron sends it)
+- `GOOGLE_GBP_CLIENT_ID`, `GOOGLE_GBP_CLIENT_SECRET`,
+  `GOOGLE_GBP_REFRESH_TOKEN` (Google Business Profile OAuth, scope
+  `business.manage`; server-only, Production only)
 
 Names checked against `process.env` reads:
 
@@ -1075,6 +1108,10 @@ Names checked against `process.env` reads:
 - Notion sync reads `NOTION_API_TOKEN` (secret) and `NOTION_TASKS_DATABASE_ID`
   (non-secret: the HQ Tasks database ID) in `src/lib/notionTasks.ts`. Both are
   optional; sync is off until both are set.
+- Google reviews read the three `GOOGLE_GBP_*` secrets above plus the
+  optional non-secret `GOOGLE_GBP_ACCOUNT_ID` and `GOOGLE_GBP_LOCATION_ID` in
+  `src/lib/googleReviews.ts`. Without the secrets the homepage shows the static
+  reviews in `src/data/testimonials.ts`.
 - Sentry is not configured through environment variables.
 
 There is no `typecheck` script. CI and cloud agents typecheck with

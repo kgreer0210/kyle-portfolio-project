@@ -5,6 +5,8 @@ import { motion } from "motion/react";
 import { GOOGLE_REVIEWS_URL } from "../data/contact";
 import { testimonials } from "../data/testimonials";
 import { useReveal } from "../lib/motionPresets";
+import type { ReviewSummary, Testimonial } from "../types";
+import ReviewMeta from "./ReviewMeta";
 import TestimonialAuthor from "./TestimonialAuthor";
 
 // Horizontal distance (px) a touch must travel to count as a swipe.
@@ -15,22 +17,39 @@ const focusRing =
 
 const arrowButtonClass = `p-2 md:p-3 rounded-full bg-oxford-blue/80 border border-penn-blue text-blue-ncs hover:bg-oxford-blue hover:border-blue-ncs transition-colors duration-300 shadow-lg min-w-[44px] min-h-[44px] flex items-center justify-center ${focusRing}`;
 
-export default function Testimonials() {
+type TestimonialsProps = {
+  /** Live Google reviews, or the static list when they aren't available. */
+  reviews?: readonly Testimonial[];
+  /** The profile's overall rating; only passed with live reviews. */
+  summary?: ReviewSummary | null;
+};
+
+function summaryText({ averageRating, totalReviewCount }: ReviewSummary) {
+  const noun = totalReviewCount === 1 ? "Google review" : "Google reviews";
+  return `Rated ${averageRating.toFixed(1)} out of 5 across ${totalReviewCount} ${noun}`;
+}
+
+export default function Testimonials({
+  reviews = testimonials,
+  summary = null,
+}: TestimonialsProps = {}) {
   // One reveal for the whole section: short travel, strong ease-out.
   const { section } = useReveal();
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [expandedIds, setExpandedIds] = useState<ReadonlySet<number>>(
+  const [expandedIds, setExpandedIds] = useState<
+    ReadonlySet<Testimonial["id"]>
+  >(
     () => new Set(),
   );
   const idPrefix = useId();
   const touchStart = useRef<{ x: number; y: number } | null>(null);
-  const total = testimonials.length;
+  const total = reviews.length;
 
   const goToSlide = (index: number) => {
     setCurrentIndex(((index % total) + total) % total);
   };
 
-  const toggleExpanded = (id: number) => {
+  const toggleExpanded = (id: Testimonial["id"]) => {
     setExpandedIds((previous) => {
       const next = new Set(previous);
       if (next.has(id)) {
@@ -85,6 +104,11 @@ export default function Testimonials() {
           These are reviews my clients left on Google, in their own words.
           I&apos;m happy to share more on a call.
         </p>
+        {summary ? (
+          <p className="mt-3 text-text-primary font-semibold">
+            {summaryText(summary)}
+          </p>
+        ) : null}
       </div>
 
       <div className="flex justify-center">
@@ -123,7 +147,7 @@ export default function Testimonials() {
               </button>
 
               <div className="flex items-center">
-                {testimonials.map((testimonial, index) => {
+                {reviews.map((testimonial, index) => {
                   const isActive = index === currentIndex;
                   return (
                     <button
@@ -186,7 +210,7 @@ export default function Testimonials() {
               touchStart.current = null;
             }}
           >
-            {testimonials.map((testimonial, index) => {
+            {reviews.map((testimonial, index) => {
               const isActive = index === currentIndex;
               const paragraphs = Array.isArray(testimonial.quote)
                 ? testimonial.quote
@@ -214,6 +238,11 @@ export default function Testimonials() {
                   >
                     <path d="M14.017 21v-7.391c0-5.704 3.731-9.57 8.983-10.609l.996 2.151c-2.432.917-3.995 3.638-3.995 5.849h4v10h-9.984zm-14.017 0v-7.391c0-5.704 3.748-9.57 9-10.609l.996 2.151c-2.432.917-3.995 3.638-3.995 5.849h3.983v10h-9.984z" />
                   </svg>
+
+                  <ReviewMeta
+                    rating={testimonial.rating}
+                    date={testimonial.date}
+                  />
 
                   <div className="mb-6 flex flex-col">
                     <blockquote
