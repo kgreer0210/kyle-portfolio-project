@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import axe from "axe-core";
 import Testimonials from "../Testimonials";
 import { GOOGLE_REVIEWS_URL } from "../../data/contact";
+import type { Testimonial } from "../../types";
 
 vi.mock("motion/react", () => import("@/test/motionMock"));
 
@@ -147,5 +148,95 @@ describe("Testimonials", () => {
       },
     });
     expect(results.violations).toEqual([]);
+  });
+
+  describe("with live Google reviews", () => {
+    const live: Testimonial[] = [
+      {
+        id: "a",
+        name: "Pat Client",
+        quote: "Kyle built exactly what I needed.",
+        rating: 5,
+        date: "2026-03-04T15:00:00Z",
+      },
+      {
+        id: "b",
+        name: "Sam Owner",
+        role: "Owner",
+        company: "Sam's Shop",
+        quote: "Solid work.",
+        rating: 4,
+        date: "2025-12-31T23:30:00Z",
+      },
+    ];
+
+    it("shows each card's stars and the month and year it was left", () => {
+      const { container } = render(
+        <Testimonials
+          reviews={live}
+          summary={{ averageRating: 4.9, totalReviewCount: 7 }}
+        />,
+      );
+      const [pat, sam] = Array.from(container.querySelectorAll("figure"));
+      expect(pat).toHaveTextContent("Kyle built exactly what I needed.");
+      expect(pat!.querySelector('[role="img"]')).toHaveAccessibleName(
+        "Rated 5 out of 5",
+      );
+      expect(pat).toHaveTextContent("March 2026");
+      expect(sam!.querySelector('[role="img"]')).toHaveAccessibleName(
+        "Rated 4 out of 5",
+      );
+      // Dates are shown in UTC so server and browser agree.
+      expect(sam).toHaveTextContent("December 2025");
+      expect(sam).toHaveTextContent("Sam's Shop");
+      expect(screen.getByRole("button", { name: "Go to testimonial 2 of 2" })).toBeInTheDocument();
+    });
+
+    it("shows the overall rating under the heading", () => {
+      render(
+        <Testimonials
+          reviews={live}
+          summary={{ averageRating: 4.9, totalReviewCount: 7 }}
+        />,
+      );
+      expect(
+        screen.getByText("Rated 4.9 out of 5 across 7 Google reviews"),
+      ).toBeInTheDocument();
+    });
+
+    it("uses the singular for a single review", () => {
+      render(
+        <Testimonials
+          reviews={live.slice(0, 1)}
+          summary={{ averageRating: 5, totalReviewCount: 1 }}
+        />,
+      );
+      expect(
+        screen.getByText("Rated 5.0 out of 5 across 1 Google review"),
+      ).toBeInTheDocument();
+    });
+
+    it("passes the carousel's accessibility checks", async () => {
+      const { container } = render(
+        <Testimonials
+          reviews={live}
+          summary={{ averageRating: 4.9, totalReviewCount: 7 }}
+        />,
+      );
+      const results = await axe.run(container, {
+        runOnly: { type: "tag", values: ["wcag2a", "wcag2aa"] },
+        rules: { "color-contrast": { enabled: false } },
+      });
+      expect(results.violations).toEqual([]);
+    });
+  });
+
+  it("leaves out the rating line, stars, and date when they are unknown", () => {
+    const { container } = render(<Testimonials />);
+    expect(screen.queryByText(/out of 5 across/)).toBeNull();
+    for (const slide of Array.from(container.querySelectorAll("figure"))) {
+      expect(slide.querySelector('[role="img"]')).toBeNull();
+      expect(slide.querySelector("time")).toBeNull();
+    }
   });
 });

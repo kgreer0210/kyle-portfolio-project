@@ -15,6 +15,7 @@ import {
   type CtaLocation,
 } from "../lib/analytics";
 import { useHoverMotion, useReveal } from "../lib/motionPresets";
+import type { ReviewSummary, Testimonial } from "../types";
 
 const MotionLink = motion.create(Link);
 
@@ -70,7 +71,17 @@ function SendMessageLink({
   );
 }
 
-export default function HomeClient() {
+type HomeClientProps = {
+  /** Live Google reviews from the server, or the static list as a fallback. */
+  reviews?: readonly Testimonial[];
+  /** Overall rating of the profile; only set when the reviews are live. */
+  reviewSummary?: ReviewSummary | null;
+};
+
+export default function HomeClient({
+  reviews,
+  reviewSummary = null,
+}: HomeClientProps = {}) {
   // Handle page refresh - always start at top and clear hash
   useEffect(() => {
     // If Supabase auth tokens land here (e.g. an invite/recovery link whose
@@ -403,7 +414,7 @@ export default function HomeClient() {
 
         {/* Testimonials */}
         <section className="py-20">
-          <Testimonials />
+          <Testimonials reviews={reviews} summary={reviewSummary} />
         </section>
 
         {/* Final CTA */}
