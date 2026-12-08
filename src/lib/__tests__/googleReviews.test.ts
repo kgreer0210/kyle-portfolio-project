@@ -423,12 +423,31 @@ describe("loadGoogleReviews", () => {
     expect(reviews.map((r) => r.id)).toEqual(["newer", "older", "undated"]);
   });
 
-  it("reports a failure instead of showing a partial list when pages never end", async () => {
+  it("reads past twenty pages when Google keeps returning new page tokens", async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === "oauth2.googleapis.com") return json({ access_token: "access-token" });
+      const page = Number(url.searchParams.get("pageToken") ?? "0");
+      return json({
+        reviews: [review(`r${page}`, "Pat", `2026-01-01T00:${String(page).padStart(2, "0")}:00Z`, "Nice.")],
+        nextPageToken: page < 24 ? String(page + 1) : undefined,
+      });
+    });
+    const result = await loadGoogleReviews({
+      ...ENV,
+      GOOGLE_GBP_ACCOUNT_ID: "1",
+      GOOGLE_GBP_LOCATION_ID: "2",
+    });
+    expect(result.status).toBe("live");
+    expect(result.reviews[0]?.id).toBe("r24");
+  });
+
+  it("reports a failure instead of looping when Google repeats a page token", async () => {
     fetchMock.mockImplementation(async (input) => {
       const url = new URL(String(input));
       if (url.hostname === "oauth2.googleapis.com") return json({ access_token: "access-token" });
       return json({
-        reviews: [review(`r${Math.random()}`, "Pat", "2026-01-01T00:00:00Z", "Nice.")],
+        reviews: [review("r1", "Pat", "2026-01-01T00:00:00Z", "Nice.")],
         nextPageToken: "more",
       });
     });
@@ -440,7 +459,7 @@ describe("loadGoogleReviews", () => {
     expect(result.status).toBe("failed");
     expect(captureMessage.mock.calls[0]?.[1]).toEqual({
       level: "warning",
-      tags: { google_reviews_step: "reviews", google_reviews_reason: "too many pages" },
+      tags: { google_reviews_step: "reviews", google_reviews_reason: "repeated page token" },
     });
   });
 
@@ -456,5 +475,19 @@ describe("loadGoogleReviews", () => {
     expect(result.status).toBe("live");
     expect(patched).not.toHaveBeenCalled();
     expect(original).toHaveBeenCalled();
+  });
+
+  it("leaves text alone when the translation markers are not Google's pair", async () => {
+    fakeGoogle({
+      reviews: [
+        review("r1", "Pat", "2026-01-02T00:00:00Z", "First take.\n(Original)\nLater update."),
+        review("r2", "Sam", "2026-01-01T00:00:00Z", "(Translated by Google) Very good (Original) Muy bueno"),
+      ],
+    });
+    const { reviews } = await loadGoogleReviews(ENV);
+    expect(reviews.map((r) => r.quote)).toEqual([
+      ["First take.", "(Original)", "Later update."],
+      "Muy bueno",
+    ]);
   });
 });

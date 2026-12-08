@@ -35,14 +35,20 @@ const LOCATIONS_URL = (account: string) =>
 const REVIEWS_URL = (account: string, location: string) =>
   `https://mybusiness.googleapis.com/v4/${account}/${location}/reviews?pageSize=50`;
 /**
- * Upper bound on pages per list so a misbehaving API can't loop forever.
  * Google orders reviews by update time, not creation time, so every page is
- * read to find the newest ten; 20 pages is 1,000 reviews.
+ * read to find the newest ten. A repeated page token fails the refresh; this
+ * cap (5,000 reviews) is only a last guard, and the overall deadline below
+ * bounds the time.
  */
-const MAX_PAGES = 20;
+const MAX_PAGES = 100;
 /** How Google itself labels a reviewer who chose to stay anonymous. */
 const ANONYMOUS_REVIEWER = "A Google user";
-const REQUEST_TIMEOUT_MS = 10_000;
+/**
+ * One deadline for the whole lookup, well under Next's 60-second static
+ * generation timeout, so a slow Google still lets the build render the
+ * static list.
+ */
+const LOOKUP_TIMEOUT_MS = 25_000;
 
 const STAR_RATINGS: Record<string, number> = {
   ONE: 1,
@@ -104,10 +110,7 @@ async function requestJson<T>(
 ): Promise<T> {
   let response: Response;
   try {
-    response = await unpatchedFetch()(url, {
-      ...init,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    response = await unpatchedFetch()(url, init);
   } catch {
     throw new GoogleReviewsError(step, "network error");
   }
@@ -128,6 +131,7 @@ async function readAllPages<Page extends { nextPageToken?: string }>(
   init: RequestInit,
 ): Promise<Page[]> {
   const pages: Page[] = [];
+  const seenTokens = new Set<string>();
   let pageToken: string | undefined;
   do {
     const page = await requestJson<Page>(
@@ -137,9 +141,18 @@ async function readAllPages<Page extends { nextPageToken?: string }>(
     );
     pages.push(page);
     pageToken = page.nextPageToken;
-  } while (pageToken && pages.length < MAX_PAGES);
-  // A partial list could hide newer reviews or a second location.
-  if (pageToken) throw new GoogleReviewsError(step, "too many pages");
+    // A partial list could hide newer reviews or a second location, so a
+    // loop or a runaway list fails the refresh instead of being trusted.
+    if (pageToken) {
+      if (seenTokens.has(pageToken)) {
+        throw new GoogleReviewsError(step, "repeated page token");
+      }
+      seenTokens.add(pageToken);
+      if (pages.length >= MAX_PAGES) {
+        throw new GoogleReviewsError(step, "too many pages");
+      }
+    }
+  } while (pageToken);
   return pages;
 }
 
@@ -147,12 +160,14 @@ async function getAccessToken(
   clientId: string,
   clientSecret: string,
   refreshToken: string,
+  signal: AbortSignal,
 ): Promise<string> {
   const body = await requestJson<{ access_token?: unknown }>(
     "token",
     TOKEN_URL,
     {
       method: "POST",
+      signal,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         client_id: clientId,
@@ -176,7 +191,7 @@ async function getAccessToken(
  */
 async function resolveLocation(
   env: Env,
-  authHeaders: HeadersInit,
+  request: RequestInit,
 ): Promise<{ account: string; location: string }> {
   const accountId = env.GOOGLE_GBP_ACCOUNT_ID?.trim();
   const locationId = env.GOOGLE_GBP_LOCATION_ID?.trim();
@@ -187,13 +202,19 @@ async function resolveLocation(
     };
   }
 
-  type AccountsPage = { accounts?: { name?: string }[]; nextPageToken?: string };
-  type LocationsPage = { locations?: { name?: string }[]; nextPageToken?: string };
+  type AccountsPage = {
+    accounts?: { name?: string }[];
+    nextPageToken?: string;
+  };
+  type LocationsPage = {
+    locations?: { name?: string }[];
+    nextPageToken?: string;
+  };
 
   const accountPages = await readAllPages<AccountsPage>(
     "accounts",
     ACCOUNTS_URL,
-    { headers: authHeaders },
+    request,
   );
   const found = new Map<string, string>();
   for (const account of accountPages.flatMap((p) => p.accounts ?? [])) {
@@ -201,7 +222,7 @@ async function resolveLocation(
     const locationPages = await readAllPages<LocationsPage>(
       "locations",
       LOCATIONS_URL(account.name),
-      { headers: authHeaders },
+      request,
     );
     for (const location of locationPages.flatMap((p) => p.locations ?? [])) {
       if (location.name && !found.has(location.name)) {
@@ -224,9 +245,18 @@ async function resolveLocation(
  * another language; keep the original.
  */
 function originalText(comment: string): string {
-  const original = comment.split(/\(Original\)\s*\n/)[1];
-  if (original !== undefined) return original;
-  return comment.split(/\n\s*\(Translated by Google\)/)[0] ?? comment;
+  // "(Translated by Google) <translation> (Original) <reviewer's words>"
+  const wrapped =
+    /^\s*\(Translated by Google\)[\s\S]*?\(Original\)\s*([\s\S]+)$/.exec(
+      comment,
+    );
+  if (wrapped?.[1]) return wrapped[1];
+  // "<reviewer's words> (Translated by Google) <translation>"
+  const trailing = /^([\s\S]+?)\s*\(Translated by Google\)[\s\S]*$/.exec(
+    comment,
+  );
+  if (trailing?.[1] && !comment.includes("(Original)")) return trailing[1];
+  return comment;
 }
 
 const normalizeName = (name: string) =>
@@ -260,7 +290,10 @@ function toTestimonial(review: ApiReview): Testimonial | null {
   if (curated?.role) result.role = curated.role;
   if (curated?.company) result.company = curated.company;
   // An excerpt only stands if the reviewer's current words still contain it.
-  if (curated?.excerpt && paragraphs.some((p) => p.includes(curated.excerpt!))) {
+  if (
+    curated?.excerpt &&
+    paragraphs.some((p) => p.includes(curated.excerpt!))
+  ) {
     result.excerpt = curated.excerpt;
   }
 
@@ -282,18 +315,23 @@ async function fetchLiveReviews(
   clientSecret: string,
   refreshToken: string,
 ): Promise<GoogleReviewsResult> {
+  const signal = AbortSignal.timeout(LOOKUP_TIMEOUT_MS);
   const accessToken = await getAccessToken(
     clientId,
     clientSecret,
     refreshToken,
+    signal,
   );
-  const authHeaders = { authorization: `Bearer ${accessToken}` };
-  const { account, location } = await resolveLocation(env, authHeaders);
+  const request: RequestInit = {
+    headers: { authorization: `Bearer ${accessToken}` },
+    signal,
+  };
+  const { account, location } = await resolveLocation(env, request);
 
   const pages = await readAllPages<ApiReviewsPage>(
     "reviews",
     REVIEWS_URL(account, location),
-    { headers: authHeaders },
+    request,
   );
   const first = pages[0];
   const summary: ReviewSummary | null =
