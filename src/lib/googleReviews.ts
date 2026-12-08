@@ -84,6 +84,19 @@ const fallback = (
   status: "unconfigured" | "failed" | "empty",
 ): GoogleReviewsResult => ({ status, reviews: testimonials, summary: null });
 
+/**
+ * Next patches `fetch` and, during `next build`, writes even POST responses to
+ * its data cache. The OAuth access token must never be cached or reused after
+ * it expires, and the page itself is what ISR caches, so call Google through
+ * the original fetch Next keeps. Falls back to `fetch` if that ever goes away.
+ */
+function unpatchedFetch(): typeof fetch {
+  const patched = globalThis.fetch as typeof fetch & {
+    _nextOriginalFetch?: typeof fetch;
+  };
+  return patched._nextOriginalFetch ?? patched;
+}
+
 async function requestJson<T>(
   step: Step,
   url: string,
@@ -91,7 +104,7 @@ async function requestJson<T>(
 ): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await unpatchedFetch()(url, {
       ...init,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
@@ -125,6 +138,8 @@ async function readAllPages<Page extends { nextPageToken?: string }>(
     pages.push(page);
     pageToken = page.nextPageToken;
   } while (pageToken && pages.length < MAX_PAGES);
+  // A partial list could hide newer reviews or a second location.
+  if (pageToken) throw new GoogleReviewsError(step, "too many pages");
   return pages;
 }
 
@@ -224,7 +239,9 @@ const overlayByName = new Map(
 function toTestimonial(review: ApiReview): Testimonial | null {
   const text = originalText(review.comment ?? "").trim();
   if (!text || !review.reviewId) return null;
-  const name = review.reviewer?.displayName?.trim() || ANONYMOUS_REVIEWER;
+  const name =
+    (!review.reviewer?.isAnonymous && review.reviewer?.displayName?.trim()) ||
+    ANONYMOUS_REVIEWER;
 
   const paragraphs = text
     .split(/\n+/)
@@ -254,6 +271,10 @@ function toTestimonial(review: ApiReview): Testimonial | null {
   }
   return result;
 }
+
+/** Undated reviews sort last. */
+const newestFirstKey = (t: Testimonial) =>
+  t.date ? Date.parse(t.date) : Number.NEGATIVE_INFINITY;
 
 async function fetchLiveReviews(
   env: Env,
@@ -292,7 +313,7 @@ async function fetchLiveReviews(
   if (withText.length === 0) return fallback("empty");
 
   const reviews = withText
-    .sort((a, b) => Date.parse(b.date ?? "") - Date.parse(a.date ?? ""))
+    .sort((a, b) => newestFirstKey(b) - newestFirstKey(a))
     .slice(0, MAX_LIVE_REVIEWS);
   return { status: "live", reviews, summary };
 }

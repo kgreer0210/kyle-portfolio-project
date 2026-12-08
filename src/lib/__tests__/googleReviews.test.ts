@@ -388,4 +388,73 @@ describe("loadGoogleReviews", () => {
       { id: "anon", name: "A Google user", quote: "Great experience.", rating: 5, date: "2026-01-01T00:00:00Z" },
     ]);
   });
+
+  it("hides the name and overlay when Google marks the reviewer anonymous", async () => {
+    fakeGoogle({
+      reviews: [
+        {
+          reviewId: "anon",
+          reviewer: { displayName: "Dexter Gordy", isAnonymous: true },
+          starRating: "FIVE",
+          comment: "Great experience.",
+          createTime: "2026-01-01T00:00:00Z",
+        },
+      ],
+    });
+    const { reviews } = await loadGoogleReviews(ENV);
+    expect(reviews[0]).toEqual({
+      id: "anon",
+      name: "A Google user",
+      quote: "Great experience.",
+      rating: 5,
+      date: "2026-01-01T00:00:00Z",
+    });
+  });
+
+  it("sorts reviews without a usable date after dated ones", async () => {
+    fakeGoogle({
+      reviews: [
+        review("older", "A", "2025-01-01T00:00:00Z", "Older."),
+        review("undated", "B", "not a date", "Undated."),
+        review("newer", "C", "2026-01-01T00:00:00Z", "Newer."),
+      ],
+    });
+    const { reviews } = await loadGoogleReviews(ENV);
+    expect(reviews.map((r) => r.id)).toEqual(["newer", "older", "undated"]);
+  });
+
+  it("reports a failure instead of showing a partial list when pages never end", async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === "oauth2.googleapis.com") return json({ access_token: "access-token" });
+      return json({
+        reviews: [review(`r${Math.random()}`, "Pat", "2026-01-01T00:00:00Z", "Nice.")],
+        nextPageToken: "more",
+      });
+    });
+    const result = await loadGoogleReviews({
+      ...ENV,
+      GOOGLE_GBP_ACCOUNT_ID: "1",
+      GOOGLE_GBP_LOCATION_ID: "2",
+    });
+    expect(result.status).toBe("failed");
+    expect(captureMessage.mock.calls[0]?.[1]).toEqual({
+      level: "warning",
+      tags: { google_reviews_step: "reviews", google_reviews_reason: "too many pages" },
+    });
+  });
+
+  it("calls Google through the unpatched fetch so nothing lands in the Next data cache", async () => {
+    const original = vi.fn<typeof fetch>();
+    fakeGoogle({ reviews: [review("r1", "Pat", "2026-01-01T00:00:00Z", "Nice.")] });
+    original.mockImplementation(fetchMock.getMockImplementation()!);
+    const patched = Object.assign(vi.fn<typeof fetch>(), { _nextOriginalFetch: original });
+    vi.stubGlobal("fetch", patched);
+
+    const result = await loadGoogleReviews(ENV);
+
+    expect(result.status).toBe("live");
+    expect(patched).not.toHaveBeenCalled();
+    expect(original).toHaveBeenCalled();
+  });
 });
