@@ -35,6 +35,13 @@ describe("/services page", () => {
     expect(trackMessageClick).toHaveBeenCalledWith("services");
   });
 
+  it("links Website Development to the Georgia cost guide", () => {
+    render(<ServicesClient />);
+    expect(
+      screen.getByRole("link", { name: "website cost in Georgia" }),
+    ).toHaveAttribute("href", "/website-cost-georgia");
+  });
+
   it("drops the old consult label", () => {
     render(<ServicesClient />);
     expect(screen.queryByText(/Free Consult/i)).toBeNull();

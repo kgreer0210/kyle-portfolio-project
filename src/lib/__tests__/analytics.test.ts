@@ -23,6 +23,7 @@ describe("isAnalyticsExcludedPath", () => {
     "/projects/some-project",
     "/services",
     "/website-design-middle-georgia",
+    "/website-cost-georgia",
     "/administrator",
     "/portals",
     "/login-help",

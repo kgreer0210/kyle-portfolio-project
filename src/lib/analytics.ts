@@ -45,6 +45,7 @@ export const CTA_LOCATIONS = [
   "chat",
   "idx",
   "local_landing",
+  "cost_guide",
   "project_detail",
 ] as const;
 

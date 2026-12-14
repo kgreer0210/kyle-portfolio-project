@@ -13,6 +13,7 @@ const PUBLIC_PAGE_CLIENTS = [
   "app/projects/[projectId]/ProjectDetailClient.tsx",
   "app/services/ServicesClient.tsx",
   "app/website-design-middle-georgia/WebsiteDesignMiddleGeorgiaClient.tsx",
+  "app/website-cost-georgia/WebsiteCostGeorgiaClient.tsx",
 ];
 
 describe("single <main> landmark", () => {

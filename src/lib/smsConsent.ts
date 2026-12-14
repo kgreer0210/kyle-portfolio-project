@@ -97,7 +97,8 @@ export function parseSmsConsentInput(
 /**
  * How a row in `public.sms_consents` was given: the /sms form, or a keyword
  * (STOP, START, ...) texted to the Business number. See the migration and
- * AGENTS.md for the "opted out now" rule (`sms_is_opted_out`).
+ * docs/domain/a2p-consent.md for the "opted out now" rule
+ * (`sms_is_opted_out`).
  */
 export type SmsConsentMethod = "web_form" | "sms_keyword";
 
