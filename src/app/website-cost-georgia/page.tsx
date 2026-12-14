@@ -13,8 +13,9 @@ import {
 // object, so the share image and site fields are restated here.
 const SHARE_IMAGE = {
   url: "/logo.png",
-  width: 1200,
-  height: 630,
+  // public/logo.png's real size.
+  width: 1145,
+  height: 488,
   alt: "KYGR Solutions Logo",
 };
 
