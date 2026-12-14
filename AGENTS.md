@@ -49,6 +49,47 @@ sent to `/login`, admins stay in `/admin`, and clients stay in `/portal`. Route
 handlers and server helpers must still enforce authorization; middleware is not
 a substitute for resource-level checks.
 
+## Hard rules
+
+These rules are copied word for word from the area docs. The full text
+lives in `docs/domain/`.
+
+Supabase Secret Key (`docs/domain/auth.md`):
+
+- Keep the Supabase Secret Key server-only. Do not log secrets, challenges,
+  magic links, or full authentication assertions.
+
+Internal notes (`docs/domain/tickets.md`):
+
+- Never return internal notes to a client.
+
+SMS consent and opt-out (A2P 10DLC; `docs/domain/a2p-consent.md` and
+`docs/domain/texting.md`):
+
+- The `/sms` consent box starts unchecked and is never required.
+- Its wording lives in `src/data/smsConsent.ts`; change it only with a new
+  `SMS_CONSENT_VERSION`.
+- `public.sms_consents` is the one consent and opt-out record (Kyle's
+  decision, Dec 2 2026).
+- Never update or delete rows to change state.
+- The route doesn't look up STOP status; before texting a number, check
+  `sms_is_opted_out` (a checked form never clears a STOP).
+- Once a number texts STOP, only a later START clears it; a checked web form
+  never does (it opts a number in only when there is no outstanding STOP),
+  and an unchecked form never changes anything.
+- The desk never texts an opted-out number, or one saved with texting off
+  (`texting_enabled = false`, status `texting_off`): replies, Done notices,
+  the welcome text, and any future text.
+- Every desk text goes through `sendText` (or the guarded gateway inside
+  `createTicketDesk`); never call the raw SMS gateway from new desk code.
+- Nothing is texted unless `SMS_GATEWAY_MODE=live`; it defaults to
+  `disabled`, which only logs.
+- Every text a client can get is a constant in `src/lib/ticketDesk/desk.ts`
+  and starts with the brand, because carriers compare the campaign's sample
+  messages with what is sent (`textOptOut.test.ts` pins the copy). Change a
+  constant only together with the Twilio campaign samples and, for the three
+  keyword replies, the Advanced Opt-Out settings.
+
 ## Domain behavior to preserve
 
 Read the doc for the area you change before changing it. Each one holds the behavior and rules to preserve.
@@ -131,7 +172,7 @@ migrations or touch production data.
    public origin Twilio can reach. The inbound webhook on
    `/api/twilio/sms` is unchanged.
 4. Nothing changes in the A2P 10DLC campaign: see "Client texts and who
-   sends them" for the retired acknowledgement in its samples.
+   sends them" in `docs/domain/texting.md` for the retired acknowledgement in its samples.
 
 ## Client workspace
 
@@ -154,7 +195,7 @@ triage output to clients.
 
 Admin navigation lives in `AdminNavigation`; the authenticated layout provides
 its persistent sidebar and compact header, and links Inbox (with the
-Pending text count; see "Inbox"), Overview, Tickets, Clients, and
+Pending text count; see "Inbox" in `docs/domain/texting.md`), Overview, Tickets, Clients, and
 Settings. Client profiles use `WorkspaceTabs`, which supports
 keyboard navigation and retains mounted form state when changing tabs. New
 clients are created contact-only at `/admin/clients/new`.
