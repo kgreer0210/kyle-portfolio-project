@@ -21,6 +21,11 @@ export const websiteDesignMgFaqs = [
       "Yes. I design and build custom websites for small businesses in Warner Robins, Macon, Perry, Byron, and the rest of Middle Georgia. I also work with clients farther away.",
   },
   {
+    question: "Do you design websites for businesses in Macon and Bibb County?",
+    answer:
+      "Yes. I design and build websites for small businesses in Macon and Bibb County, including contractors, handymen, and other trades. I’m based in Byron, and you work with me directly from the first call through launch.",
+  },
+  {
     question: "Are you a local web designer or a remote agency?",
     answer:
       "I’m Kyle Greer, a one-person shop in Middle Georgia. You work with me directly, from the first call through launch.",

@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import { Breadcrumb } from "../../components";
 import { useReveal } from "../../lib/motionPresets";
 import { IDX_PATH } from "../../data/idx";
+import { WEBSITE_COST_GA_PATH } from "../../data/websiteCostGeorgia";
 import {
   BUSINESS_EMAIL,
   CONSULT_CALL_URL,
@@ -32,6 +33,8 @@ const trackEmail = () => trackEmailClick("local_landing");
 
 const LEXI_PATH = "/projects/lexisFreshSlateCleanings";
 const DEXTER_PATH = "/projects/dexter-gordy-realtor";
+const LISA_PATH = "/projects/lisa-dunn-real-estate";
+const LEVEL_UP_PATH = "/projects/level-up-media-outlet";
 
 const focusRing =
   "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-ncs";
@@ -307,6 +310,7 @@ export default function WebsiteDesignMiddleGeorgiaClient() {
               {
                 town: "Macon",
                 body: "I work with Macon owners who want a site that reflects the business, not a template.",
+                more: { href: "#macon", label: "More about website design in Macon" },
               },
               {
                 town: "Perry",
@@ -327,6 +331,13 @@ export default function WebsiteDesignMiddleGeorgiaClient() {
                 <p className="leading-relaxed text-text-secondary">
                   {item.body}
                 </p>
+                {"more" in item && item.more ? (
+                  <p className="mt-3">
+                    <a href={item.more.href} className={textLink}>
+                      {item.more.label}
+                    </a>
+                  </p>
+                ) : null}
               </div>
             ))}
           </div>
@@ -336,6 +347,72 @@ export default function WebsiteDesignMiddleGeorgiaClient() {
             work is the same wherever you are.
           </p>
         </Section>
+
+        <motion.section
+          id="macon"
+          className="mb-16 scroll-mt-28"
+          aria-labelledby="macon-heading"
+          {...reveal}
+        >
+          <h2
+            id="macon-heading"
+            className="mb-6 text-3xl font-bold text-text-headings md:text-4xl"
+          >
+            Website design in Macon and Bibb County
+          </h2>
+          <div className="max-w-3xl space-y-4 text-lg leading-relaxed text-text-primary">
+            <p>
+              I design and build websites for small businesses in Macon and
+              across Bibb County. I&apos;m based in Byron, just down the road.
+              I do the work myself, from the first call through launch, so you
+              always know who is building your site.
+            </p>
+            <p>
+              Good web design for a local business comes down to a few things:
+              a clear offer, fast pages, a layout that works on a phone, and an
+              obvious way to call or ask for a quote. I build it around how
+              your business actually works, not a template with the name
+              swapped out. That includes contractors, handymen, and other
+              trades who want a site that shows their work clearly and makes it
+              easy to request an estimate.
+            </p>
+            <p>
+              For a look at the work, these are Middle Georgia projects: a{" "}
+              <Link href={LEXI_PATH} className={textLink}>
+                local cleaning company
+              </Link>{" "}
+              with customer and staff portals, a{" "}
+              <Link href={DEXTER_PATH} className={textLink}>
+                Middle Georgia realtor
+              </Link>{" "}
+              and a{" "}
+              <Link href={LISA_PATH} className={textLink}>
+                Central Georgia realtor
+              </Link>{" "}
+              with IDX home search, and a{" "}
+              <Link href={LEVEL_UP_PATH} className={textLink}>
+                youth sports photography business in Middle Georgia
+              </Link>
+              .
+            </p>
+            <p>
+              You work with me directly, and I don&apos;t stop until it works
+              the way you expect. I don&apos;t publish a one-size price, but my
+              guide to{" "}
+              <Link href={WEBSITE_COST_GA_PATH} className={textLink}>
+                what a website costs in Georgia
+              </Link>{" "}
+              explains the ranges and what changes a quote.
+            </p>
+            <p className="text-text-secondary">
+              When you&apos;re ready, a 30-minute call is the easiest place to
+              start.
+            </p>
+          </div>
+          <div className="mt-6">
+            <ConsultButton className={primaryButton} />
+          </div>
+        </motion.section>
 
         <motion.section
           className="mb-16"
