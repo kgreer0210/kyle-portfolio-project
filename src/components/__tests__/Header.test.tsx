@@ -20,11 +20,32 @@ function openMenu() {
   return toggle;
 }
 
+// jsdom 31.1+ implements window.matchMedia against a 1024 x 768 virtual
+// screen, so "(min-width: 768px)" matches and Header closes the drawer the
+// moment it opens (the desktop layout hides it). The drawer tests run on a
+// phone-sized viewport instead; a test can stub its own matchMedia over this.
+function stubPhoneViewport() {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  }));
+}
+
 beforeEach(() => {
   pathname.current = "/";
   sendGAEvent.mockClear();
+  stubPhoneViewport();
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("Header mobile menu", () => {
   it("keeps Tab inside the toggle and the drawer while it is open", () => {
@@ -66,6 +87,16 @@ describe("Header mobile menu", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(document.body.style.position).toBe("");
     vi.unstubAllGlobals();
+  });
+
+  it("closes the drawer at once on a desktop-width viewport (jsdom's own matchMedia)", () => {
+    vi.unstubAllGlobals();
+    expect(window.matchMedia("(min-width: 768px)").matches).toBe(true);
+    render(<Header />);
+    const toggle = openMenu();
+
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(document.body.style.position).toBe("");
   });
 
   it("reflects the drawer state in aria-expanded and points aria-controls at the drawer", () => {
