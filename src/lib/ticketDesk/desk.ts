@@ -198,8 +198,9 @@ export function doneText(ticketNumber: number): string {
  * Messaging Service always answers STOP, START and HELP itself (the keywords
  * are reserved) and blocks every send after STOP, so a desk reply would be a
  * second confirmation or fail. Kyle pastes these into the Messaging
- * Service's Advanced Opt-Out settings (AGENTS.md, "Texting opt-out and the
- * welcome text"); they live here so the copy has one home and a test.
+ * Service's Advanced Opt-Out settings (docs/domain/texting.md, "Texting
+ * opt-out and the welcome text"); they live here so the copy has one home and
+ * a test.
  */
 
 /** Twilio Advanced Opt-Out: the Opt-Out (STOP) confirmation. */
