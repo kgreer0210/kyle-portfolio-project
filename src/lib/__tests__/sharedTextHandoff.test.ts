@@ -65,8 +65,13 @@ describe("POST /api/share-target", () => {
   }
 
   it("redirects to the quick-add screen with only an opaque reference", async () => {
-    const text = "Can you update our hours? Call me at 478-555-0101";
-    const response = await share(new URLSearchParams({ title: "Sam", text }).toString(), {
+    // Sentinels the random reference (32 chars of 0-9a-f) can never contain:
+    // each has letters past "f" or a "-", so the check can't fail by chance.
+    const title = "ZqxClientNameSentinel";
+    const hours = "ZqxHoursSentinel";
+    const phone = "478-555-0199";
+    const text = `Can you update our hours to ${hours}? Call my Zqx cell at ${phone}`;
+    const response = await share(new URLSearchParams({ title, text }).toString(), {
       "sec-fetch-site": "none",
     });
 
@@ -75,14 +80,19 @@ describe("POST /api/share-target", () => {
     expect(location.pathname).toBe("/admin/tickets/new");
     const reference = location.searchParams.get("share");
     expect(isShareReference(reference)).toBe(true);
-    // The client's words are nowhere in the URL.
-    expect(location.toString()).not.toMatch(/hours|478|Sam/);
+    // The URL is the quick-add screen plus the opaque reference, nothing else.
+    expect(location.toString()).toBe(`https://kygrsolutions.com/admin/tickets/new?share=${reference}`);
+    // The client's words are nowhere in the URL, encoded or decoded.
+    for (const words of [title, hours, phone]) {
+      expect(location.toString()).not.toContain(words);
+      expect(decodeURIComponent(location.toString())).not.toContain(words);
+    }
 
     const cookies = response.cookies.getAll().filter((cookie) => cookie.value);
     expect(cookies[0]).toMatchObject({ httpOnly: true, path: "/admin/tickets/new", sameSite: "lax" });
     const jar = new Map(cookies.map((cookie) => [cookie.name, cookie.value]));
     expect(unpackSharedText(reference ?? undefined, (name) => jar.get(name), new Date())).toEqual({
-      text: `Sam\n\n${text}`,
+      text: `${title}\n\n${text}`,
       truncated: false,
     });
   });
