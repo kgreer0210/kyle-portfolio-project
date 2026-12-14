@@ -19,6 +19,7 @@ import ProjectDetailClient from "../projects/[projectId]/ProjectDetailClient";
 import ProjectsClient from "../projects/ProjectsClient";
 import ServicesClient from "../services/ServicesClient";
 import WebsiteDesignMiddleGeorgiaClient from "../website-design-middle-georgia/WebsiteDesignMiddleGeorgiaClient";
+import WebsiteCostGeorgiaClient from "../website-cost-georgia/WebsiteCostGeorgiaClient";
 import { projects } from "../../data/projects";
 import { HIDDEN_STYLE } from "@/test/hiddenStyle";
 
@@ -43,6 +44,11 @@ const PAGES: Array<{
     name: "/website-design-middle-georgia",
     pathname: "/website-design-middle-georgia",
     Page: WebsiteDesignMiddleGeorgiaClient,
+  },
+  {
+    name: "/website-cost-georgia",
+    pathname: "/website-cost-georgia",
+    Page: WebsiteCostGeorgiaClient,
   },
 ];
 

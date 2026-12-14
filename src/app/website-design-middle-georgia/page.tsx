@@ -6,6 +6,7 @@ import {
   WEBSITE_DESIGN_MG_PATH,
   websiteDesignMgAreaServed,
   websiteDesignMgDescription,
+  websiteDesignMgFaqText,
   websiteDesignMgFaqs,
   websiteDesignMgH1,
   websiteDesignMgTitle,
@@ -63,7 +64,7 @@ export default function WebsiteDesignMiddleGeorgiaPage() {
       name: faq.question,
       acceptedAnswer: {
         "@type": "Answer",
-        text: faq.answer,
+        text: websiteDesignMgFaqText(faq),
       },
     })),
   };

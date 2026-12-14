@@ -65,7 +65,15 @@ export default function ServicesClient() {
                     >
                       here&apos;s how I work with Middle Georgia owners
                     </Link>
-                    .
+                    . What a site costs depends on what it has to do; my guide
+                    to{" "}
+                    <Link
+                      href="/website-cost-georgia"
+                      className="text-blue-ncs underline underline-offset-4 hover:text-lapis-lazuli focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-ncs rounded-sm"
+                    >
+                      website cost in Georgia
+                    </Link>{" "}
+                    covers the ranges and tradeoffs.
                   </p>
                 ) : null}
               </div>

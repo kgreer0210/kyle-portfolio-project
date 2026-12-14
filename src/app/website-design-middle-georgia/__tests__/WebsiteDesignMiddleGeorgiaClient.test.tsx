@@ -21,6 +21,10 @@ import {
   trackPhoneClick,
 } from "@/lib/analytics";
 import WebsiteDesignMiddleGeorgiaClient from "../WebsiteDesignMiddleGeorgiaClient";
+import {
+  websiteDesignMgFaqText,
+  websiteDesignMgFaqs,
+} from "@/data/websiteDesignMiddleGeorgia";
 
 beforeEach(() => vi.clearAllMocks());
 afterEach(cleanup);
@@ -66,6 +70,26 @@ describe("/website-design-middle-georgia page", () => {
     const { container } = render(<WebsiteDesignMiddleGeorgiaClient />);
     expect(container.textContent).not.toMatch(/\bsold\b|recent sales/i);
     expect(container.textContent).not.toMatch(/real-?time/i);
+  });
+
+  it("points the cost FAQ at the Georgia cost guide", () => {
+    const { container } = render(<WebsiteDesignMiddleGeorgiaClient />);
+    const link = container.querySelector('a[href="/website-cost-georgia"]');
+    expect(link).not.toBeNull();
+    expect(link?.closest("details")?.querySelector("summary")).toHaveTextContent(
+      /How much does a website cost/,
+    );
+  });
+
+  it("keeps each FAQ's visible answer equal to its structured-data text", () => {
+    const { container } = render(<WebsiteDesignMiddleGeorgiaClient />);
+    const details = container.querySelectorAll("details");
+    expect(details).toHaveLength(websiteDesignMgFaqs.length);
+    websiteDesignMgFaqs.forEach((faq, i) => {
+      expect(details[i].querySelector("p")?.textContent).toBe(
+        websiteDesignMgFaqText(faq),
+      );
+    });
   });
 
   it("never nests a button inside a link", () => {

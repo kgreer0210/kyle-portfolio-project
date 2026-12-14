@@ -5,6 +5,9 @@ import ResetPasswordForm from "@/components/crm/ResetPasswordForm";
 export const metadata: Metadata = {
   title: "Reset Password",
   description: "Reset your KYGR client portal password.",
+  // Keep the reset page out of search results. Not blocked in robots.txt,
+  // so crawlers can still read this noindex.
+  robots: { index: false, follow: true },
 };
 
 interface ResetPasswordPageProps {

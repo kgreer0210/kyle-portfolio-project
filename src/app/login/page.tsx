@@ -5,6 +5,9 @@ import PasskeyLogin from "@/components/crm/PasskeyLogin";
 export const metadata: Metadata = {
   title: "Portal Login",
   description: "Access the KYGR client portal and CRM dashboard.",
+  // Keep the sign-in page out of search results. Not blocked in robots.txt,
+  // so crawlers can still read this noindex.
+  robots: { index: false, follow: true },
 };
 
 interface LoginPageProps {

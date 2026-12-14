@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 const LABELS: Record<string, string> = {
   idx: "IDX",
   "website-design-middle-georgia": "Website Design in Middle Georgia",
+  "website-cost-georgia": "Website Cost in Georgia",
   privacy: "Privacy Policy",
   terms: "Terms of Service",
   sms: "Text Updates",

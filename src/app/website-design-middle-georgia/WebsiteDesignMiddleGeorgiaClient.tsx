@@ -401,6 +401,16 @@ export default function WebsiteDesignMiddleGeorgiaClient() {
                 </summary>
                 <p className="px-5 pb-5 leading-relaxed text-text-secondary md:px-6">
                   {faq.answer}
+                  {"moreLink" in faq ? (
+                    <>
+                      {" "}
+                      {faq.moreLink.before}
+                      <Link href={faq.moreLink.href} className={textLink}>
+                        {faq.moreLink.label}
+                      </Link>
+                      {faq.moreLink.after}
+                    </>
+                  ) : null}
                 </p>
               </details>
             ))}

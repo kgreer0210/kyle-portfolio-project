@@ -1,3 +1,5 @@
+import { WEBSITE_COST_GA_PATH } from "./websiteCostGeorgia";
+
 export const WEBSITE_DESIGN_MG_PATH = "/website-design-middle-georgia";
 export const WEBSITE_DESIGN_MG_LABEL = "Website Design in Middle Georgia";
 
@@ -38,6 +40,12 @@ export const websiteDesignMgFaqs = [
       "How much does a website cost for a small business in Middle Georgia?",
     answer:
       "It depends on the scope: a marketing site is a different project from a site with portals, automations, or IDX search. I don’t publish a one-size price. Book a free 30-minute call and I’ll walk through what you need and what it would take.",
+    moreLink: {
+      before: "For the fuller ranges-and-tradeoffs answer, read my guide to ",
+      label: "how much a website costs in Georgia",
+      after: ".",
+      href: WEBSITE_COST_GA_PATH,
+    },
   },
   {
     question: "Can you also build apps, automations, or an IDX home search?",
@@ -55,6 +63,18 @@ export const websiteDesignMgFaqs = [
       "It depends on the size of the site and how quickly decisions get made. I’ll give you a realistic timeline on the call once I understand the scope.",
   },
 ] as const;
+
+export type WebsiteDesignMgFaq = (typeof websiteDesignMgFaqs)[number];
+
+/**
+ * The full answer as plain text, including any follow-on link sentence, so
+ * the FAQPage JSON-LD matches what the page shows.
+ */
+export function websiteDesignMgFaqText(faq: WebsiteDesignMgFaq): string {
+  if (!("moreLink" in faq)) return faq.answer;
+  const { before, label, after } = faq.moreLink;
+  return `${faq.answer} ${before}${label}${after}`;
+}
 
 export const websiteDesignMgSteps = [
   {
