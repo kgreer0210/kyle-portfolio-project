@@ -64,6 +64,7 @@ export function createInMemoryBankDocumentStore() {
         usedAt: null,
         cancelledAt: null,
         uploadStartedAt: null,
+        uploadPath: null,
       });
       return { linkId: id, replacedLinkIds };
     },
@@ -78,10 +79,11 @@ export function createInMemoryBankDocumentStore() {
       const link = links.find((candidate) => candidate.organizationId === organizationId && unused(candidate));
       return link ? { ...link } : null;
     },
-    async startUpload(linkId, now) {
+    async startUpload(linkId, now, uploadPath) {
       const link = links.find((candidate) => candidate.id === linkId);
       if (!link || !unused(link) || new Date(link.expiresAt) <= new Date(now)) return false;
       link.uploadStartedAt = now;
+      link.uploadPath = uploadPath;
       return true;
     },
     async completeUpload(input) {
@@ -128,13 +130,12 @@ export function createInMemoryBankDocumentStore() {
       return links
         .filter(
           (link) =>
-            !link.usedAt &&
             !link.sweptAt &&
             link.uploadStartedAt !== null &&
             link.uploadStartedAt < startedBefore &&
-            (link.cancelledAt !== null || link.expiresAt <= now),
+            (link.usedAt !== null || link.cancelledAt !== null || link.expiresAt <= now),
         )
-        .map((link) => ({ id: link.id, organizationId: link.organizationId }));
+        .map((link) => ({ id: link.id, organizationId: link.organizationId, used: link.usedAt !== null }));
     },
     async markSwept(linkId, now) {
       const link = links.find((candidate) => candidate.id === linkId);
@@ -168,6 +169,16 @@ export function createInMemoryBankFiles() {
     lastPath: () => last,
     async createUploadSlot(path) {
       return { token: `slot:${path}` };
+    },
+    async copy(from, to) {
+      const bytes = objects.get(from);
+      if (!bytes) throw new Error("Object not found");
+      if (!objects.has(to)) objects.set(to, bytes);
+    },
+    async removeFolder(folder) {
+      for (const path of [...objects.keys()]) {
+        if (path.startsWith(`${folder}/`)) objects.delete(path);
+      }
     },
     async read(path) {
       return objects.get(path) ?? null;

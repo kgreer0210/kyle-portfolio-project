@@ -22,7 +22,8 @@ import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 
 export const BANK_DOCUMENT_BUCKET = "bank-documents";
 
-const LINK_COLUMNS = "id, organization_id, expires_at, used_at, cancelled_at, upload_started_at";
+const LINK_COLUMNS =
+  "id, organization_id, expires_at, used_at, cancelled_at, upload_started_at, upload_path";
 const DOCUMENT_COLUMNS =
   "id, organization_id, storage_path, file_type, file_size, uploaded_at, revocation_date, deleted_at";
 
@@ -33,6 +34,7 @@ interface LinkRow {
   used_at: string | null;
   cancelled_at: string | null;
   upload_started_at: string | null;
+  upload_path: string | null;
 }
 
 interface DocumentRow {
@@ -54,6 +56,7 @@ function toLink(row: LinkRow): UploadLinkRecord {
     usedAt: row.used_at,
     cancelledAt: row.cancelled_at,
     uploadStartedAt: row.upload_started_at,
+    uploadPath: row.upload_path,
   };
 }
 
@@ -128,10 +131,11 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
       return data ? toLink(data as LinkRow) : null;
     },
 
-    async startUpload(linkId, now) {
+    async startUpload(linkId, now, uploadPath) {
       const { data, error } = await supabase.rpc("bank_start_upload", {
         p_link_id: linkId,
         p_now: now,
+        p_upload_path: uploadPath,
       });
       if (error) throw safeOperationError("bankStartUpload", error);
       return data === true;
@@ -195,26 +199,23 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
     async listUploadsToSweep({ startedBefore, now }) {
       const { data, error } = await supabase
         .from("bank_upload_links")
-        .select("id, organization_id")
-        .is("used_at", null)
+        .select("id, organization_id, used_at")
         .is("swept_at", null)
         .not("upload_started_at", "is", null)
         .lt("upload_started_at", startedBefore)
-        .or(`cancelled_at.not.is.null,expires_at.lte."${now}"`)
+        .or(`used_at.not.is.null,cancelled_at.not.is.null,expires_at.lte."${now}"`)
         .limit(500);
       if (error) throw safeOperationError("bankListUploadsToSweep", error);
-      return ((data as Array<{ id: string; organization_id: string }> | null) ?? []).map((row) => ({
-        id: row.id,
-        organizationId: row.organization_id,
-      }));
+      return (
+        (data as Array<{ id: string; organization_id: string; used_at: string | null }> | null) ?? []
+      ).map((row) => ({ id: row.id, organizationId: row.organization_id, used: row.used_at !== null }));
     },
 
     async markSwept(linkId, now) {
       const { error } = await supabase
         .from("bank_upload_links")
         .update({ swept_at: now })
-        .eq("id", linkId)
-        .is("used_at", null);
+        .eq("id", linkId);
       if (error) throw safeOperationError("bankMarkSwept", error);
     },
   };
@@ -228,6 +229,28 @@ export function createSupabaseBankFileStorage(supabase: SupabaseClient): BankFil
       const { data, error } = await bucket().createSignedUploadUrl(path);
       if (error || !data) throw safeOperationError("bankCreateUploadSlot", error);
       return { token: data.token };
+    },
+
+    async copy(from, to) {
+      const { error } = await bucket().copy(from, to);
+      if (!error) return;
+      // An earlier try already copied it: keep that file.
+      let there: boolean;
+      try {
+        there = (await bucket().exists(to)).data;
+      } catch (existsError) {
+        throw safeOperationError("bankCopyFile", existsError);
+      }
+      if (!there) throw safeOperationError("bankCopyFile", error);
+    },
+
+    async removeFolder(folder) {
+      const { data, error } = await bucket().list(folder, { limit: 1000 });
+      if (error) throw safeOperationError("bankListFolder", error);
+      const paths = (data ?? []).map((entry) => `${folder}/${entry.name}`);
+      if (paths.length === 0) return;
+      const removed = await bucket().remove(paths);
+      if (removed.error) throw safeOperationError("bankRemoveFolder", removed.error);
     },
 
     async read(path) {

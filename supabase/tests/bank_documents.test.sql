@@ -67,7 +67,7 @@ begin
     'public.bank_cancel_upload_link(uuid, timestamptz)', 'execute'),
     'service role cancels links';
   assert has_function_privilege('service_role',
-    'public.bank_start_upload(uuid, timestamptz)', 'execute'),
+    'public.bank_start_upload(uuid, timestamptz, text)', 'execute'),
     'service role starts uploads';
   assert has_function_privilege('service_role',
     'public.bank_complete_upload(uuid, text, text, bigint, timestamptz)', 'execute'),
@@ -132,7 +132,9 @@ begin
     v_link, '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:05Z');
   assert not found, 'complete before start: nothing';
 
-  assert public.bank_start_upload(v_link, '2026-12-18 11:04Z'), 'start: open link starts';
+  assert public.bank_start_upload(v_link, '2026-12-18 11:04Z', 'staging/a1'), 'start: open link starts';
+  assert (select upload_path from public.bank_upload_links where id = v_link) = 'staging/a1',
+    'start: records the attempt''s path';
 
   select * into r from public.bank_complete_upload(
     v_link, '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:05Z');
@@ -150,7 +152,7 @@ begin
   assert r.out_document_id = v_doc and not r.out_created, 'complete retry: same document, not new';
   assert (select count(*) from public.bank_documents where id = v_doc) = 1, 'complete retry: one row';
 
-  assert not public.bank_start_upload(v_link, '2026-12-18 11:07Z'), 'start: a used link does not start';
+  assert not public.bank_start_upload(v_link, '2026-12-18 11:07Z', 'staging/test'), 'start: a used link does not start';
 
   -- Making a new link leaves a used one alone.
   perform public.bank_create_upload_link(
@@ -166,10 +168,10 @@ declare
   r record;
 begin
   select id into v_link from public.bank_upload_links where token_hash = repeat('e', 64);
-  assert public.bank_start_upload(v_link, '2026-12-18 12:01Z'), 'start: second link';
+  assert public.bank_start_upload(v_link, '2026-12-18 12:01Z', 'staging/test'), 'start: second link';
   v_cancelled := public.bank_cancel_upload_link('00000000-0000-0000-0000-0000000bd001', '2026-12-18 12:02Z');
   assert v_cancelled = array[v_link], 'cancel: returns the cancelled link';
-  assert not public.bank_start_upload(v_link, '2026-12-18 12:03Z'), 'start: cancelled link does not start';
+  assert not public.bank_start_upload(v_link, '2026-12-18 12:03Z', 'staging/test'), 'start: cancelled link does not start';
   select * into r from public.bank_complete_upload(
     v_link, '00000000-0000-0000-0000-0000000bd001/y', 'png', 1000, '2026-12-18 12:03Z');
   assert not found, 'complete: cancelled link records nothing';
@@ -186,8 +188,8 @@ declare
 begin
   select out_link_id into v_link from public.bank_create_upload_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('f', 64), null, '2026-12-01 10:00Z', '2026-12-08 10:00Z');
-  assert not public.bank_start_upload(v_link, '2026-12-08 10:00Z'), 'start: expired link does not start';
-  assert public.bank_start_upload(v_link, '2026-12-08 09:30Z'), 'start: just before expiry';
+  assert not public.bank_start_upload(v_link, '2026-12-08 10:00Z', 'staging/test'), 'start: expired link does not start';
+  assert public.bank_start_upload(v_link, '2026-12-08 09:30Z', 'staging/test'), 'start: just before expiry';
   select * into r from public.bank_complete_upload(
     v_link, '00000000-0000-0000-0000-0000000bd002/z', 'jpg', 1000, '2026-12-08 11:31Z');
   assert not found, 'complete: past the upload''s two hours records nothing';
@@ -203,7 +205,7 @@ declare
 begin
   select out_link_id into v_link from public.bank_create_upload_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('9', 64), null, '2026-12-18 10:00Z', '2026-12-25 10:00Z');
-  perform public.bank_start_upload(v_link, '2026-12-18 10:01Z');
+  perform public.bank_start_upload(v_link, '2026-12-18 10:01Z', 'staging/test');
   begin
     perform public.bank_complete_upload(v_link, 'p', 'gif', 1000, '2026-12-18 10:02Z');
     assert false, 'gif: expected a check violation';
@@ -287,7 +289,7 @@ select set_config('bank_test.link', (
   select out_link_id::text from public.bank_create_upload_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('7', 64), null, '2026-12-18 13:00Z', '2026-12-25 13:00Z')
 ), false) \g /dev/null
-select public.bank_start_upload(current_setting('bank_test.link')::uuid, '2026-12-18 13:01Z') \g /dev/null
+select public.bank_start_upload(current_setting('bank_test.link')::uuid, '2026-12-18 13:01Z', 'staging/test') \g /dev/null
 reset role;
 create extension if not exists dblink;
 select dblink_connect('bank_racer', :'race_dsn') \g /dev/null

@@ -90,6 +90,8 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
     setGeneration(current);
     setFile(null);
     setError("");
+    // An earlier link's send may still be running; it no longer counts.
+    setSending(false);
     setState(next);
   }, []);
 

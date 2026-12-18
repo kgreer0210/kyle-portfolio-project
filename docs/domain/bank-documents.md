@@ -60,14 +60,17 @@ at 4.5 MB, so the file never passes through Vercel:
 
 1. `POST /api/bank-upload/open` — open (with first name) or closed.
 2. `POST /api/bank-upload/start` — Turnstile (action `bank_upload`) and the
-   rate limit, then a single-use Supabase signed upload URL for
-   `<organization_id>/<link_id>` (no upsert, so a received file can't be
-   replaced). If a file already arrived on an earlier slot, it finishes that
-   instead.
+   rate limit, then a single-use Supabase signed upload URL (no upsert) for
+   the attempt's own path, `staging/<link_id>/<random>`, recorded as the
+   link's `upload_path`. If a file already arrived on the latest slot, it
+   finishes that instead.
 3. The browser uploads straight to the bucket (`uploadToSignedUrl`).
-4. `POST /api/bank-upload/finish` — reads the file back, checks its first
-   bytes really are PDF/JPG/PNG (anything else is removed and the link stays
-   open), records the Bank document and closes the link in one transaction
+4. `POST /api/bank-upload/finish` — reads the latest attempt back, checks
+   its first bytes really are PDF/JPG/PNG (anything else is removed, only
+   that attempt's file, and the link stays open), copies it to the kept path
+   `<organization_id>/<link_id>`, where no upload slot ever points (so an
+   outstanding slot can't replace or restore a deleted document), records
+   the Bank document and closes the link in one transaction
    (`bank_complete_upload`, under the link's row lock), then sends Kyle's
    Relay alert. Safe to repeat. An upload started before expiry may finish
    within its two hours.
@@ -77,8 +80,8 @@ signed slot can't be revoked and keeps accepting a file for two hours, so a
 file can land after its link closed: `finish` on a closed link removes it,
 and a daily cron (`/api/cron/bank-upload-sweep`, `CRON_SECRET`, in
 `vercel.json`) removes what any cancelled or expired link left once its last
-slot ran out (`bank_upload_links.swept_at`). It never touches a used link,
-so a received Bank document is never swept. The browser uploads the file's
+slot ran out (`bank_upload_links.swept_at`). For a used link it removes
+only the staging files, never the kept document. The browser uploads the file's
 raw bytes with the declared type, so the client's own file name never
 leaves their device. All
 three routes share a per-IP rate limit (`bank-upload`, keyed by

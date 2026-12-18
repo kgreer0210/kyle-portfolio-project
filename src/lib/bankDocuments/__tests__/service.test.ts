@@ -277,11 +277,62 @@ describe("Files that arrive after a link closed", () => {
     world.files.put(started.path, pdfBytes(100));
 
     world.clock.advanceDays(8);
-    expect(await world.service.sweepUnfinishedUploads()).toEqual({ removed: 1 });
-    expect(world.files.paths()).toHaveLength(1);
+    // Both links are swept; only the received document's kept file stays.
+    expect(await world.service.sweepUnfinishedUploads()).toEqual({ removed: 2 });
+    expect(world.files.paths()).toEqual(["org-2/link-1"]);
     expect((await world.service.listBankDocuments("org-2")).documents).toHaveLength(1);
     expect(await world.service.downloadUrl((await world.service.listBankDocuments("org-2")).documents[0].id))
       .not.toBeNull();
+  });
+});
+
+describe("Upload attempts never touch a kept Bank document", () => {
+  it("gives each attempt its own path, and keeps the received file where no upload slot points", async () => {
+    const world = setup();
+    const { token } = await makeLink(world);
+    const first = await world.service.startUpload(token, { mimeType: "application/pdf", size: 100 });
+    const second = await world.service.startUpload(token, { mimeType: "application/pdf", size: 100 });
+    if (first.status !== "ready" || second.status !== "ready") throw new Error("expected slots");
+    expect(first.path).not.toBe(second.path);
+
+    world.files.put(second.path, pdfBytes(100));
+    expect(await world.service.finishUpload(token)).toEqual({ status: "received" });
+    // The kept file is a copy outside the upload slots' paths.
+    expect(world.files.paths()).toEqual(["org-1/link-1"]);
+  });
+
+  it("a file sent on an earlier slot after a retry is swept, never recorded", async () => {
+    const world = setup();
+    const { token } = await makeLink(world);
+    const first = await world.service.startUpload(token, { mimeType: "application/pdf", size: 100 });
+    const second = await world.service.startUpload(token, { mimeType: "application/pdf", size: 100 });
+    if (first.status !== "ready" || second.status !== "ready") throw new Error("expected slots");
+    world.files.put(second.path, pdfBytes(100));
+    await world.service.finishUpload(token);
+    world.files.put(first.path, pdfBytes(200));
+
+    world.clock.advanceMinutes(121);
+    expect(await world.service.sweepUnfinishedUploads()).toEqual({ removed: 1 });
+    expect(world.files.paths()).toEqual(["org-1/link-1"]);
+    expect((await world.service.listBankDocuments("org-1")).documents).toHaveLength(1);
+  });
+
+  it("a deleted Bank document can't come back through an outstanding slot", async () => {
+    const world = setup();
+    const { token } = await makeLink(world);
+    const started = await world.service.startUpload(token, { mimeType: "application/pdf", size: 100 });
+    if (started.status !== "ready") throw new Error("expected a slot");
+    world.files.put(started.path, pdfBytes(100));
+    await world.service.finishUpload(token);
+    const [document] = (await world.service.listBankDocuments("org-1")).documents;
+    await world.service.deleteBankDocument(document.id, kyle);
+
+    // The slot still works for its two hours and a file lands again.
+    world.files.put(started.path, pdfBytes(100));
+    expect(await world.service.downloadUrl(document.id)).toBeNull();
+    world.clock.advanceMinutes(121);
+    await world.service.sweepUnfinishedUploads();
+    expect(world.files.paths()).toEqual([]);
   });
 });
 
@@ -335,8 +386,8 @@ describe("Keeping and deleting Bank documents", () => {
     const world = setup();
     const document = await received(world);
 
-    expect(await world.service.downloadUrl(document.id)).toBe(
-      `signed:${world.files.lastPath()}?download=Acme – bank document – 2026-12-18.pdf&seconds=60`,
+    expect(await world.service.downloadUrl(document.id)).toMatch(
+      /^signed:org-1\/link-\d+\?download=Acme – bank document – 2026-12-18\.pdf&seconds=60$/,
     );
     expect(await world.service.downloadUrl("missing")).toBeNull();
   });

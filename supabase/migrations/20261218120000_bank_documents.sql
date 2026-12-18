@@ -44,6 +44,10 @@ create table if not exists public.bank_upload_links (
   -- The latest time the server handed out an upload slot; the upload may
   -- finish within two hours of it (Supabase's signed upload URL lifetime).
   upload_started_at timestamptz,
+  -- The latest attempt's own staging path (staging/<link id>/<random>).
+  -- The received file is copied to <organization id>/<link id>, where no
+  -- upload slot ever points.
+  upload_path text,
   -- When the daily sweep removed any file left by this unfinished link.
   swept_at timestamptz,
   bank_document_id uuid references public.bank_documents (id) on delete set null
@@ -51,7 +55,7 @@ create table if not exists public.bank_upload_links (
 
 create index if not exists bank_upload_links_unswept_idx
   on public.bank_upload_links (upload_started_at)
-  where used_at is null and swept_at is null and upload_started_at is not null;
+  where swept_at is null and upload_started_at is not null;
 
 create unique index if not exists bank_upload_links_one_open_per_client
   on public.bank_upload_links (organization_id)
@@ -153,10 +157,12 @@ begin
 end;
 $$;
 
--- Hand out an upload slot on an open, unexpired link. False otherwise.
+-- Hand out an upload slot on an open, unexpired link, recording the
+-- attempt's own path. False otherwise.
 create or replace function public.bank_start_upload(
   p_link_id uuid,
-  p_now timestamptz
+  p_now timestamptz,
+  p_upload_path text
 )
 returns boolean
 language plpgsql
@@ -164,7 +170,7 @@ set search_path = public
 as $$
 begin
   update public.bank_upload_links
-  set upload_started_at = p_now
+  set upload_started_at = p_now, upload_path = p_upload_path
   where id = p_link_id
     and used_at is null
     and cancelled_at is null
@@ -223,13 +229,13 @@ $$;
 revoke all on function public.bank_create_upload_link(uuid, text, uuid, timestamptz, timestamptz)
   from public, anon, authenticated;
 revoke all on function public.bank_cancel_upload_link(uuid, timestamptz) from public, anon, authenticated;
-revoke all on function public.bank_start_upload(uuid, timestamptz) from public, anon, authenticated;
+revoke all on function public.bank_start_upload(uuid, timestamptz, text) from public, anon, authenticated;
 revoke all on function public.bank_complete_upload(uuid, text, text, bigint, timestamptz)
   from public, anon, authenticated;
 grant execute on function public.bank_create_upload_link(uuid, text, uuid, timestamptz, timestamptz)
   to service_role;
 grant execute on function public.bank_cancel_upload_link(uuid, timestamptz) to service_role;
-grant execute on function public.bank_start_upload(uuid, timestamptz) to service_role;
+grant execute on function public.bank_start_upload(uuid, timestamptz, text) to service_role;
 grant execute on function public.bank_complete_upload(uuid, text, text, bigint, timestamptz)
   to service_role;
 

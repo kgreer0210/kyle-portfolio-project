@@ -45,6 +45,8 @@ export interface UploadLinkRecord {
   usedAt: string | null;
   cancelledAt: string | null;
   uploadStartedAt: string | null;
+  /** The latest upload attempt's staging path. */
+  uploadPath: string | null;
 }
 
 export interface BankDocumentRecord {
@@ -74,8 +76,8 @@ export interface BankDocumentStore {
   findUploadLink(tokenHash: string): Promise<UploadLinkRecord | null>;
   /** The client's unused, uncancelled link (it may have expired). */
   findUnusedUploadLink(organizationId: string): Promise<UploadLinkRecord | null>;
-  /** False unless the link is open and unexpired. */
-  startUpload(linkId: string, now: string): Promise<boolean>;
+  /** Records the attempt's path; false unless the link is open and unexpired. */
+  startUpload(linkId: string, now: string, uploadPath: string): Promise<boolean>;
   /** Records the document and closes the link once; null if it can't finish. */
   completeUpload(input: {
     linkId: string;
@@ -91,11 +93,11 @@ export interface BankDocumentStore {
   /** False when the document is missing or already deleted. */
   markDeleted(id: string, now: string, deletedBy: string): Promise<boolean>;
   /**
-   * Unused links no upload can finish on any more (cancelled or expired)
+   * Links no upload can finish on any more (used, cancelled or expired)
    * whose last slot was handed out before `startedBefore`, not yet swept.
    */
   listUploadsToSweep(input: { startedBefore: string; now: string }): Promise<
-    Array<{ id: string; organizationId: string }>
+    Array<{ id: string; organizationId: string; used: boolean }>
   >;
   markSwept(linkId: string, now: string): Promise<void>;
 }
@@ -104,6 +106,10 @@ export interface BankDocumentStore {
 export interface BankFileStorage {
   /** A single-use slot the browser uploads to directly (never overwrites). */
   createUploadSlot(path: string): Promise<{ token: string }>;
+  /** Copy a file; a destination already there (an earlier try) is kept. */
+  copy(from: string, to: string): Promise<void>;
+  /** Remove every file under `folder`. */
+  removeFolder(folder: string): Promise<void>;
   /** The file's bytes, or null when nothing is there. */
   read(path: string): Promise<Uint8Array | null>;
   /** Removing a missing file is not an error. */
@@ -154,9 +160,18 @@ export interface BankDocumentView {
   needsRetentionWarning: boolean;
 }
 
-/** Where a link's file sits until it becomes (and stays) the document. */
-export function uploadPath(link: { id: string; organizationId: string }): string {
+/**
+ * Where a link's received Bank document is kept. No upload slot ever
+ * points here: attempts upload under `stagingFolder`, and only a checked
+ * file is copied in, so an outstanding slot can't replace or restore it.
+ */
+export function documentPath(link: { id: string; organizationId: string }): string {
   return `${link.organizationId}/${link.id}`;
+}
+
+/** Every upload attempt on a link gets its own path in here. */
+export function stagingFolder(link: { id: string }): string {
+  return `staging/${link.id}`;
 }
 
 export function createBankDocumentService(ports: BankDocumentPorts) {
@@ -179,32 +194,48 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
     return now <= deadline;
   }
 
+  /** Remove everything a link that will never hold a document left behind. */
   async function removeUnfinished(organizationId: string, linkIds: string[]) {
-    for (const id of linkIds) await files.remove(uploadPath({ id, organizationId }));
+    for (const id of linkIds) {
+      await files.removeFolder(stagingFolder({ id }));
+      await files.remove(documentPath({ id, organizationId }));
+    }
   }
 
-  /** Check the file a started link received, then record it once. */
+  /**
+   * Check the file the link's latest attempt received, copy it to the
+   * document path, then record it once. Removal only ever targets that
+   * attempt's own path, so a stale request can't remove a later file.
+   */
   async function finish(link: UploadLinkRecord): Promise<FinishUploadResult> {
-    const path = uploadPath(link);
-    const bytes = await files.read(path);
+    const attempt = link.uploadPath;
+    if (!attempt) return { status: "not_uploaded" };
+    const bytes = await files.read(attempt);
     if (!bytes) return { status: "not_uploaded" };
 
     const fileType = sniffBankFileType(bytes);
     if (!fileType || bytes.length === 0 || bytes.length > MAX_BANK_DOCUMENT_BYTES) {
       // Not a PDF, JPG or PNG, whatever it claimed: never kept. The link
       // stays open for a real file.
-      await files.remove(path);
+      await files.remove(attempt);
       return { status: "invalid_file" };
     }
 
+    const kept = documentPath(link);
+    await files.copy(attempt, kept);
     const completed = await store.completeUpload({
       linkId: link.id,
-      storagePath: path,
+      storagePath: kept,
       fileType,
       fileSize: bytes.length,
       now: nowIso(),
     });
-    if (!completed) return { status: "closed" };
+    if (!completed) {
+      // Cancelled meanwhile: no document will ever use the copy.
+      await removeUnfinished(link.organizationId, [link.id]);
+      return { status: "closed" };
+    }
+    await files.remove(attempt);
     if (completed.created) {
       const organization = await store.getOrganization(link.organizationId);
       await alerts.bankDocumentReceived({
@@ -305,8 +336,8 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
         return { status: "invalid_file" };
       }
 
-      if (!(await store.startUpload(link.id, nowIso()))) return { status: "closed" };
-      const path = uploadPath(link);
+      const path = `${stagingFolder(link)}/${crypto.randomUUID()}`;
+      if (!(await store.startUpload(link.id, nowIso(), path))) return { status: "closed" };
       const slot = await files.createUploadSlot(path);
       return { status: "ready", path, uploadToken: slot.token };
     },
@@ -319,17 +350,17 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
       if (!canFinish(link)) {
         // A slot handed out before the link closed still accepts a file;
         // it can never become a Bank document, so it is never kept.
-        if (link.uploadStartedAt) await files.remove(uploadPath(link));
+        if (link.uploadStartedAt) await removeUnfinished(link.organizationId, [link.id]);
         return { status: "closed" };
       }
       return finish(link);
     },
 
     /**
-     * Remove files left by links that closed unfinished (cancelled or
-     * expired), once every slot they handed out has run out (two hours), so
-     * a late upload can't land afterwards. Received Bank documents are never
-     * touched: their links are used. Run daily by cron.
+     * Once every slot a closed link handed out has run out (two hours), so
+     * nothing more can land: remove its staging files, and for a link that
+     * never received a document, anything at its document path. A received
+     * Bank document's file is never touched. Run daily by cron.
      */
     async sweepUnfinishedUploads(): Promise<{ removed: number }> {
       const now = clock.now();
@@ -338,7 +369,8 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
         now: now.toISOString(),
       });
       for (const link of links) {
-        await files.remove(uploadPath(link));
+        if (link.used) await files.removeFolder(stagingFolder(link));
+        else await removeUnfinished(link.organizationId, [link.id]);
         await store.markSwept(link.id, now.toISOString());
       }
       return { removed: links.length };
