@@ -5,8 +5,8 @@
  * date. Routes are thin wrappers over this service; it depends only on the
  * ports below, so tests run it against in-memory fakes (`testing.ts`).
  *
- * Nothing here logs. Never log a link's secret, a file's bytes, or a
- * storage path's organization.
+ * Logs carry only an operation and `errorSummary`. Never log a link's
+ * secret, a file's bytes, or a storage path.
  */
 import {
   BANK_FILE_MIME_TYPES,
@@ -25,6 +25,7 @@ import {
   uploadLinkState,
   type BankFileType,
 } from "@/lib/bankDocuments/rules";
+import { errorSummary } from "@/lib/safeError";
 
 /** How long Kyle's download link works. */
 export const DOWNLOAD_URL_SECONDS = 60;
@@ -47,6 +48,8 @@ export interface UploadLinkRecord {
   uploadStartedAt: string | null;
   /** The latest upload attempt's staging path. */
   uploadPath: string | null;
+  /** The Bank document a used link received. */
+  bankDocumentId: string | null;
 }
 
 export interface BankDocumentRecord {
@@ -58,6 +61,8 @@ export interface BankDocumentRecord {
   uploadedAt: string;
   revocationDate: string | null;
   deletedAt: string | null;
+  /** When Kyle's Relay alert went out (or wasn't due); null to retry. */
+  alertedAt: string | null;
 }
 
 /** Database access. Each method is one transaction. */
@@ -78,9 +83,14 @@ export interface BankDocumentStore {
   findUnusedUploadLink(organizationId: string): Promise<UploadLinkRecord | null>;
   /** Records the attempt's path; false unless the link is open and unexpired. */
   startUpload(linkId: string, now: string, uploadPath: string): Promise<boolean>;
-  /** Records the document and closes the link once; null if it can't finish. */
+  /**
+   * Records the document and closes the link once. Null if it can't finish:
+   * cancelled, past its time, swept, or `uploadPath` is no longer the
+   * link's latest attempt.
+   */
   completeUpload(input: {
     linkId: string;
+    uploadPath: string;
     storagePath: string;
     fileType: BankFileType;
     fileSize: number;
@@ -99,7 +109,20 @@ export interface BankDocumentStore {
   listUploadsToSweep(input: { startedBefore: string; now: string }): Promise<
     Array<{ id: string; organizationId: string; used: boolean }>
   >;
-  markSwept(linkId: string, now: string): Promise<void>;
+  /**
+   * Re-check a listed link under its lock and mark it swept, so no finish
+   * can complete on it afterwards. Returns its state then, or null when it
+   * no longer qualifies.
+   */
+  claimSweep(input: { linkId: string; startedBefore: string; now: string }): Promise<{
+    used: boolean;
+    documentPath: string | null;
+  } | null>;
+  /** Undo a claim whose file removal failed, so the next sweep retries. */
+  releaseSweep(linkId: string): Promise<void>;
+  /** Received documents whose Relay alert hasn't gone out. */
+  listUnalertedDocuments(): Promise<Array<{ id: string; organizationId: string }>>;
+  markAlerted(documentId: string, now: string): Promise<void>;
 }
 
 /** The private bank-documents bucket. */
@@ -108,8 +131,8 @@ export interface BankFileStorage {
   createUploadSlot(path: string): Promise<{ token: string }>;
   /** Copy a file; a destination already there (an earlier try) is kept. */
   copy(from: string, to: string): Promise<void>;
-  /** Remove every file under `folder`. */
-  removeFolder(folder: string): Promise<void>;
+  /** Remove every file under `folder`, except `keep`. */
+  removeFolder(folder: string, keep?: string): Promise<void>;
   /** The file's bytes, or null when nothing is there. */
   read(path: string): Promise<Uint8Array | null>;
   /** Removing a missing file is not an error. */
@@ -117,13 +140,16 @@ export interface BankFileStorage {
   signedDownloadUrl(path: string, fileName: string, seconds: number): Promise<string>;
 }
 
+/** The desk's Relay alert outcomes; only "failed" is retried. */
+export type BankAlertOutcome = "sent" | "failed" | "uncertain" | "not_due";
+
 export interface BankDocumentAlerts {
   /** Never throws (the desk's Relay alert). */
   bankDocumentReceived(input: {
     bankDocumentId: string;
     organizationId: string;
     organizationName: string;
-  }): Promise<unknown>;
+  }): Promise<BankAlertOutcome>;
 }
 
 export interface BankDocumentPorts {
@@ -161,12 +187,18 @@ export interface BankDocumentView {
 }
 
 /**
- * Where a link's received Bank document is kept. No upload slot ever
- * points here: attempts upload under `stagingFolder`, and only a checked
- * file is copied in, so an outstanding slot can't replace or restore it.
+ * Where a link's checked files are kept, one per attempt. No upload slot
+ * ever points here: attempts upload under `stagingFolder`, and only a
+ * checked file is copied in, so an outstanding slot can't replace or
+ * restore a document.
  */
-export function documentPath(link: { id: string; organizationId: string }): string {
+export function keptFolder(link: { id: string; organizationId: string }): string {
   return `${link.organizationId}/${link.id}`;
+}
+
+/** The kept copy of one attempt: same name, outside staging. */
+export function keptPath(link: { id: string; organizationId: string }, attempt: string): string {
+  return `${keptFolder(link)}/${attempt.split("/").pop()}`;
 }
 
 /** Every upload attempt on a link gets its own path in here. */
@@ -198,8 +230,42 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
   async function removeUnfinished(organizationId: string, linkIds: string[]) {
     for (const id of linkIds) {
       await files.removeFolder(stagingFolder({ id }));
-      await files.remove(documentPath({ id, organizationId }));
+      await files.removeFolder(keptFolder({ id, organizationId }));
     }
+  }
+
+  /** Best-effort cleanup that must never stop what follows it. */
+  async function tidy(operation: string, work: () => Promise<void>) {
+    try {
+      await work();
+    } catch (error) {
+      console.error(`[bank-documents] ${operation} failed:`, errorSummary(error));
+    }
+  }
+
+  /** Kyle's Relay alert for a document, recorded unless it failed. */
+  async function alertOnce(documentId: string, organizationId: string) {
+    let organizationName = "Client";
+    try {
+      organizationName = (await store.getOrganization(organizationId))?.name ?? organizationName;
+    } catch (error) {
+      console.error("[bank-documents] alert client lookup failed:", errorSummary(error));
+    }
+    const outcome = await alerts.bankDocumentReceived({
+      bankDocumentId: documentId,
+      organizationId,
+      organizationName,
+    });
+    if (outcome !== "failed") {
+      await tidy("alert record", () => store.markAlerted(documentId, nowIso()));
+    }
+  }
+
+  /** Retry the alert for a document whose alert never went out. */
+  async function alertIfOwed(documentId: string | null) {
+    if (!documentId) return;
+    const document = await store.getBankDocument(documentId);
+    if (document && !document.alertedAt) await alertOnce(document.id, document.organizationId);
   }
 
   /**
@@ -207,7 +273,7 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
    * document path, then record it once. Removal only ever targets that
    * attempt's own path, so a stale request can't remove a later file.
    */
-  async function finish(link: UploadLinkRecord): Promise<FinishUploadResult> {
+  async function finish(link: UploadLinkRecord, token: string): Promise<FinishUploadResult> {
     const attempt = link.uploadPath;
     if (!attempt) return { status: "not_uploaded" };
     const bytes = await files.read(attempt);
@@ -221,28 +287,30 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
       return { status: "invalid_file" };
     }
 
-    const kept = documentPath(link);
+    // This attempt's own kept copy: a racing attempt can't overwrite it,
+    // and the database records it only while it is the latest attempt.
+    const kept = keptPath(link, attempt);
     await files.copy(attempt, kept);
     const completed = await store.completeUpload({
       linkId: link.id,
+      uploadPath: attempt,
       storagePath: kept,
       fileType,
       fileSize: bytes.length,
       now: nowIso(),
     });
     if (!completed) {
-      // Cancelled meanwhile: no document will ever use the copy.
-      await removeUnfinished(link.organizationId, [link.id]);
-      return { status: "closed" };
+      // A newer attempt, a cancel, or the sweep won: this copy is never used.
+      await tidy("refused copy removal", () => files.remove(kept));
+      const current = await findLink(token);
+      if (current?.usedAt) return { status: "received" };
+      return current && canFinish(current) ? { status: "not_uploaded" } : { status: "closed" };
     }
-    await files.remove(attempt);
     if (completed.created) {
-      const organization = await store.getOrganization(link.organizationId);
-      await alerts.bankDocumentReceived({
-        bankDocumentId: completed.documentId,
-        organizationId: link.organizationId,
-        organizationName: organization?.name ?? "Client",
-      });
+      await tidy("staging removal", () => files.remove(attempt));
+      await alertOnce(completed.documentId, link.organizationId);
+    } else {
+      await alertIfOwed(completed.documentId);
     }
     return { status: "received" };
   }
@@ -321,7 +389,7 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
       if (!link || uploadLinkState(link, clock.now()) !== "open") return { status: "closed" };
 
       if (link.uploadStartedAt) {
-        const earlier = await finish(link);
+        const earlier = await finish(link, token);
         if (earlier.status === "received") return { status: "received" };
       }
 
@@ -346,14 +414,18 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
     async finishUpload(token: string): Promise<FinishUploadResult> {
       const link = await findLink(token);
       if (!link) return { status: "closed" };
-      if (link.usedAt) return { status: "received" };
+      if (link.usedAt) {
+        // The alert may have failed the first time.
+        await alertIfOwed(link.bankDocumentId);
+        return { status: "received" };
+      }
       if (!canFinish(link)) {
         // A slot handed out before the link closed still accepts a file;
         // it can never become a Bank document, so it is never kept.
         if (link.uploadStartedAt) await removeUnfinished(link.organizationId, [link.id]);
         return { status: "closed" };
       }
-      return finish(link);
+      return finish(link, token);
     },
 
     /**
@@ -364,16 +436,27 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
      */
     async sweepUnfinishedUploads(): Promise<{ removed: number }> {
       const now = clock.now();
-      const links = await store.listUploadsToSweep({
-        startedBefore: new Date(now.getTime() - UPLOAD_SLOT_MS).toISOString(),
-        now: now.toISOString(),
-      });
-      for (const link of links) {
-        if (link.used) await files.removeFolder(stagingFolder(link));
-        else await removeUnfinished(link.organizationId, [link.id]);
-        await store.markSwept(link.id, now.toISOString());
+      const startedBefore = new Date(now.getTime() - UPLOAD_SLOT_MS).toISOString();
+      const links = await store.listUploadsToSweep({ startedBefore, now: now.toISOString() });
+      let removed = 0;
+      for (const listed of links) {
+        // Decided under the link's lock: a finish that committed after the
+        // list was read is seen here, and none can commit after the claim.
+        const claimed = await store.claimSweep({ linkId: listed.id, startedBefore, now: now.toISOString() });
+        if (!claimed) continue;
+        try {
+          await files.removeFolder(stagingFolder(listed));
+          await files.removeFolder(keptFolder(listed), claimed.documentPath ?? undefined);
+          removed += 1;
+        } catch (error) {
+          console.error("[bank-documents] sweep removal failed:", errorSummary(error));
+          await tidy("sweep release", () => store.releaseSweep(listed.id));
+        }
       }
-      return { removed: links.length };
+      for (const document of await store.listUnalertedDocuments()) {
+        await alertOnce(document.id, document.organizationId);
+      }
+      return { removed };
     },
 
     /** A client's Bank documents, newest first, and their unused open link. */

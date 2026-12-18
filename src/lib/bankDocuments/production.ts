@@ -23,9 +23,9 @@ import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 export const BANK_DOCUMENT_BUCKET = "bank-documents";
 
 const LINK_COLUMNS =
-  "id, organization_id, expires_at, used_at, cancelled_at, upload_started_at, upload_path";
+  "id, organization_id, expires_at, used_at, cancelled_at, upload_started_at, upload_path, bank_document_id";
 const DOCUMENT_COLUMNS =
-  "id, organization_id, storage_path, file_type, file_size, uploaded_at, revocation_date, deleted_at";
+  "id, organization_id, storage_path, file_type, file_size, uploaded_at, revocation_date, deleted_at, alerted_at";
 
 interface LinkRow {
   id: string;
@@ -35,6 +35,7 @@ interface LinkRow {
   cancelled_at: string | null;
   upload_started_at: string | null;
   upload_path: string | null;
+  bank_document_id: string | null;
 }
 
 interface DocumentRow {
@@ -46,6 +47,7 @@ interface DocumentRow {
   uploaded_at: string;
   revocation_date: string | null;
   deleted_at: string | null;
+  alerted_at: string | null;
 }
 
 function toLink(row: LinkRow): UploadLinkRecord {
@@ -57,6 +59,7 @@ function toLink(row: LinkRow): UploadLinkRecord {
     cancelledAt: row.cancelled_at,
     uploadStartedAt: row.upload_started_at,
     uploadPath: row.upload_path,
+    bankDocumentId: row.bank_document_id,
   };
 }
 
@@ -70,6 +73,7 @@ function toDocument(row: DocumentRow): BankDocumentRecord {
     uploadedAt: new Date(row.uploaded_at).toISOString(),
     revocationDate: row.revocation_date,
     deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
+    alertedAt: row.alerted_at,
   };
 }
 
@@ -144,6 +148,7 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
     async completeUpload(input) {
       const { data, error } = await supabase.rpc("bank_complete_upload", {
         p_link_id: input.linkId,
+        p_upload_path: input.uploadPath,
         p_storage_path: input.storagePath,
         p_file_type: input.fileType,
         p_file_size: input.fileSize,
@@ -211,12 +216,43 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
       ).map((row) => ({ id: row.id, organizationId: row.organization_id, used: row.used_at !== null }));
     },
 
-    async markSwept(linkId, now) {
+    async claimSweep({ linkId, startedBefore, now }) {
+      const { data, error } = await supabase.rpc("bank_claim_upload_sweep", {
+        p_link_id: linkId,
+        p_started_before: startedBefore,
+        p_now: now,
+      });
+      if (error) throw safeOperationError("bankClaimSweep", error);
+      const row = (data as Array<{ out_used: boolean; out_document_path: string | null }> | null)?.[0];
+      return row ? { used: row.out_used, documentPath: row.out_document_path } : null;
+    },
+
+    async releaseSweep(linkId) {
+      const { error } = await supabase.from("bank_upload_links").update({ swept_at: null }).eq("id", linkId);
+      if (error) throw safeOperationError("bankReleaseSweep", error);
+    },
+
+    async listUnalertedDocuments() {
+      const { data, error } = await supabase
+        .from("bank_documents")
+        .select("id, organization_id")
+        .is("alerted_at", null)
+        .order("uploaded_at", { ascending: true })
+        .limit(100);
+      if (error) throw safeOperationError("bankListUnalerted", error);
+      return ((data as Array<{ id: string; organization_id: string }> | null) ?? []).map((row) => ({
+        id: row.id,
+        organizationId: row.organization_id,
+      }));
+    },
+
+    async markAlerted(documentId, now) {
       const { error } = await supabase
-        .from("bank_upload_links")
-        .update({ swept_at: now })
-        .eq("id", linkId);
-      if (error) throw safeOperationError("bankMarkSwept", error);
+        .from("bank_documents")
+        .update({ alerted_at: now })
+        .eq("id", documentId)
+        .is("alerted_at", null);
+      if (error) throw safeOperationError("bankMarkAlerted", error);
     },
   };
 }
@@ -244,10 +280,12 @@ export function createSupabaseBankFileStorage(supabase: SupabaseClient): BankFil
       if (!there) throw safeOperationError("bankCopyFile", error);
     },
 
-    async removeFolder(folder) {
+    async removeFolder(folder, keep) {
       const { data, error } = await bucket().list(folder, { limit: 1000 });
       if (error) throw safeOperationError("bankListFolder", error);
-      const paths = (data ?? []).map((entry) => `${folder}/${entry.name}`);
+      const paths = (data ?? [])
+        .map((entry) => `${folder}/${entry.name}`)
+        .filter((path) => path !== keep);
       if (paths.length === 0) return;
       const removed = await bucket().remove(paths);
       if (removed.error) throw safeOperationError("bankRemoveFolder", removed.error);

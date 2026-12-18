@@ -26,7 +26,10 @@ create table if not exists public.bank_documents (
   uploaded_at timestamptz not null default timezone('utc', now()),
   revocation_date date,
   deleted_at timestamptz,
-  deleted_by uuid references public.profiles (id) on delete set null
+  deleted_by uuid references public.profiles (id) on delete set null,
+  -- When Kyle's Relay alert went out (or wasn't due). Null: the next
+  -- finish or the daily sweep retries it.
+  alerted_at timestamptz
 );
 
 create index if not exists bank_documents_organization_id_uploaded_at_idx
@@ -34,7 +37,10 @@ create index if not exists bank_documents_organization_id_uploaded_at_idx
 
 create table if not exists public.bank_upload_links (
   id uuid primary key default gen_random_uuid(),
-  organization_id uuid not null references public.organizations (id) on delete cascade,
+  -- restrict: the daily sweep needs every link to find files a late upload
+  -- may still leave, so a client with links is never deleted out from
+  -- under them.
+  organization_id uuid not null references public.organizations (id) on delete restrict,
   token_hash text not null unique check (token_hash ~ '^[0-9a-f]{64}$'),
   created_by uuid references public.profiles (id) on delete set null,
   created_at timestamptz not null default timezone('utc', now()),
@@ -45,8 +51,9 @@ create table if not exists public.bank_upload_links (
   -- finish within two hours of it (Supabase's signed upload URL lifetime).
   upload_started_at timestamptz,
   -- The latest attempt's own staging path (staging/<link id>/<random>).
-  -- The received file is copied to <organization id>/<link id>, where no
-  -- upload slot ever points.
+  -- A checked file is copied to <organization id>/<link id>/<random>,
+  -- where no upload slot ever points; only the latest attempt's copy can
+  -- be recorded.
   upload_path text,
   -- When the daily sweep removed any file left by this unfinished link.
   swept_at timestamptz,
@@ -181,10 +188,12 @@ $$;
 
 -- Record the file a link received and close the link, once. A retry on a
 -- used link returns its document with out_created false. Returns no row
--- for a cancelled link, one never started, or one past both its expiry
--- and its upload's two hours.
+-- for a cancelled or swept link, one never started, one past both its
+-- expiry and its upload's two hours, or when p_upload_path is no longer
+-- the link's latest attempt.
 create or replace function public.bank_complete_upload(
   p_link_id uuid,
+  p_upload_path text,
   p_storage_path text,
   p_file_type text,
   p_file_size bigint,
@@ -209,6 +218,8 @@ begin
   end if;
 
   if v_link.cancelled_at is not null
+     or v_link.swept_at is not null
+     or v_link.upload_path is distinct from p_upload_path
      or v_link.upload_started_at is null
      or p_now > greatest(v_link.expires_at, v_link.upload_started_at + interval '2 hours') then
     return;
@@ -226,17 +237,53 @@ begin
 end;
 $$;
 
+-- Claim a listed link for the daily sweep under its lock: re-check that
+-- no upload can finish on it any more and mark it swept, so none can
+-- complete afterwards. Returns whether it was used and its document's
+-- kept path (which the sweep must keep), or no row if it doesn't qualify.
+create or replace function public.bank_claim_upload_sweep(
+  p_link_id uuid,
+  p_started_before timestamptz,
+  p_now timestamptz
+)
+returns table (out_used boolean, out_document_path text)
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_link public.bank_upload_links%rowtype;
+begin
+  select * into v_link from public.bank_upload_links where id = p_link_id for update;
+  if not found
+     or v_link.swept_at is not null
+     or v_link.upload_started_at is null
+     or v_link.upload_started_at >= p_started_before
+     or not (v_link.used_at is not null or v_link.cancelled_at is not null or v_link.expires_at <= p_now) then
+    return;
+  end if;
+
+  update public.bank_upload_links set swept_at = p_now where id = p_link_id;
+
+  return query
+    select v_link.used_at is not null,
+      (select storage_path from public.bank_documents where id = v_link.bank_document_id);
+end;
+$$;
+
 revoke all on function public.bank_create_upload_link(uuid, text, uuid, timestamptz, timestamptz)
   from public, anon, authenticated;
 revoke all on function public.bank_cancel_upload_link(uuid, timestamptz) from public, anon, authenticated;
 revoke all on function public.bank_start_upload(uuid, timestamptz, text) from public, anon, authenticated;
-revoke all on function public.bank_complete_upload(uuid, text, text, bigint, timestamptz)
+revoke all on function public.bank_claim_upload_sweep(uuid, timestamptz, timestamptz)
+  from public, anon, authenticated;
+revoke all on function public.bank_complete_upload(uuid, text, text, text, bigint, timestamptz)
   from public, anon, authenticated;
 grant execute on function public.bank_create_upload_link(uuid, text, uuid, timestamptz, timestamptz)
   to service_role;
 grant execute on function public.bank_cancel_upload_link(uuid, timestamptz) to service_role;
 grant execute on function public.bank_start_upload(uuid, timestamptz, text) to service_role;
-grant execute on function public.bank_complete_upload(uuid, text, text, bigint, timestamptz)
+grant execute on function public.bank_claim_upload_sweep(uuid, timestamptz, timestamptz) to service_role;
+grant execute on function public.bank_complete_upload(uuid, text, text, text, bigint, timestamptz)
   to service_role;
 
 -- A Relay alert about a Bank document has no Ticket.

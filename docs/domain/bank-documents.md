@@ -67,21 +67,28 @@ at 4.5 MB, so the file never passes through Vercel:
 3. The browser uploads straight to the bucket (`uploadToSignedUrl`).
 4. `POST /api/bank-upload/finish` — reads the latest attempt back, checks
    its first bytes really are PDF/JPG/PNG (anything else is removed, only
-   that attempt's file, and the link stays open), copies it to the kept path
-   `<organization_id>/<link_id>`, where no upload slot ever points (so an
-   outstanding slot can't replace or restore a deleted document), records
-   the Bank document and closes the link in one transaction
-   (`bank_complete_upload`, under the link's row lock), then sends Kyle's
-   Relay alert. Safe to repeat. An upload started before expiry may finish
-   within its two hours.
+   that attempt's file, and the link stays open), copies it to that
+   attempt's kept path `<organization_id>/<link_id>/<random>`, where no
+   upload slot ever points (so an outstanding slot can't replace or restore
+   a deleted document), records the Bank document and closes the link in
+   one transaction (`bank_complete_upload`, under the link's row lock, and
+   only while that attempt is the link's latest `upload_path`, so two
+   overlapping attempts can't mix one file's bytes with the other's type),
+   then sends Kyle's Relay alert. Safe to repeat. An upload started before
+   expiry may finish within its two hours.
 
 Cancelling or replacing a link removes any unfinished file it left. A
 signed slot can't be revoked and keeps accepting a file for two hours, so a
 file can land after its link closed: `finish` on a closed link removes it,
 and a daily cron (`/api/cron/bank-upload-sweep`, `CRON_SECRET`, in
 `vercel.json`) removes what any cancelled or expired link left once its last
-slot ran out (`bank_upload_links.swept_at`). For a used link it removes
-only the staging files, never the kept document. The browser uploads the file's
+slot ran out (`bank_upload_links.swept_at`). Each listed link is claimed
+under its row lock (`bank_claim_upload_sweep`), which re-checks it and
+marks it swept, so a finish committing at the same moment is either seen
+(the document is kept) or refused. For a used link the sweep removes only
+the staging files and refused copies, never the kept document. A client
+with any Upload link can't be deleted (`on delete restrict`), so the sweep
+always finds them. The browser uploads the file's
 raw bytes with the declared type, so the client's own file name never
 leaves their device. All
 three routes share a per-IP rate limit (`bank-upload`, keyed by
@@ -92,7 +99,10 @@ diagnostic log, like the chat.
 
 `[Acme] Bank document received` plus the link to the client's Bank documents
 tab (`formatBankDocumentAlert`), logged in `relay_alerts.bank_document_id`.
-Never the file or anything from it. Sent through the desk
+Never the file or anything from it. A failed alert is retried: the
+document's `alerted_at` stays null until it goes out (or isn't due), and the
+next finish on that link or the daily sweep sends it again. Cleanup after
+recording never blocks the alert. Sent through the desk
 (`alertBankDocumentReceived`), so it follows `SMS_GATEWAY_MODE` and Kyle's
 opt-out like every other alert.
 

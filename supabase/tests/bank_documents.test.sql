@@ -58,7 +58,7 @@ begin
     'public.bank_create_upload_link(uuid, text, uuid, timestamptz, timestamptz)', 'execute'),
     'authenticated cannot create links';
   assert not has_function_privilege('anon',
-    'public.bank_complete_upload(uuid, text, text, bigint, timestamptz)', 'execute'),
+    'public.bank_complete_upload(uuid, text, text, text, bigint, timestamptz)', 'execute'),
     'anon cannot complete uploads';
   assert has_function_privilege('service_role',
     'public.bank_create_upload_link(uuid, text, uuid, timestamptz, timestamptz)', 'execute'),
@@ -70,8 +70,14 @@ begin
     'public.bank_start_upload(uuid, timestamptz, text)', 'execute'),
     'service role starts uploads';
   assert has_function_privilege('service_role',
-    'public.bank_complete_upload(uuid, text, text, bigint, timestamptz)', 'execute'),
+    'public.bank_complete_upload(uuid, text, text, text, bigint, timestamptz)', 'execute'),
     'service role completes uploads';
+  assert has_function_privilege('service_role',
+    'public.bank_claim_upload_sweep(uuid, timestamptz, timestamptz)', 'execute'),
+    'service role claims sweeps';
+  assert not has_function_privilege('authenticated',
+    'public.bank_claim_upload_sweep(uuid, timestamptz, timestamptz)', 'execute'),
+    'authenticated cannot claim sweeps';
 end $$;
 
 set role service_role;
@@ -129,15 +135,15 @@ begin
   select id into v_link from public.bank_upload_links where token_hash = repeat('b', 64);
 
   select * into r from public.bank_complete_upload(
-    v_link, '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:05Z');
+    v_link, 'staging/test', '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:05Z');
   assert not found, 'complete before start: nothing';
 
-  assert public.bank_start_upload(v_link, '2026-12-18 11:04Z', 'staging/a1'), 'start: open link starts';
-  assert (select upload_path from public.bank_upload_links where id = v_link) = 'staging/a1',
+  assert public.bank_start_upload(v_link, '2026-12-18 11:04Z', 'staging/test'), 'start: open link starts';
+  assert (select upload_path from public.bank_upload_links where id = v_link) = 'staging/test',
     'start: records the attempt''s path';
 
   select * into r from public.bank_complete_upload(
-    v_link, '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:05Z');
+    v_link, 'staging/test', '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:05Z');
   assert r.out_created, 'complete: created';
   v_doc := r.out_document_id;
   assert (select used_at from public.bank_upload_links where id = v_link) = '2026-12-18 11:05Z',
@@ -148,7 +154,7 @@ begin
     = '00000000-0000-0000-0000-0000000bd001', 'complete: document belongs to the client';
 
   select * into r from public.bank_complete_upload(
-    v_link, '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:06Z');
+    v_link, 'staging/test', '00000000-0000-0000-0000-0000000bd001/x', 'pdf', 1000, '2026-12-18 11:06Z');
   assert r.out_document_id = v_doc and not r.out_created, 'complete retry: same document, not new';
   assert (select count(*) from public.bank_documents where id = v_doc) = 1, 'complete retry: one row';
 
@@ -173,7 +179,7 @@ begin
   assert v_cancelled = array[v_link], 'cancel: returns the cancelled link';
   assert not public.bank_start_upload(v_link, '2026-12-18 12:03Z', 'staging/test'), 'start: cancelled link does not start';
   select * into r from public.bank_complete_upload(
-    v_link, '00000000-0000-0000-0000-0000000bd001/y', 'png', 1000, '2026-12-18 12:03Z');
+    v_link, 'staging/test', '00000000-0000-0000-0000-0000000bd001/y', 'png', 1000, '2026-12-18 12:03Z');
   assert not found, 'complete: cancelled link records nothing';
   assert public.bank_cancel_upload_link('00000000-0000-0000-0000-0000000bd001', '2026-12-18 12:04Z') = '{}',
     'cancel: nothing left to cancel';
@@ -191,10 +197,10 @@ begin
   assert not public.bank_start_upload(v_link, '2026-12-08 10:00Z', 'staging/test'), 'start: expired link does not start';
   assert public.bank_start_upload(v_link, '2026-12-08 09:30Z', 'staging/test'), 'start: just before expiry';
   select * into r from public.bank_complete_upload(
-    v_link, '00000000-0000-0000-0000-0000000bd002/z', 'jpg', 1000, '2026-12-08 11:31Z');
+    v_link, 'staging/test', '00000000-0000-0000-0000-0000000bd002/z', 'jpg', 1000, '2026-12-08 11:31Z');
   assert not found, 'complete: past the upload''s two hours records nothing';
   select * into r from public.bank_complete_upload(
-    v_link, '00000000-0000-0000-0000-0000000bd002/z', 'jpg', 1000, '2026-12-08 11:00Z');
+    v_link, 'staging/test', '00000000-0000-0000-0000-0000000bd002/z', 'jpg', 1000, '2026-12-08 11:00Z');
   assert r.out_created, 'complete: inside the upload''s two hours after expiry';
 end $$;
 
@@ -207,12 +213,14 @@ begin
     '00000000-0000-0000-0000-0000000bd002', repeat('9', 64), null, '2026-12-18 10:00Z', '2026-12-25 10:00Z');
   perform public.bank_start_upload(v_link, '2026-12-18 10:01Z', 'staging/test');
   begin
-    perform public.bank_complete_upload(v_link, 'p', 'gif', 1000, '2026-12-18 10:02Z');
+    perform public.bank_complete_upload(
+    v_link, 'staging/test', 'p', 'gif', 1000, '2026-12-18 10:02Z');
     assert false, 'gif: expected a check violation';
   exception when check_violation then null;
   end;
   begin
-    perform public.bank_complete_upload(v_link, 'p', 'pdf', 10485761, '2026-12-18 10:02Z');
+    perform public.bank_complete_upload(
+    v_link, 'staging/test', 'p', 'pdf', 10485761, '2026-12-18 10:02Z');
     assert false, 'oversize: expected a check violation';
   exception when check_violation then null;
   end;
@@ -222,6 +230,62 @@ begin
     assert false, 'hash: expected a check violation';
   exception when check_violation then null;
   end;
+end $$;
+
+-- 4b. Only the latest attempt can be recorded, and a swept link records
+--     nothing; the sweep claim re-checks under the lock and keeps a used
+--     link's document path.
+do $$
+declare
+  v_link uuid;
+  r record;
+begin
+  select out_link_id into v_link from public.bank_create_upload_link(
+    '00000000-0000-0000-0000-0000000bd002', repeat('5', 64), null, '2026-12-18 14:00Z', '2026-12-25 14:00Z');
+  perform public.bank_start_upload(v_link, '2026-12-18 14:01Z', 'staging/first');
+  perform public.bank_start_upload(v_link, '2026-12-18 14:02Z', 'staging/second');
+  select * into r from public.bank_complete_upload(
+    v_link, 'staging/first', 'org/first', 'pdf', 100, '2026-12-18 14:03Z');
+  assert not found, 'complete: an older attempt is refused';
+
+  -- Not claimable while it can still finish.
+  select * into r from public.bank_claim_upload_sweep(v_link, '2026-12-18 16:03Z', '2026-12-18 16:03Z');
+  assert not found, 'claim: an open link with a live slot is not swept';
+
+  perform public.bank_cancel_upload_link('00000000-0000-0000-0000-0000000bd002', '2026-12-18 14:04Z');
+  select * into r from public.bank_claim_upload_sweep(v_link, '2026-12-18 16:03Z', '2026-12-18 16:03Z');
+  assert found and not r.out_used and r.out_document_path is null, 'claim: cancelled link claimed';
+  assert (select swept_at from public.bank_upload_links where id = v_link) = '2026-12-18 16:03Z', 'claim: marked';
+  select * into r from public.bank_claim_upload_sweep(v_link, '2026-12-18 16:04Z', '2026-12-18 16:04Z');
+  assert not found, 'claim: once';
+end $$;
+
+do $$
+declare
+  v_link uuid;
+  r record;
+begin
+  select out_link_id into v_link from public.bank_create_upload_link(
+    '00000000-0000-0000-0000-0000000bd002', repeat('6', 64), null, '2026-12-18 15:00Z', '2026-12-18 15:30Z');
+  perform public.bank_start_upload(v_link, '2026-12-18 15:20Z', 'staging/late');
+  -- The sweep claims it once its slot ran out...
+  select * into r from public.bank_claim_upload_sweep(v_link, '2026-12-18 17:21Z', '2026-12-18 17:21Z');
+  assert found, 'claim: expired link claimed';
+  -- ...so a finish that arrives late (its clock behind) records nothing.
+  select * into r from public.bank_complete_upload(
+    v_link, 'staging/late', 'org/late', 'pdf', 100, '2026-12-18 15:25Z');
+  assert not found, 'complete: a swept link records nothing';
+end $$;
+
+do $$
+declare
+  r record;
+begin
+  select * into r from public.bank_claim_upload_sweep(
+    (select id from public.bank_upload_links where token_hash = repeat('b', 64)),
+    '2026-12-19 00:00Z', '2026-12-19 00:00Z');
+  assert found and r.out_used, 'claim: used link claimed';
+  assert r.out_document_path = '00000000-0000-0000-0000-0000000bd001/x', 'claim: returns the kept path';
 end $$;
 
 -- 5. A Relay alert can be about a Bank document.
@@ -238,9 +302,19 @@ begin
   end;
 end $$;
 
--- 6. A client with a Bank document can't be deleted out from under it.
+-- 6. A client with a Bank document, or with any Upload link (the sweep
+--    needs it), can't be deleted out from under it.
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-0000000bd003', 'Linkonly', 'linkonly');
 do $$
 begin
+  perform public.bank_create_upload_link(
+    '00000000-0000-0000-0000-0000000bd003', repeat('4', 64), null, '2026-12-18 10:00Z', '2026-12-25 10:00Z');
+  begin
+    delete from public.organizations where id = '00000000-0000-0000-0000-0000000bd003';
+    assert false, 'delete client with a link: expected a foreign key violation';
+  exception when foreign_key_violation then null;
+  end;
   begin
     delete from public.organizations where id = '00000000-0000-0000-0000-0000000bd001';
     assert false, 'delete client: expected a foreign key violation';
@@ -296,11 +370,11 @@ select dblink_connect('bank_racer', :'race_dsn') \g /dev/null
 begin;
 set local role service_role;
 select * from public.bank_complete_upload(
-  current_setting('bank_test.link')::uuid, '00000000-0000-0000-0000-0000000bd002/r', 'pdf', 1000,
+    current_setting('bank_test.link')::uuid, 'staging/test', '00000000-0000-0000-0000-0000000bd002/r', 'pdf', 1000,
   '2026-12-18 13:02Z') \g /dev/null
 select dblink_send_query('bank_racer', format($q$
   select out_document_id, out_created from public.bank_complete_upload(
-    %L::uuid, '00000000-0000-0000-0000-0000000bd002/r', 'pdf', 1000, '2026-12-18 13:02Z')
+    %L::uuid, 'staging/test', '00000000-0000-0000-0000-0000000bd002/r', 'pdf', 1000, '2026-12-18 13:02Z')
 $q$, current_setting('bank_test.link'))) \g /dev/null
 select pg_sleep(0.5) \g /dev/null
 do $$
