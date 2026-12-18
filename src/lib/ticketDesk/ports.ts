@@ -860,8 +860,9 @@ export interface WatchedNotionTask extends TicketNotionTask {
 }
 
 /**
- * One Relay alert: a text to Kyle's personal phone about a Ticket event, or
- * an "[unknown]" alert about an Unmatched text (then `ticketId` is null).
+ * One Relay alert: a text to Kyle's personal phone about a Ticket event, an
+ * "[unknown]" alert about an Unmatched text, a Pending text, or a Bank
+ * document that arrived (then `ticketId` is null).
  */
 export interface RelayAlert {
   ticketId: string | null;
@@ -869,6 +870,8 @@ export interface RelayAlert {
   unmatchedTextId?: string;
   /** Set only on alerts about a Pending text (no Ticket yet). */
   conversationMessageId?: string;
+  /** Set only on alerts about a Bank document that arrived (no Ticket). */
+  bankDocumentId?: string;
   /** The client message it was about; null for a new Ticket. */
   messageId: string | null;
   body: string;

@@ -5,6 +5,10 @@
     {
       "path": "/api/cron/notion-sync",
       "schedule": "0 14 * * *"
+    },
+    {
+      "path": "/api/cron/bank-upload-sweep",
+      "schedule": "30 14 * * *"
     }
   ]
 }

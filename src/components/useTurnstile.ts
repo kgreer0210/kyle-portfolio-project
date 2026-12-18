@@ -20,7 +20,11 @@ type Waiter = (result: TurnstileTokenResult) => void;
  * `active`. `getToken` hands out the current token or waits a bounded time for
  * one; `reset` discards a spent token and requests a fresh one.
  */
-export function useTurnstile(siteKey: string | undefined, active: boolean) {
+export function useTurnstile(
+  siteKey: string | undefined,
+  active: boolean,
+  action = "chat",
+) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const apiRef = useRef<TurnstileApi | null>(null);
   const widgetIdRef = useRef<string | null>(null);
@@ -55,7 +59,7 @@ export function useTurnstile(siteKey: string | undefined, active: boolean) {
         apiRef.current = api;
         widgetIdRef.current = api.render(container, {
           sitekey: siteKey,
-          action: "chat",
+          action,
           appearance: "interaction-only",
           retry: "auto",
           "refresh-expired": "auto",
@@ -107,7 +111,7 @@ export function useTurnstile(siteKey: string | undefined, active: boolean) {
       setInteractive(false);
       flush({ token: null, unavailable: true });
     };
-  }, [siteKey, active, flush, attempt]);
+  }, [siteKey, active, action, flush, attempt]);
 
   const getToken = useCallback((): Promise<TurnstileTokenResult> => {
     if (!siteKey) return Promise.resolve({ token: null, unavailable: false });

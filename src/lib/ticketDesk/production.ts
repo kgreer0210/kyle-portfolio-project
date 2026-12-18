@@ -835,6 +835,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           ticket_id: alert.ticketId,
           unmatched_text_id: alert.unmatchedTextId ?? null,
           conversation_message_id: alert.conversationMessageId ?? null,
+          bank_document_id: alert.bankDocumentId ?? null,
           message_id: alert.messageId,
           body: alert.body,
           sent_at: alert.sentAt,

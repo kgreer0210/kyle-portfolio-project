@@ -40,6 +40,8 @@ import {
   formatClientTextAlert,
   formatRelayAlert,
   formatUnmatchedAlert,
+  formatBankDocumentAlert,
+  adminBankDocumentsUrl,
   kylePhoneAutoAnswer,
   messagesClient,
   newTicketAlertText,
@@ -1755,6 +1757,27 @@ export function createTicketDesk(ports: DeskPorts) {
           .catch(logFailure("welcome text release failed"));
       }
       return result;
+    },
+
+    /**
+     * A client sent a Bank document through their Upload link: a Relay alert
+     * naming the client, with a link to their Bank documents tab. Never
+     * throws (see sendRelayAlert).
+     */
+    alertBankDocumentReceived(input: {
+      bankDocumentId: string;
+      organizationId: string;
+      organizationName: string;
+    }): Promise<RelayAlertOutcome> {
+      return sendRelayAlert({
+        ticketId: null,
+        bankDocumentId: input.bankDocumentId,
+        messageId: null,
+        body: formatBankDocumentAlert(
+          input.organizationName,
+          adminBankDocumentsUrl(config.siteUrl, input.organizationId),
+        ),
+      });
     },
 
     /** Kyle resends the welcome text from the admin. Opted-out numbers get nothing. */

@@ -79,7 +79,8 @@ _Avoid_: Resolved, closed, in progress
 
 **Relay alert**:
 A text to Kyle's personal phone announcing a new Ticket, a client message,
-or an **Unmatched text**, with a link to it in the admin. It is one-way: Kyle
+an **Unmatched text**, or a **Bank document** that arrived, with a link to
+it in the admin (never the document itself). It is one-way: Kyle
 replies from the admin, never by texting back.
 _Avoid_: Notification (too broad), forward
 
@@ -112,3 +113,26 @@ A Ticket Kyle creates himself from a text sent to his personal phone. It is
 silent: the system never messages the client about it, and Kyle keeps the
 conversation on his personal phone. It still appears in the client's history.
 _Avoid_: Manual ticket, quick-add (that is the tool, not the thing)
+
+## Payments
+
+**Bank document**:
+A voided check or direct deposit form a client sends Kyle so he can set up
+an ACH authorization with his credit union. The authorization itself is
+signed elsewhere. Each Bank document has its own **Revocation date**, so a
+client who switches banks has one revoked document and one active one.
+_Avoid_: ACH form, authorization (that is the signed agreement), voided check
+(when the file could be either kind)
+
+**Revocation date**:
+The day the ACH authorization a **Bank document** supports was revoked,
+which Kyle records on that document. The credit union requires the document
+to be kept for two years after this date; until it is set, the document is
+active and has no end date for keeping it.
+_Avoid_: Expiry, deletion date
+
+**Upload link**:
+A private link Kyle makes for one client so they can send one **Bank
+document** without signing in. It works once: it closes after a file
+arrives, after 7 days, or when Kyle cancels it.
+_Avoid_: Portal link, invite, upload token (the secret inside the link)

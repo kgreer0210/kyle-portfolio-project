@@ -1,0 +1,132 @@
+_Added Dec 18, 2026. This file is the source of truth for Bank documents and Upload links._
+
+## Bank documents and Upload links
+
+A client sends Kyle a voided check or direct deposit form (a **Bank
+document**) so he can set up an ACH authorization with Robins Financial
+Credit Union. The authorization itself is signed outside the site; this
+feature only receives the file. Terms are in `GLOSSARY.md`.
+
+Robins requires each authorization to be kept for two years past its
+revocation, and banking information sent over an unsecured network to be
+encrypted. Files travel over HTTPS (TLS 1.2+) straight to a private Supabase
+Storage bucket; Supabase encrypts stored data at rest (AES-256).
+
+### Rules to preserve
+
+- Bank documents live only in the private `bank-documents` bucket (10 MB,
+  PDF/JPG/PNG), never in `ticket-attachments` (which organization members can
+  read). The bucket has no storage policies: only the server (service role)
+  reads or writes it. Clients never see a Bank document, even their own.
+- Never store or log an account or routing number. The client's own file
+  name is never kept (it may hold one); downloads are named by the site, e.g.
+  "Acme – bank document – 2026-12-18.pdf". There is no note field.
+- Never log an Upload link's secret. The database keeps only its SHA-256
+  hash (`bank_upload_links.token_hash`, which the signed-in role can't
+  select). The secret rides in the URL fragment (`/bank-upload#<secret>`),
+  which never reaches the server, Vercel logs or Sentry, and goes to
+  `/api/bank-upload/*` in request bodies. The page is noindex, has no
+  referrer, no GA (`ANALYTICS_EXCLUDED_PREFIXES`) and no marketing chrome or
+  chat widget (`AppShell`).
+- There is no automatic deletion. Each Bank document has its own Revocation
+  date, which Kyle records; the admin shows "Keep until" (two years later; a
+  Feb 29 revocation keeps until Mar 1). Kyle may delete at any time: inside
+  the window, or while the document is active, the confirmation warns
+  "Robins requires keeping this until …" and asks again. Deleting removes the
+  file for good and keeps the row (`deleted_at`) as the retention record. A
+  client with Bank documents can't be deleted (`on delete restrict`).
+- Any admin can open Bank documents (same as the rest of the CRM).
+
+### Upload links
+
+Kyle makes a link on the client record's **Bank documents** tab
+(`/admin/clients/[organizationId]?tab=bank-documents`). The full URL is shown
+once, with Copy; Kyle sends it himself (the site never texts or emails it).
+A link works for one file, for 7 days, until Kyle cancels it. A client has
+at most one open link: making a new one cancels the unused one
+(`bank_upload_links_one_open_per_client`). Used, expired, cancelled and
+unknown links all show the same "This link no longer works" page. A
+network or server error shows "We couldn't check your link" with Try
+again instead, and opening another link in the same tab re-checks it.
+
+The upload page greets the client's primary contact by first name
+(`organizations.primary_contact_name`; "Hi there" when blank).
+
+### Upload flow
+
+`src/lib/bankDocuments/service.ts` holds the logic, over ports (store, file
+storage, alerts, clock); routes are thin. Vercel caps function request bodies
+at 4.5 MB, so the file never passes through Vercel:
+
+1. `POST /api/bank-upload/open` — open (with first name) or closed.
+2. `POST /api/bank-upload/start` — Turnstile (action `bank_upload`) and the
+   rate limit, then a single-use Supabase signed upload URL (no upsert) for
+   the attempt's own path, `staging/<link_id>/<random>`, recorded as the
+   link's `upload_path`. If a file already arrived on the latest slot, it
+   finishes that instead.
+3. The browser uploads straight to the bucket (`uploadToSignedUrl`).
+4. `POST /api/bank-upload/finish` — reads the latest attempt back, checks
+   its first bytes really are PDF/JPG/PNG (anything else is removed, only
+   that attempt's file, and the link stays open), copies it to that
+   attempt's kept path `<organization_id>/<link_id>/<random>`, where no
+   upload slot ever points (so an outstanding slot can't replace or restore
+   a deleted document), records the Bank document and closes the link in
+   one transaction (`bank_complete_upload`, under the link's row lock, and
+   only while that attempt is the link's latest `upload_path`, so two
+   overlapping attempts can't mix one file's bytes with the other's type),
+   then sends Kyle's Relay alert. Safe to repeat. An upload started before
+   expiry may finish within its two hours.
+
+Cancelling or replacing a link removes any unfinished file it left. A
+signed slot can't be revoked and keeps accepting a file for two hours, so a
+file can land after its link closed: `finish` on a closed link removes it,
+and a daily cron (`/api/cron/bank-upload-sweep`, `CRON_SECRET`, in
+`vercel.json`) removes what any cancelled or expired link left once its last
+slot ran out (`bank_upload_links.swept_at`). Each listed link is claimed
+under its row lock (`bank_claim_upload_sweep`), which re-checks it and
+marks it swept, so a finish committing at the same moment is either seen
+(the document is kept) or refused. For a used link the sweep removes only
+the staging files and refused copies, never the kept document. A client
+with any Upload link can't be deleted (`on delete restrict`), so the sweep
+always finds them. The browser uploads the file's
+raw bytes with the declared type, so the client's own file name never
+leaves their device. All
+three routes share a per-IP rate limit (`bank-upload`, keyed by
+`RATE_LIMIT_SECRET`); missing Turnstile configuration bypasses it with a
+diagnostic log, like the chat.
+
+### Relay alert
+
+`[Acme] Bank document received` plus the link to the client's Bank documents
+tab (`formatBankDocumentAlert`), logged in `relay_alerts.bank_document_id`.
+Never the file or anything from it. A failed alert is retried: the
+document's `alerted_at` stays null until it goes out (or isn't due), and the
+next finish on that link or the daily sweep sends it again. Cleanup after
+recording never blocks the alert. Sent through the desk
+(`alertBankDocumentReceived`), so it follows `SMS_GATEWAY_MODE` and Kyle's
+opt-out like every other alert.
+
+### Admin routes
+
+- `POST`/`DELETE /api/admin/clients/[organizationId]/bank-upload-link` —
+  make (URL in this response only) or cancel the link.
+- `PATCH /api/admin/bank-documents/[documentId]` — set or clear the
+  Revocation date (not in the future).
+- `DELETE /api/admin/bank-documents/[documentId]` — delete the file, keep
+  the row.
+- `GET /api/admin/bank-documents/[documentId]/download` — a 303 to a
+  60-second signed download.
+
+Each checks the admin itself (`requireApiAdminUser`) and validates IDs
+before any query.
+
+### Tests
+
+- `src/lib/bankDocuments/__tests__/` — rules and the service (in-memory
+  fakes in `testing.ts`).
+- `src/lib/ticketDesk/__tests__/bankDocumentAlert.test.ts` — the alert.
+- `supabase/tests/bank_documents.test.sql` (run by
+  `run-ticket-desk-tests.sh`) — bucket, grants, RLS, the functions, and a
+  two-connection race on finishing.
+- `e2e/bank-upload-layout.spec.ts` — the page in Chromium and WebKit
+  (`npm run test:layout` after a build).

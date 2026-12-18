@@ -220,6 +220,10 @@ Relay alerts only; he replies from the admin. Alerts go out for:
   the line before the link; later alerts don't.
 - An Unmatched text: `[unknown] +14785550999` and a link to the Unmatched
   list, with no excerpt (`formatUnmatchedAlert`).
+- A Bank document a client sent through their Upload link:
+  `[Acme] Bank document received` and a link to the client's Bank
+  documents tab, never the file (`formatBankDocumentAlert`; see
+  `docs/domain/bank-documents.md`).
 
 Nothing Kyle does himself alerts him (a Convert, an assignment, a Logged
 ticket). Formats and flags live in `src/lib/ticketDesk/rules.ts`. Each

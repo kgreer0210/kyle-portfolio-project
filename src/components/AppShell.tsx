@@ -8,7 +8,9 @@ import { BackToTop, Footer, Header } from "@/components";
 import ChatWidget from "@/components/ChatWidget";
 import { FLOATING_CLEARANCE } from "@/components/floatingControls";
 
+// No marketing chrome or chat widget on these.
 const appPrefixes = [
+  "/bank-upload",
   "/login",
   "/reset-password",
   "/portal",

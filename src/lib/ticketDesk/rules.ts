@@ -190,6 +190,19 @@ export function formatUnmatchedAlert(fromNumber: string, url: string): string {
   return `[unknown] ${fromNumber}\n${url}`;
 }
 
+/** A client's Bank documents tab on their admin record. */
+export function adminBankDocumentsUrl(siteUrl: string, organizationId: string): string {
+  return adminUrl(siteUrl, `/admin/clients/${encodeURIComponent(organizationId)}?tab=bank-documents`);
+}
+
+/**
+ * Kyle's alert that a client sent a Bank document: the client and a link to
+ * their Bank documents tab, never the file or anything from it.
+ */
+export function formatBankDocumentAlert(organizationName: string, url: string): string {
+  return `[${organizationName}] Bank document received\n${url}`;
+}
+
 /**
  * The one answer to a text from Kyle's personal phone to the Business
  * number. Replies go out from the admin; nothing he texts there is relayed.
