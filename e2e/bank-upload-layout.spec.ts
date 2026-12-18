@@ -66,3 +66,43 @@ test("an open Upload link greets the client and offers one file", async ({ page 
   );
   expect(overflow).toBeLessThanOrEqual(0);
 });
+
+test("a temporary failure offers Try again instead of calling the link dead", async ({ page }) => {
+  let calls = 0;
+  await page.route("**/api/bank-upload/open", (route) => {
+    calls += 1;
+    return calls === 1
+      ? route.fulfill({ status: 500, contentType: "application/json", body: '{"status":"error"}' })
+      : route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: '{"state":"open","firstName":"Jane"}',
+        });
+  });
+  await page.setViewportSize({ width: 375, height: 900 });
+  await page.goto(`/bank-upload#${"y".repeat(43)}`);
+
+  await expect(page.getByTestId("bank-upload-unavailable")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("bank-upload-closed")).toHaveCount(0);
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByRole("heading", { name: /Hi Jane,/ })).toBeVisible();
+});
+
+test("opening another Upload link in the same tab checks the new link", async ({ page }) => {
+  const first = "a".repeat(43);
+  const second = "b".repeat(43);
+  await page.route("**/api/bank-upload/open", async (route) => {
+    const { token } = route.request().postDataJSON() as { token: string };
+    const body =
+      token === first ? '{"state":"open","firstName":"Jane"}' : '{"state":"open","firstName":"Sam"}';
+    return route.fulfill({ status: 200, contentType: "application/json", body });
+  });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`/bank-upload#${first}`);
+  await expect(page.getByRole("heading", { name: /Hi Jane,/ })).toBeVisible({ timeout: 15_000 });
+
+  await page.evaluate((secret) => {
+    window.location.hash = secret;
+  }, second);
+  await expect(page.getByRole("heading", { name: /Hi Sam,/ })).toBeVisible();
+});

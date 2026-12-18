@@ -20,7 +20,7 @@ export const testSiteUrl = "https://kygr.test";
 
 export function createInMemoryBankDocumentStore() {
   const organizations = new Map<string, BankOrganization>();
-  const links: Array<UploadLinkRecord & { tokenHash: string }> = [];
+  const links: Array<UploadLinkRecord & { tokenHash: string; sweptAt?: string }> = [];
   const documents: BankDocumentRecord[] = [];
   let seq = 0;
   const nextId = (prefix: string) => `${prefix}-${(seq += 1)}`;
@@ -123,6 +123,22 @@ export function createInMemoryBankDocumentStore() {
       if (!document || document.deletedAt) return false;
       document.revocationDate = revocationDate;
       return true;
+    },
+    async listUploadsToSweep({ startedBefore, now }) {
+      return links
+        .filter(
+          (link) =>
+            !link.usedAt &&
+            !link.sweptAt &&
+            link.uploadStartedAt !== null &&
+            link.uploadStartedAt < startedBefore &&
+            (link.cancelledAt !== null || link.expiresAt <= now),
+        )
+        .map((link) => ({ id: link.id, organizationId: link.organizationId }));
+    },
+    async markSwept(linkId, now) {
+      const link = links.find((candidate) => candidate.id === linkId);
+      if (link) link.sweptAt = now;
     },
     async markDeleted(id, now) {
       const document = documents.find((candidate) => candidate.id === id);

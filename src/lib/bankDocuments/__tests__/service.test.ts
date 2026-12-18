@@ -233,6 +233,58 @@ describe("Sending a Bank document", () => {
   });
 });
 
+describe("Files that arrive after a link closed", () => {
+  async function startedThenCancelled(world: ReturnType<typeof setup>) {
+    const { token } = await makeLink(world);
+    const started = await world.service.startUpload(token, { mimeType: "application/pdf", size: 100 });
+    if (started.status !== "ready") throw new Error("expected a slot");
+    await world.service.cancelUploadLink("org-1");
+    // The signed slot still works for two hours: the file lands anyway.
+    world.files.put(started.path, pdfBytes(100));
+    return { token, path: started.path };
+  }
+
+  it("removes it when the page finishes on the cancelled link", async () => {
+    const world = setup();
+    const { token } = await startedThenCancelled(world);
+
+    expect(await world.service.finishUpload(token)).toEqual({ status: "closed" });
+    expect(world.files.paths()).toEqual([]);
+    expect(world.alerts.sent).toEqual([]);
+  });
+
+  it("removes it in the daily sweep once every slot the link handed out has run out", async () => {
+    const world = setup();
+    await startedThenCancelled(world);
+
+    expect(await world.service.sweepUnfinishedUploads()).toEqual({ removed: 0 });
+    expect(world.files.paths()).toHaveLength(1);
+
+    world.clock.advanceMinutes(121);
+    expect(await world.service.sweepUnfinishedUploads()).toEqual({ removed: 1 });
+    expect(world.files.paths()).toEqual([]);
+    // Each link is swept once.
+    expect(await world.service.sweepUnfinishedUploads()).toEqual({ removed: 0 });
+  });
+
+  it("sweeps an expired link's unfinished file but never a received Bank document", async () => {
+    const world = setup();
+    const received = await makeLink(world, "org-2");
+    await upload(world, received.token, pdfBytes(100));
+    const { token } = await makeLink(world);
+    const started = await world.service.startUpload(token, { mimeType: "application/pdf", size: 100 });
+    if (started.status !== "ready") throw new Error("expected a slot");
+    world.files.put(started.path, pdfBytes(100));
+
+    world.clock.advanceDays(8);
+    expect(await world.service.sweepUnfinishedUploads()).toEqual({ removed: 1 });
+    expect(world.files.paths()).toHaveLength(1);
+    expect((await world.service.listBankDocuments("org-2")).documents).toHaveLength(1);
+    expect(await world.service.downloadUrl((await world.service.listBankDocuments("org-2")).documents[0].id))
+      .not.toBeNull();
+  });
+});
+
 describe("Keeping and deleting Bank documents", () => {
   async function received(world: ReturnType<typeof setup>) {
     const { token } = await makeLink(world);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useTurnstile } from "@/components/useTurnstile";
 import {
   BANK_FILE_ACCEPT,
@@ -13,6 +13,7 @@ import { createBrowserSupabaseClient } from "@/lib/supabase/browser";
 type PageState =
   | { kind: "loading" }
   | { kind: "closed" }
+  | { kind: "unavailable" }
   | { kind: "open"; firstName: string | null }
   | { kind: "received" };
 
@@ -51,6 +52,10 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
   const secretRef = useRef<string | null>(null);
+  // Bumped whenever the page looks up a link (load, a new fragment, Try
+  // again), so an answer or upload for an earlier link is dropped.
+  const generationRef = useRef(0);
+  const [generation, setGeneration] = useState(0);
   const {
     containerRef: turnstileContainerRef,
     getToken: getTurnstileToken,
@@ -59,25 +64,49 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
     interactive: turnstileInteractive,
   } = useTurnstile(turnstileSiteKey, state.kind === "open", TURNSTILE_ACTION);
 
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      const secret = secretFromHash();
-      secretRef.current = secret;
-      const answer = secret
-        ? await post<{ state: "open"; firstName: string | null } | { state: "closed" }>(
-            "/api/bank-upload/open",
-            { token: secret },
-          ).catch(() => null)
-        : null;
-      if (cancelled) return;
-      const data = answer?.data;
-      setState(data?.state === "open" ? { kind: "open", firstName: data.firstName } : { kind: "closed" });
-    })();
-    return () => {
-      cancelled = true;
-    };
+  /** Look up the link in the fragment. Only an explicit "closed" closes it. */
+  const lookUp = useCallback(async () => {
+    const current = (generationRef.current += 1);
+    const secret = secretFromHash();
+    secretRef.current = secret;
+    let next: PageState;
+    if (!secret) {
+      next = { kind: "closed" };
+    } else {
+      const answer = await post<{ state: "open"; firstName: string | null } | { state: "closed" }>(
+        "/api/bank-upload/open",
+        { token: secret },
+      ).catch(() => null);
+      const data = answer?.ok ? answer.data : null;
+      next =
+        data?.state === "open"
+          ? { kind: "open", firstName: data.firstName }
+          : data?.state === "closed"
+            ? { kind: "closed" }
+            : { kind: "unavailable" };
+    }
+    // A newer lookup (another link) wins.
+    if (current !== generationRef.current) return;
+    setGeneration(current);
+    setFile(null);
+    setError("");
+    setState(next);
   }, []);
+
+  useEffect(() => {
+    void lookUp();
+    // Opening another Upload link in this tab only changes the fragment:
+    // forget this one and check the new one.
+    const onHashChange = () => {
+      setState({ kind: "loading" });
+      void lookUp();
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      generationRef.current += 1;
+      window.removeEventListener("hashchange", onHashChange);
+    };
+  }, [lookUp]);
 
   function pickFile(picked: File | null) {
     setError("");
@@ -91,6 +120,9 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
     event.preventDefault();
     const secret = secretRef.current;
     if (!secret || !file || sending) return;
+    const current = generationRef.current;
+    // The page moved on to another link meanwhile: drop this upload's answers.
+    const stale = () => current !== generationRef.current;
     const mimeType = bankUploadMimeType(file);
     if (!mimeType) return setError(fileTypeMessage);
     if (file.size > MAX_BANK_DOCUMENT_BYTES) return setError(fileSizeMessage);
@@ -99,6 +131,7 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
     setError("");
     try {
       const check = await getTurnstileToken();
+      if (stale()) return;
       if (turnstileSiteKey && !check.token) {
         setError("The security check didn't finish. Please try again.");
         retryTurnstile();
@@ -116,6 +149,7 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
       });
       // A Turnstile token works once.
       resetTurnstile();
+      if (stale()) return;
       const startStatus = started.data && "status" in started.data ? started.data.status : null;
       if (startStatus === "received") return setState({ kind: "received" });
       if (startStatus === "closed") return setState({ kind: "closed" });
@@ -126,12 +160,19 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
       if (startStatus === "rate_limited") return setError("Too many tries. Wait a few minutes, then try again.");
       if (!started.data || startStatus !== "ready" || !("path" in started.data)) return setError(genericError);
 
+      // Raw bytes with the declared type: a File or Blob would go as
+      // multipart form data, carrying the client's own file name and a
+      // generic type the bucket refuses.
+      const bytes = await file.arrayBuffer();
+      if (stale()) return;
       const { error: uploadError } = await createBrowserSupabaseClient()
         .storage.from(BUCKET)
-        .uploadToSignedUrl(started.data.path, started.data.uploadToken, file, { contentType: mimeType });
+        .uploadToSignedUrl(started.data.path, started.data.uploadToken, bytes, { contentType: mimeType });
+      if (stale()) return;
       if (uploadError) return setError(genericError);
 
       const finished = await post<{ status: string }>("/api/bank-upload/finish", { token: secret });
+      if (stale()) return;
       const finishStatus = finished.data?.status;
       if (finishStatus === "received") return setState({ kind: "received" });
       if (finishStatus === "closed") return setState({ kind: "closed" });
@@ -140,7 +181,7 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
     } catch {
       setError(genericError);
     } finally {
-      setSending(false);
+      if (!stale()) setSending(false);
     }
   }
 
@@ -166,6 +207,27 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
           </a>
           . Please don&apos;t email your bank details.
         </p>
+      </section>
+    );
+  }
+
+  if (state.kind === "unavailable") {
+    return (
+      <section className="mt-6 rounded-3xl border border-penn-blue bg-oxford-blue/80 p-6 sm:p-8" data-testid="bank-upload-unavailable">
+        <h1 className="text-2xl font-semibold text-white sm:text-3xl">We couldn&apos;t check your link</h1>
+        <p className="mt-4 leading-7 text-text-secondary">
+          Something went wrong on our side or with the connection. Your link may still work.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            setState({ kind: "loading" });
+            void lookUp();
+          }}
+          className="mt-6 rounded-full bg-blue-ncs-strong px-6 py-3 font-semibold text-white transition hover:bg-lapis-lazuli"
+        >
+          Try again
+        </button>
       </section>
     );
   }
@@ -200,6 +262,7 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
             One PDF, JPG, or PNG, up to 10 MB. A clear phone photo is fine.
           </p>
           <input
+            key={generation}
             id="bank-file"
             name="file"
             type="file"

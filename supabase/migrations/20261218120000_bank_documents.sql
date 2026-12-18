@@ -44,8 +44,14 @@ create table if not exists public.bank_upload_links (
   -- The latest time the server handed out an upload slot; the upload may
   -- finish within two hours of it (Supabase's signed upload URL lifetime).
   upload_started_at timestamptz,
+  -- When the daily sweep removed any file left by this unfinished link.
+  swept_at timestamptz,
   bank_document_id uuid references public.bank_documents (id) on delete set null
 );
+
+create index if not exists bank_upload_links_unswept_idx
+  on public.bank_upload_links (upload_started_at)
+  where used_at is null and swept_at is null and upload_started_at is not null;
 
 create unique index if not exists bank_upload_links_one_open_per_client
   on public.bank_upload_links (organization_id)
@@ -69,7 +75,7 @@ revoke all on table public.bank_upload_links from anon, authenticated;
 grant select on table public.bank_documents to authenticated;
 -- Never token_hash: the admin sees a link's state, not its secret.
 grant select (id, organization_id, created_by, created_at, expires_at, cancelled_at, used_at,
-  upload_started_at, bank_document_id)
+  upload_started_at, swept_at, bank_document_id)
   on table public.bank_upload_links to authenticated;
 grant select, insert, update, delete on table public.bank_documents to service_role;
 grant select, insert, update, delete on table public.bank_upload_links to service_role;

@@ -191,6 +191,32 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
       if (error) throw safeOperationError("bankMarkDeleted", error);
       return (data?.length ?? 0) > 0;
     },
+
+    async listUploadsToSweep({ startedBefore, now }) {
+      const { data, error } = await supabase
+        .from("bank_upload_links")
+        .select("id, organization_id")
+        .is("used_at", null)
+        .is("swept_at", null)
+        .not("upload_started_at", "is", null)
+        .lt("upload_started_at", startedBefore)
+        .or(`cancelled_at.not.is.null,expires_at.lte."${now}"`)
+        .limit(500);
+      if (error) throw safeOperationError("bankListUploadsToSweep", error);
+      return ((data as Array<{ id: string; organization_id: string }> | null) ?? []).map((row) => ({
+        id: row.id,
+        organizationId: row.organization_id,
+      }));
+    },
+
+    async markSwept(linkId, now) {
+      const { error } = await supabase
+        .from("bank_upload_links")
+        .update({ swept_at: now })
+        .eq("id", linkId)
+        .is("used_at", null);
+      if (error) throw safeOperationError("bankMarkSwept", error);
+    },
   };
 }
 
@@ -205,9 +231,15 @@ export function createSupabaseBankFileStorage(supabase: SupabaseClient): BankFil
     },
 
     async read(path) {
-      const exists = await bucket().exists(path);
-      if (exists.error) throw safeOperationError("bankFileExists", exists.error);
-      if (!exists.data) return null;
+      // The SDK answers { data: false, error } for a missing file and throws
+      // for any other failure.
+      let found: boolean;
+      try {
+        found = (await bucket().exists(path)).data;
+      } catch (error) {
+        throw safeOperationError("bankFileExists", error);
+      }
+      if (!found) return null;
       const { data, error } = await bucket().download(path);
       if (error || !data) throw safeOperationError("bankReadFile", error);
       return new Uint8Array(await data.arrayBuffer());

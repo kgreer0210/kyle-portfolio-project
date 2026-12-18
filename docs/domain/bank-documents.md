@@ -45,7 +45,9 @@ once, with Copy; Kyle sends it himself (the site never texts or emails it).
 A link works for one file, for 7 days, until Kyle cancels it. A client has
 at most one open link: making a new one cancels the unused one
 (`bank_upload_links_one_open_per_client`). Used, expired, cancelled and
-unknown links all show the same "This link no longer works" page.
+unknown links all show the same "This link no longer works" page. A
+network or server error shows "We couldn't check your link" with Try
+again instead, and opening another link in the same tab re-checks it.
 
 The upload page greets the client's primary contact by first name
 (`organizations.primary_contact_name`; "Hi there" when blank).
@@ -70,7 +72,15 @@ at 4.5 MB, so the file never passes through Vercel:
    Relay alert. Safe to repeat. An upload started before expiry may finish
    within its two hours.
 
-Cancelling or replacing a link removes any unfinished file it left. All
+Cancelling or replacing a link removes any unfinished file it left. A
+signed slot can't be revoked and keeps accepting a file for two hours, so a
+file can land after its link closed: `finish` on a closed link removes it,
+and a daily cron (`/api/cron/bank-upload-sweep`, `CRON_SECRET`, in
+`vercel.json`) removes what any cancelled or expired link left once its last
+slot ran out (`bank_upload_links.swept_at`). It never touches a used link,
+so a received Bank document is never swept. The browser uploads the file's
+raw bytes with the declared type, so the client's own file name never
+leaves their device. All
 three routes share a per-IP rate limit (`bank-upload`, keyed by
 `RATE_LIMIT_SECRET`); missing Turnstile configuration bypasses it with a
 diagnostic log, like the chat.

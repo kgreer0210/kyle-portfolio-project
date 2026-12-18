@@ -90,6 +90,14 @@ export interface BankDocumentStore {
   setRevocationDate(id: string, revocationDate: string | null): Promise<boolean>;
   /** False when the document is missing or already deleted. */
   markDeleted(id: string, now: string, deletedBy: string): Promise<boolean>;
+  /**
+   * Unused links no upload can finish on any more (cancelled or expired)
+   * whose last slot was handed out before `startedBefore`, not yet swept.
+   */
+  listUploadsToSweep(input: { startedBefore: string; now: string }): Promise<
+    Array<{ id: string; organizationId: string }>
+  >;
+  markSwept(linkId: string, now: string): Promise<void>;
 }
 
 /** The private bank-documents bucket. */
@@ -308,8 +316,32 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
       const link = await findLink(token);
       if (!link) return { status: "closed" };
       if (link.usedAt) return { status: "received" };
-      if (!canFinish(link)) return { status: "closed" };
+      if (!canFinish(link)) {
+        // A slot handed out before the link closed still accepts a file;
+        // it can never become a Bank document, so it is never kept.
+        if (link.uploadStartedAt) await files.remove(uploadPath(link));
+        return { status: "closed" };
+      }
       return finish(link);
+    },
+
+    /**
+     * Remove files left by links that closed unfinished (cancelled or
+     * expired), once every slot they handed out has run out (two hours), so
+     * a late upload can't land afterwards. Received Bank documents are never
+     * touched: their links are used. Run daily by cron.
+     */
+    async sweepUnfinishedUploads(): Promise<{ removed: number }> {
+      const now = clock.now();
+      const links = await store.listUploadsToSweep({
+        startedBefore: new Date(now.getTime() - UPLOAD_SLOT_MS).toISOString(),
+        now: now.toISOString(),
+      });
+      for (const link of links) {
+        await files.remove(uploadPath(link));
+        await store.markSwept(link.id, now.toISOString());
+      }
+      return { removed: links.length };
     },
 
     /** A client's Bank documents, newest first, and their unused open link. */
