@@ -100,6 +100,8 @@ export interface VerifyTurnstileInput {
   secret: string;
   allowedHostnames: string[];
   remoteIp?: string | null;
+  /** The widget's action; the chat's unless a page sets its own. */
+  expectedAction?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
@@ -161,7 +163,7 @@ export async function verifyTurnstileToken(
     return { status: "rejected", reason: "invalid-token" };
   }
 
-  if (result.action !== TURNSTILE_ACTION) {
+  if (result.action !== (input.expectedAction ?? TURNSTILE_ACTION)) {
     return { status: "rejected", reason: "wrong-action" };
   }
   const hostname = result.hostname?.toLowerCase();

@@ -2,10 +2,12 @@ import { sendGAEvent } from "@next/third-parties/google";
 
 /**
  * GA4 is limited to the public marketing site. The admin CRM, client portal,
- * and their auth pages never load or report to Google Analytics.
+ * their auth pages, and the Bank document upload page never load or report
+ * to Google Analytics.
  */
 export const ANALYTICS_EXCLUDED_PREFIXES = [
   "/admin",
+  "/bank-upload",
   "/portal",
   "/login",
   "/auth",

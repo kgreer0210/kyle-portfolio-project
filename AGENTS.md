@@ -63,6 +63,14 @@ Internal notes (`docs/domain/tickets.md`):
 
 - Never return internal notes to a client.
 
+Bank documents (`docs/domain/bank-documents.md`):
+
+- Bank documents live only in the private `bank-documents` bucket; never
+  store or log an account or routing number, the client's file name, or an
+  Upload link's secret.
+- There is no automatic deletion: Robins requires two years past each
+  document's Revocation date.
+
 SMS consent and opt-out (A2P 10DLC; `docs/domain/a2p-consent.md` and
 `docs/domain/texting.md`):
 
@@ -101,6 +109,7 @@ Read the doc for the area you change before changing it. Each one holds the beha
 - Tickets, AI triage, logged tickets, Notion sync, logging: docs/domain/tickets.md
 - Client texts, Inbox, Relay alerts, unmatched texts, opt-out and welcome text (ADR-0003): docs/domain/texting.md
 - Authentication and passkeys: docs/domain/auth.md
+- Bank documents and Upload links (ACH voided checks): docs/domain/bank-documents.md
 
 ## Database work
 
@@ -125,7 +134,8 @@ needed) applies every migration in order to a throwaway Supabase Postgres
 and runs `sms_consents.test.sql` and `ticket_desk.test.sql` (the desk's
 transactional functions and grants, plus two-connection races through
 `dblink`, such as a number moved while a client text is authorized, or
-two texts from one client opening Tickets at once). Run it after changing
+two texts from one client opening Tickets at once), then
+`bank_documents.test.sql` (the Bank document tables, bucket and functions). Run it after changing
 a migration. `run-sms-consents-tests.sh` runs only the `sms_consents` tests.
 Never point it at a real project.
 
@@ -197,7 +207,9 @@ Admin navigation lives in `AdminNavigation`; the authenticated layout provides
 its persistent sidebar and compact header, and links Inbox (with the
 Pending text count; see "Inbox" in `docs/domain/texting.md`), Overview, Tickets, Clients, and
 Settings. Client profiles use `WorkspaceTabs`, which supports
-keyboard navigation and retains mounted form state when changing tabs. New
+keyboard navigation and retains mounted form state when changing tabs;
+`?tab=<id>` opens a tab first (the Bank documents Relay alert links to
+`?tab=bank-documents`). New
 clients are created contact-only at `/admin/clients/new`.
 The admin layout alone links the installable web-app manifest
 (`/admin.webmanifest`, defined in `src/lib/adminManifest.ts`; icons in

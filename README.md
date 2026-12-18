@@ -54,7 +54,7 @@ are developing. Environment files are ignored by Git.
 | Notifications | `DISCORD_WEBHOOK_URL` |
 | Email replies | `RESEND_WEBHOOK_SECRET`, `INBOUND_REPLY_DOMAIN` (e.g. `reply.kygrsolutions.com`), `INBOUND_REPLY_SECRET`; all optional, and emails stay link-only until set |
 | Texting (Business number) | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_MESSAGING_SERVICE_SID`, `TWILIO_BUSINESS_NUMBER`, `KYLE_PERSONAL_PHONE`, `SMS_GATEWAY_MODE` (`disabled` by default: logs instead of sending); server-only |
-| Chat abuse protection | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_ALLOWED_HOSTNAMES`, `RATE_LIMIT_SECRET`; see [Chat abuse protection](#chat-abuse-protection) |
+| Chat abuse protection | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_ALLOWED_HOSTNAMES`, `RATE_LIMIT_SECRET`; see [Chat abuse protection](#chat-abuse-protection). The Bank document upload page (`/bank-upload`) uses the same Turnstile and rate-limit settings |
 | CRM access | `CRM_ADMIN_EMAILS` |
 | Notion sync | `NOTION_API_TOKEN`, `NOTION_TASKS_DATABASE_ID` (optional; sync is off until both are set), `CRON_SECRET` for the `/api/cron/notion-sync` poll |
 | Passkeys | `WEBAUTHN_RP_ID`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_ORIGIN`, `WEBAUTHN_CHALLENGE_SECRET` |

@@ -11,11 +11,14 @@ interface WorkspaceSection {
 export default function WorkspaceTabs({
   sections,
   label,
+  initialSectionId,
 }: {
   sections: WorkspaceSection[];
   label: string;
+  /** The tab to open first, e.g. from a link; the first tab when unknown. */
+  initialSectionId?: string;
 }) {
-  const [selected, setSelected] = useState(sections[0]?.id);
+  const [selected, setSelected] = useState(initialSectionId ?? sections[0]?.id);
   const prefix = useId();
   const active = sections.some((section) => section.id === selected)
     ? selected

@@ -2,6 +2,7 @@ import WorkspaceTabs from "@/components/crm/WorkspaceTabs";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import ActivityTimeline from "@/components/crm/ActivityTimeline";
+import BankDocumentsPanel from "@/components/crm/BankDocumentsPanel";
 import BillingTypeForm from "@/components/crm/BillingTypeForm";
 import ClientInviteButton from "@/components/crm/ClientInviteButton";
 import ContactPhonesForm from "@/components/crm/ContactPhonesForm";
@@ -14,18 +15,27 @@ import { getOrganizationActivity } from "@/lib/crm-activity";
 import { requireAdminUser } from "@/lib/auth";
 import type { BillingType, TicketStatus } from "@/types/crm";
 import { safeOperationError } from "@/lib/safeError";
+import { createProductionBankDocumentService } from "@/lib/bankDocuments/production";
+import { easternDate } from "@/lib/bankDocuments/rules";
+import { isRowId } from "@/lib/adminRouteInput";
 
 interface ClientDetailPageProps {
   params: Promise<{
     organizationId: string;
   }>;
+  searchParams: Promise<{ tab?: string | string[] }>;
 }
 
 export default async function AdminClientDetailPage({
   params,
+  searchParams,
 }: ClientDetailPageProps) {
   const { organizationId } = await params;
+  const { tab } = await searchParams;
   const { supabase } = await requireAdminUser();
+  if (!isRowId(organizationId)) {
+    notFound();
+  }
 
   const [
     { data: organization },
@@ -86,6 +96,10 @@ export default async function AdminClientDetailPage({
       .maybeSingle(),
     getOrganizationActivity(organizationId),
   ]);
+  // Server-side, after the admin check above. Throws rather than show an
+  // empty list.
+  const bankDocuments =
+    await createProductionBankDocumentService().listBankDocuments(organizationId);
 
   if (!organization) {
     notFound();
@@ -194,6 +208,7 @@ export default async function AdminClientDetailPage({
 
       <WorkspaceTabs
         label="Client sections"
+        initialSectionId={typeof tab === "string" ? tab : undefined}
         sections={[
           {
             id: "people",
@@ -332,6 +347,18 @@ export default async function AdminClientDetailPage({
                   <ActivityTimeline events={activity} />
                 </div>
               </div>
+            ),
+          },
+          {
+            id: "bank-documents",
+            label: "Bank documents",
+            content: (
+              <BankDocumentsPanel
+                organizationId={organization.id}
+                documents={bankDocuments.documents}
+                openLink={bankDocuments.openLink}
+                today={easternDate(new Date())}
+              />
             ),
           },
           {
