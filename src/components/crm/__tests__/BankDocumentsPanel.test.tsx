@@ -103,6 +103,38 @@ describe("Bank documents tab", () => {
     expect(sent).not.toContain("123456789");
   });
 
+  it("still says Kyle's file wasn't kept after the client's fills the slot", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) =>
+        path.endsWith("/files")
+          ? Response.json({ uploadId: "up-1", path: "staging/x", uploadToken: "t" })
+          : Response.json({ error: "Another file got there first, so this one wasn't kept." }, { status: 409 }),
+      ),
+    );
+    const user = userEvent.setup();
+    const { rerender } = render(panel([authorization()]));
+    const slot = screen.getByRole("region", { name: "Voided check or direct deposit form" });
+    await user.upload(
+      within(slot).getByLabelText(/Upload it yourself/),
+      new File(["%PDF-1.7"], "check.pdf", { type: "application/pdf" }),
+    );
+    await user.click(within(slot).getByRole("button", { name: "Upload" }));
+    await within(slot).findByRole("alert");
+
+    rerender(
+      panel([
+        authorization({
+          slots: { signed_form: null, bank_document: check },
+          missing: ["signed_form"],
+          removable: false,
+        }),
+      ]),
+    );
+    expect(within(slot).getByRole("link", { name: "Download" })).toBeInTheDocument();
+    expect(within(slot).getByRole("alert")).toHaveTextContent("this one wasn't kept");
+  });
+
   it("stops showing a made link once another ACH authorization's link replaces it", async () => {
     let made = 0;
     vi.stubGlobal(

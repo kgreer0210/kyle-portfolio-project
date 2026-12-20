@@ -66,7 +66,6 @@ export interface UploadLinkRecord {
 export interface AdminUploadRecord {
   id: string;
   organizationId: string;
-  startedAt: string;
   uploadPath: string;
   /** The file it recorded, once it finished. */
   bankDocumentId: string | null;
@@ -563,7 +562,11 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
         expiresAt,
       });
       if (created.status !== "created") return { ok: false, reason: created.status };
-      await removeUnfinished(authorization.organizationId, created.replacedLinkIds);
+      // The link exists now: a failed cleanup must not lose its URL. The
+      // daily sweep retries it.
+      await tidy("replaced link cleanup", () =>
+        removeUnfinished(authorization.organizationId, created.replacedLinkIds),
+      );
       const url = `${ports.siteUrl.replace(/\/+$/, "")}/bank-upload#${token}`;
       return { ok: true, url, expiresAt };
     },
@@ -572,7 +575,9 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
       const authorization = await store.getAuthorization(authorizationId);
       if (!authorization) return { cancelled: false };
       const cancelled = await store.cancelUploadLinks(authorizationId, nowIso());
-      await removeUnfinished(authorization.organizationId, cancelled);
+      await tidy("cancelled link cleanup", () =>
+        removeUnfinished(authorization.organizationId, cancelled),
+      );
       return { cancelled: cancelled.length > 0 };
     },
 

@@ -38,8 +38,8 @@ Storage bucket; Supabase encrypts stored data at rest (AES-256).
   the window, or while the ACH authorization is active, the confirmation
   warns "Robins requires keeping this until …" and asks again. Deleting
   removes the file for good and keeps the row (`deleted_at`) as the
-  retention record. A client with an ACH authorization can't be deleted
-  (`on delete restrict`).
+  retention record. A client who has had an ACH authorization, even a
+  removed one, can't be deleted (`on delete restrict`).
 - Any admin can open Bank documents (same as the rest of the CRM).
 
 ### ACH authorizations
@@ -62,13 +62,14 @@ while both hold a file.
 - Overview lists every client's active, unrevoked ones that are missing a
   file (`listIncompleteAuthorizations`), linking to the tab.
 - Files from before ACH authorizations existed: the migration gave each kept
-  Bank document its own. One already deleted has none and isn't shown.
+  Bank document, and each Upload link still open, its own. A Bank document
+  already deleted has none and isn't shown.
 
 If they can't be loaded, the tab and Overview say so rather than show none.
 
 ### Upload links
 
-The full URL is shown
+Kyle makes one inside an ACH authorization. The full URL is shown
 once, with Copy; Kyle sends it himself (the site never texts or emails it).
 A link works for one file, for 7 days, until Kyle cancels it. A client has
 at most one open link: making a new one cancels the unused one

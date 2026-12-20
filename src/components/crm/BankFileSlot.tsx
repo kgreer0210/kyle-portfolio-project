@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import BankErrorLine from "@/components/crm/BankErrorLine";
 import {
   buttonClass,
   callAdmin,
@@ -8,6 +9,7 @@ import {
   formatMoment,
   quietButtonClass,
   useAdminAction,
+  type AdminAction,
 } from "@/components/crm/bankPanelShared";
 import { slotLabels } from "@/components/crm/slotLabels";
 import { sendToUploadSlot } from "@/lib/bankDocuments/browserUpload";
@@ -31,17 +33,17 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function ErrorLine({ error }: { error: string }) {
-  return error ? (
-    <p role="alert" className="mt-3 text-sm text-red-300">
-      {error}
-    </p>
-  ) : null;
-}
-
 /** Kyle's own upload into an empty slot, straight to private storage. */
-function OwnUpload({ authorizationId, kind }: { authorizationId: string; kind: BankFileKind }) {
-  const { busy, error, setError, run } = useAdminAction();
+function OwnUpload({
+  authorizationId,
+  kind,
+  action,
+}: {
+  authorizationId: string;
+  kind: BankFileKind;
+  action: AdminAction;
+}) {
+  const { busy, setError, run } = action;
   const [file, setFile] = useState<File | null>(null);
   const failed = "Unable to upload the file. Please try again.";
 
@@ -86,7 +88,6 @@ function OwnUpload({ authorizationId, kind }: { authorizationId: string; kind: B
       <button type="submit" disabled={busy || !ready} className={`mt-3 ${buttonClass}`}>
         {busy ? "Uploading…" : "Upload"}
       </button>
-      <ErrorLine error={error} />
     </form>
   );
 }
@@ -177,7 +178,7 @@ function UploadLinkControls({
           </button>
         ) : null}
       </div>
-      <ErrorLine error={error} />
+      <BankErrorLine error={error} />
     </div>
   );
 }
@@ -255,7 +256,7 @@ function KeptFile({
           </div>
         </div>
       ) : null}
-      <ErrorLine error={error} />
+      <BankErrorLine error={error} />
     </div>
   );
 }
@@ -275,6 +276,9 @@ export default function BankFileSlot({
   onMade: (made: MadeLink | null) => void;
 }) {
   const file = authorization.slots[kind];
+  // Held here, not in OwnUpload: if the client's file lands first, the slot
+  // fills and Kyle still sees that his own wasn't kept.
+  const ownUpload = useAdminAction();
   return (
     <section
       aria-label={slotLabels[kind]}
@@ -303,9 +307,10 @@ export default function BankFileSlot({
               The ACH debit authorization the client signed outside the site.
             </p>
           )}
-          <OwnUpload authorizationId={authorization.id} kind={kind} />
+          <OwnUpload authorizationId={authorization.id} kind={kind} action={ownUpload} />
         </>
       )}
+      <BankErrorLine error={ownUpload.error} />
     </section>
   );
 }

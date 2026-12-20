@@ -26,7 +26,7 @@ export function createInMemoryBankDocumentStore() {
   const organizations = new Map<string, BankOrganization>();
   const authorizations: Array<AchAuthorizationRecord & { removedAt?: string }> = [];
   const adminUploads: Array<
-    AdminUploadRecord & { authorizationId: string; kind: BankFileKind; sweptAt?: string }
+    AdminUploadRecord & { authorizationId: string; kind: BankFileKind; startedAt: string; sweptAt?: string }
   > = [];
   const links: Array<
     UploadLinkRecord & { authorizationId: string; tokenHash: string; sweptAt?: string }
@@ -345,6 +345,10 @@ export function createInMemoryBankFiles() {
       if (!objects.has(to)) objects.set(to, bytes);
     },
     async removeFolder(folder, keep) {
+      if (failRemoves > 0) {
+        failRemoves -= 1;
+        throw new Error("storage unavailable");
+      }
       for (const path of [...objects.keys()]) {
         if (path.startsWith(`${folder}/`) && path !== keep) objects.delete(path);
       }

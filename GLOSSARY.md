@@ -145,5 +145,6 @@ _Avoid_: Expiry, deletion date
 **Upload link**:
 A private link Kyle makes for one **ACH authorization** so the client can
 send its **Bank document** without signing in. It works once: it closes
-after a file arrives, after 7 days, or when Kyle cancels it.
+after a file arrives, after 7 days, or when Kyle cancels it, makes the
+client another, or adds the Bank document himself.
 _Avoid_: Portal link, invite, upload token (the secret inside the link)

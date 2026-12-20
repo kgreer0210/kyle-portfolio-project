@@ -49,7 +49,6 @@ interface AuthorizationRow {
 
 interface AdminUploadRow {
   id: string;
-  started_at: string;
   upload_path: string;
   bank_document_id: string | null;
   ach_authorizations: { organization_id: string };
@@ -297,7 +296,7 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
     async getAdminUpload(id) {
       const { data, error } = await supabase
         .from("bank_admin_uploads")
-        .select("id, started_at, upload_path, bank_document_id, ach_authorizations(organization_id)")
+        .select("id, upload_path, bank_document_id, ach_authorizations(organization_id)")
         .eq("id", id)
         .maybeSingle();
       if (error) throw safeOperationError("bankGetAdminUpload", error);
@@ -306,7 +305,6 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
       return {
         id: row.id,
         organizationId: row.ach_authorizations.organization_id,
-        startedAt: row.started_at,
         uploadPath: row.upload_path,
         bankDocumentId: row.bank_document_id,
       };

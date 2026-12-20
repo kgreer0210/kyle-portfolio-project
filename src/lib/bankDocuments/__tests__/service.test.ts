@@ -127,6 +127,16 @@ describe("Upload links", () => {
     });
   });
 
+  it("still returns the new link when cleaning up the old one fails", async () => {
+    const world = setup();
+    const { token, authorizationId } = await makeLink(world);
+    await world.service.startUpload(token, { mimeType: "application/pdf", size: 10 });
+    world.files.failNextRemove();
+
+    const second = await makeLink(world, "org-1", authorizationId);
+    expect(await world.service.openUploadLink(second.token)).toMatchObject({ state: "open" });
+  });
+
   it("stops working when Kyle cancels it", async () => {
     const world = setup();
     const { token, authorizationId } = await makeLink(world);

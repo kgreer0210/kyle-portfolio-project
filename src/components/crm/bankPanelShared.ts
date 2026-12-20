@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 
 export const buttonClass =
@@ -47,14 +47,17 @@ export async function callAdmin<T>(
   return payload;
 }
 
-/** One action at a time: busy while it runs, its error, then a refresh. */
+/** One action at a time: busy until the refreshed page shows its result. */
+export type AdminAction = ReturnType<typeof useAdminAction>;
+
 export function useAdminAction() {
   const router = useRouter();
-  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [refreshing, startRefresh] = useTransition();
   const [error, setError] = useState("");
 
   async function run(work: () => Promise<void>) {
-    setBusy(true);
+    setRunning(true);
     setError("");
     try {
       await work();
@@ -62,10 +65,10 @@ export function useAdminAction() {
       setError(caught instanceof Error ? caught.message : "Something went wrong. Please try again.");
     } finally {
       // Even a refusal can mean the page is out of date.
-      router.refresh();
-      setBusy(false);
+      startRefresh(() => router.refresh());
+      setRunning(false);
     }
   }
 
-  return { busy, error, setError, run };
+  return { busy: running || refreshing, error, setError, run };
 }

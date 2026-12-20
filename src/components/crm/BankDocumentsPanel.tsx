@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import BankErrorLine from "@/components/crm/BankErrorLine";
 import BankFileSlot, { type MadeLink } from "@/components/crm/BankFileSlot";
 import {
   buttonClass,
@@ -90,11 +91,7 @@ function RevocationDate({
           Save date
         </button>
       </div>
-      {error ? (
-        <p role="alert" className="mt-3 text-sm text-red-300">
-          {error}
-        </p>
-      ) : null}
+      <BankErrorLine error={error} />
     </div>
   );
 }
@@ -171,11 +168,7 @@ function AuthorizationCard({
           </p>
         </div>
       ) : null}
-      {error ? (
-        <p role="alert" className="mt-3 text-sm text-red-300">
-          {error}
-        </p>
-      ) : null}
+      <BankErrorLine error={error} />
     </li>
   );
 }
@@ -225,11 +218,7 @@ export default function BankDocumentsPanel({
           >
             Start ACH authorization
           </button>
-          {error ? (
-            <p role="alert" className="mt-3 text-sm text-red-300">
-              {error}
-            </p>
-          ) : null}
+          <BankErrorLine error={error} />
           {authorizations.length === 0 ? (
             <p className="mt-6 text-sm text-text-secondary">No ACH authorizations yet.</p>
           ) : (
