@@ -3,11 +3,13 @@
  * client, act through the service, and assert on what the service returns
  * and what the fakes hold (files, alerts), never on which port was called.
  * The fake store keeps the database functions' rules
- * (20261218120000_bank_documents.sql), which the SQL tests pin.
+ * (20261218120000_bank_documents.sql, 20261220200000_ach_authorizations.sql), which the SQL tests pin.
  */
 import {
   createBankDocumentService,
   UPLOAD_SLOT_MS,
+  type AchAuthorizationRecord,
+  type AdminUploadRecord,
   type BankDocumentAlerts,
   type BankDocumentRecord,
   type BankDocumentStore,
@@ -16,25 +18,36 @@ import {
   type UploadLinkRecord,
 } from "@/lib/bankDocuments/service";
 
+import type { BankFileKind } from "@/lib/bankDocuments/fileTypes";
+
 export const testSiteUrl = "https://kygr.test";
 
 export function createInMemoryBankDocumentStore() {
   const organizations = new Map<string, BankOrganization>();
-  const links: Array<UploadLinkRecord & { tokenHash: string; sweptAt?: string }> = [];
+  const authorizations: Array<AchAuthorizationRecord & { removedAt?: string }> = [];
+  const adminUploads: Array<
+    AdminUploadRecord & { authorizationId: string; kind: BankFileKind; sweptAt?: string }
+  > = [];
+  const links: Array<
+    UploadLinkRecord & { authorizationId: string; tokenHash: string; sweptAt?: string }
+  > = [];
   const documents: BankDocumentRecord[] = [];
   let seq = 0;
   const nextId = (prefix: string) => `${prefix}-${(seq += 1)}`;
   const unused = (link: UploadLinkRecord) => !link.usedAt && !link.cancelledAt;
 
-  function cancelUnused(organizationId: string, now: string): string[] {
-    const cancelled: string[] = [];
-    for (const link of links) {
-      if (link.organizationId === organizationId && unused(link)) {
-        link.cancelledAt = now;
-        cancelled.push(link.id);
-      }
-    }
-    return cancelled;
+  const findAuthorization = (id: string) =>
+    authorizations.find((candidate) => candidate.id === id && !candidate.removedAt);
+  const slotFilled = (authorizationId: string, kind: BankFileKind) =>
+    documents.some(
+      (document) =>
+        document.authorizationId === authorizationId && document.kind === kind && !document.deletedAt,
+    );
+
+  function cancelUnused(matches: (link: (typeof links)[number]) => boolean, now: string): string[] {
+    const cancelled = links.filter((link) => unused(link) && matches(link));
+    for (const link of cancelled) link.cancelledAt = now;
+    return cancelled.map((link) => link.id);
   }
 
   const store: BankDocumentStore & {
@@ -52,13 +65,69 @@ export function createInMemoryBankDocumentStore() {
     async getOrganization(id) {
       return organizations.get(id) ?? null;
     },
-    async createUploadLink(input) {
+    async startAuthorization(input) {
       if (!organizations.has(input.organizationId)) return null;
-      const replacedLinkIds = cancelUnused(input.organizationId, input.now);
-      const id = nextId("link");
-      links.push({
+      const id = nextId("auth");
+      authorizations.push({
         id,
         organizationId: input.organizationId,
+        createdAt: input.now,
+        revocationDate: null,
+      });
+      return id;
+    },
+    async getAuthorization(id) {
+      const authorization = findAuthorization(id);
+      return authorization ? { ...authorization } : null;
+    },
+    async listAuthorizations(organizationId) {
+      return authorizations
+        .filter((authorization) => authorization.organizationId === organizationId && !authorization.removedAt)
+        .map((authorization) => ({ ...authorization }));
+    },
+    async listActiveAuthorizations() {
+      return authorizations
+        .filter((authorization) => !authorization.removedAt && !authorization.revocationDate)
+        .map(({ id, organizationId, createdAt }) => ({
+          id,
+          organizationId,
+          organizationName: organizations.get(organizationId)?.name ?? "Client",
+          createdAt,
+          kept: documents
+            .filter((document) => document.authorizationId === id && !document.deletedAt)
+            .map((document) => document.kind),
+        }));
+    },
+    async setRevocationDate(authorizationId, revocationDate) {
+      const authorization = findAuthorization(authorizationId);
+      if (!authorization) return false;
+      authorization.revocationDate = revocationDate;
+      return true;
+    },
+    async removeAuthorization({ authorizationId, now }) {
+      const authorization = findAuthorization(authorizationId);
+      if (!authorization) return { status: "not_found", cancelledLinkIds: [] };
+      if (documents.some((document) => document.authorizationId === authorizationId)) {
+        return { status: "has_files", cancelledLinkIds: [] };
+      }
+      authorization.removedAt = now;
+      return {
+        status: "removed",
+        cancelledLinkIds: cancelUnused((link) => link.authorizationId === authorizationId, now),
+      };
+    },
+    async createUploadLink(input) {
+      const authorization = findAuthorization(input.authorizationId);
+      if (!authorization) return { status: "not_found", replacedLinkIds: [] };
+      if (slotFilled(authorization.id, "bank_document")) {
+        return { status: "slot_filled", replacedLinkIds: [] };
+      }
+      const { organizationId } = authorization;
+      const replacedLinkIds = cancelUnused((link) => link.organizationId === organizationId, input.now);
+      links.push({
+        id: nextId("link"),
+        organizationId,
+        authorizationId: authorization.id,
         tokenHash: input.tokenHash,
         expiresAt: input.expiresAt,
         usedAt: null,
@@ -67,10 +136,81 @@ export function createInMemoryBankDocumentStore() {
         uploadPath: null,
         bankDocumentId: null,
       });
-      return { linkId: id, replacedLinkIds };
+      return { status: "created", replacedLinkIds };
     },
-    async cancelUploadLinks(organizationId, now) {
-      return cancelUnused(organizationId, now);
+    async cancelUploadLinks(authorizationId, now) {
+      return cancelUnused((link) => link.authorizationId === authorizationId, now);
+    },
+    async startAdminUpload(input) {
+      const authorization = findAuthorization(input.authorizationId);
+      if (!authorization) return "not_found";
+      if (slotFilled(authorization.id, input.kind)) return "slot_filled";
+      adminUploads.push({
+        id: input.id,
+        organizationId: authorization.organizationId,
+        authorizationId: authorization.id,
+        kind: input.kind,
+        startedAt: input.now,
+        uploadPath: input.uploadPath,
+        bankDocumentId: null,
+      });
+      return "started";
+    },
+    async getAdminUpload(id) {
+      const upload = adminUploads.find((candidate) => candidate.id === id);
+      return upload ? { ...upload } : null;
+    },
+    async completeAdminUpload(input) {
+      const upload = adminUploads.find((candidate) => candidate.id === input.uploadId);
+      if (upload?.bankDocumentId) return { status: "recorded", cancelledLinkIds: [] };
+      if (
+        !upload ||
+        upload.sweptAt ||
+        !findAuthorization(upload.authorizationId) ||
+        new Date(input.now).getTime() > new Date(upload.startedAt).getTime() + UPLOAD_SLOT_MS
+      ) {
+        return { status: "closed", cancelledLinkIds: [] };
+      }
+      if (slotFilled(upload.authorizationId, upload.kind)) {
+        return { status: "slot_filled", cancelledLinkIds: [] };
+      }
+      const id = nextId("doc");
+      documents.push({
+        id,
+        organizationId: upload.organizationId,
+        authorizationId: upload.authorizationId,
+        kind: upload.kind,
+        storagePath: input.storagePath,
+        fileType: input.fileType,
+        fileSize: input.fileSize,
+        uploadedAt: input.now,
+        deletedAt: null,
+        alertedAt: input.now,
+      });
+      upload.bankDocumentId = id;
+      return {
+        status: "recorded",
+        cancelledLinkIds:
+          upload.kind === "bank_document"
+            ? cancelUnused((link) => link.authorizationId === upload.authorizationId, input.now)
+            : [],
+      };
+    },
+    async listAdminUploadsToSweep(startedBefore) {
+      return adminUploads
+        .filter((upload) => !upload.sweptAt && upload.startedAt < startedBefore)
+        .map(({ id, organizationId }) => ({ id, organizationId }));
+    },
+    async claimAdminUploadSweep({ uploadId, startedBefore, now }) {
+      const upload = adminUploads.find((candidate) => candidate.id === uploadId);
+      if (!upload || upload.sweptAt || upload.startedAt >= startedBefore) return null;
+      upload.sweptAt = now;
+      const document = documents.find((candidate) => candidate.id === upload.bankDocumentId);
+      return { documentPath: document?.storagePath ?? null };
+    },
+    async releaseAdminUploadSweep(uploadId) {
+      const upload = adminUploads.find((candidate) => candidate.id === uploadId);
+      if (upload) delete upload.sweptAt;
     },
     async findUploadLink(tokenHash) {
       const link = links.find((candidate) => candidate.tokenHash === tokenHash);
@@ -104,11 +244,12 @@ export function createInMemoryBankDocumentStore() {
       documents.push({
         id,
         organizationId: link.organizationId,
+        authorizationId: link.authorizationId,
+        kind: "bank_document",
         storagePath: input.storagePath,
         fileType: input.fileType,
         fileSize: input.fileSize,
         uploadedAt: input.now,
-        revocationDate: null,
         deletedAt: null,
         alertedAt: null,
       });
@@ -122,12 +263,6 @@ export function createInMemoryBankDocumentStore() {
     async getBankDocument(id) {
       const document = documents.find((candidate) => candidate.id === id);
       return document ? { ...document } : null;
-    },
-    async setRevocationDate(id, revocationDate) {
-      const document = documents.find((candidate) => candidate.id === id);
-      if (!document || document.deletedAt) return false;
-      document.revocationDate = revocationDate;
-      return true;
     },
     async listUploadsToSweep({ startedBefore, now }) {
       return links

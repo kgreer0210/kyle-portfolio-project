@@ -101,19 +101,30 @@ describe("Bank document file type", () => {
 describe("Bank document file name", () => {
   it("is named by the site, never by the client", () => {
     expect(
-      bankDocumentFileName({ organizationName: "Acme", uploadedOn: "2026-12-18", fileType: "pdf" }),
+      bankDocumentFileName({ kind: "bank_document", organizationName: "Acme", uploadedOn: "2026-12-18", fileType: "pdf" }),
     ).toBe("Acme – bank document – 2026-12-18.pdf");
     expect(
-      bankDocumentFileName({ organizationName: "Peach State Roofing", uploadedOn: "2026-12-18", fileType: "jpg" }),
+      bankDocumentFileName({ kind: "bank_document", organizationName: "Peach State Roofing", uploadedOn: "2026-12-18", fileType: "jpg" }),
     ).toBe("Peach State Roofing – bank document – 2026-12-18.jpg");
+  });
+
+  it("tells a signed form from a Bank document", () => {
+    expect(
+      bankDocumentFileName({
+        kind: "signed_form",
+        organizationName: "Acme",
+        uploadedOn: "2026-12-20",
+        fileType: "pdf",
+      }),
+    ).toBe("Acme – signed ACH authorization – 2026-12-20.pdf");
   });
 
   it("drops characters a download name can't hold", () => {
     expect(
-      bankDocumentFileName({ organizationName: 'A/B: "C"\n<D>', uploadedOn: "2026-12-18", fileType: "png" }),
+      bankDocumentFileName({ kind: "bank_document", organizationName: 'A/B: "C"\n<D>', uploadedOn: "2026-12-18", fileType: "png" }),
     ).toBe("A B C D – bank document – 2026-12-18.png");
     expect(
-      bankDocumentFileName({ organizationName: "///", uploadedOn: "2026-12-18", fileType: "png" }),
+      bankDocumentFileName({ kind: "bank_document", organizationName: "///", uploadedOn: "2026-12-18", fileType: "png" }),
     ).toBe("Client – bank document – 2026-12-18.png");
   });
 });

@@ -69,7 +69,7 @@ Bank documents (`docs/domain/bank-documents.md`):
   store or log an account or routing number, the client's file name, or an
   Upload link's secret.
 - There is no automatic deletion: Robins requires two years past each
-  document's Revocation date.
+  ACH authorization's Revocation date.
 
 SMS consent and opt-out (A2P 10DLC; `docs/domain/a2p-consent.md` and
 `docs/domain/texting.md`):
@@ -109,7 +109,7 @@ Read the doc for the area you change before changing it. Each one holds the beha
 - Tickets, AI triage, logged tickets, Notion sync, logging: docs/domain/tickets.md
 - Client texts, Inbox, Relay alerts, unmatched texts, opt-out and welcome text (ADR-0003): docs/domain/texting.md
 - Authentication and passkeys: docs/domain/auth.md
-- Bank documents and Upload links (ACH voided checks): docs/domain/bank-documents.md
+- ACH authorizations, Bank documents and Upload links: docs/domain/bank-documents.md
 
 ## Database work
 
@@ -135,7 +135,7 @@ and runs `sms_consents.test.sql` and `ticket_desk.test.sql` (the desk's
 transactional functions and grants, plus two-connection races through
 `dblink`, such as a number moved while a client text is authorized, or
 two texts from one client opening Tickets at once), then
-`bank_documents.test.sql` (the Bank document tables, bucket and functions). Run it after changing
+`bank_documents.test.sql` (the ACH authorization and Bank document tables, bucket and functions). Run it after changing
 a migration. `run-sms-consents-tests.sh` runs only the `sms_consents` tests.
 Never point it at a real project.
 

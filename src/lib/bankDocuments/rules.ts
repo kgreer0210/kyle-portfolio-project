@@ -4,19 +4,20 @@
  * network.
  */
 import { createHash, randomBytes } from "node:crypto";
-import type { BankFileType } from "@/lib/bankDocuments/fileTypes";
+import type { BankFileKind, BankFileType } from "@/lib/bankDocuments/fileTypes";
 
 export {
   BANK_FILE_MIME_TYPES,
   MAX_BANK_DOCUMENT_BYTES,
   bankFileTypeFromMime,
+  type BankFileKind,
   type BankFileType,
 } from "@/lib/bankDocuments/fileTypes";
 
 /** An unused Upload link stops working this long after Kyle makes it. */
 export const UPLOAD_LINK_TTL_DAYS = 7;
 
-/** How long Robins Financial Credit Union requires a document after revocation. */
+/** How long Robins Financial Credit Union requires the files after revocation. */
 export const RETENTION_YEARS = 2;
 
 export type UploadLinkState = "open" | "used" | "expired" | "cancelled";
@@ -56,9 +57,9 @@ export function isUploadTokenShape(value: unknown): value is string {
 }
 
 /**
- * The last day the document must be kept: two years past its Revocation
- * date (YYYY-MM-DD). A Feb 29 revocation is kept until Mar 1, never less.
- * Null while the document is active.
+ * The last day an ACH authorization's files must be kept: two years past
+ * its Revocation date (YYYY-MM-DD). A Feb 29 revocation is kept until
+ * Mar 1, never less. Null while it is active.
  */
 export function keepUntil(revocationDate: string | null): string | null {
   if (!revocationDate) return null;
@@ -68,15 +69,16 @@ export function keepUntil(revocationDate: string | null): string | null {
 }
 
 /**
- * Deleting is always allowed, but an active document, or one whose
- * keep-until date has not been reached, needs the retention warning.
+ * Deleting is always allowed, but a file of an active ACH authorization,
+ * or of one whose keep-until date has not been reached, needs the
+ * retention warning.
  * `today` is a YYYY-MM-DD date.
  */
 export function deletionNeedsRetentionWarning(
-  document: { revocationDate: string | null },
+  authorization: { revocationDate: string | null },
   today: string,
 ): boolean {
-  const until = keepUntil(document.revocationDate);
+  const until = keepUntil(authorization.revocationDate);
   return until === null || today < until;
 }
 
@@ -95,11 +97,21 @@ export function sniffBankFileType(bytes: Uint8Array): BankFileType | null {
   return null;
 }
 
+/** The two files an ACH authorization needs, in the order the card shows. */
+export const BANK_FILE_KINDS = ["signed_form", "bank_document"] as const satisfies readonly BankFileKind[];
+
+const DOWNLOAD_LABELS: Record<BankFileKind, string> = {
+  signed_form: "signed ACH authorization",
+  bank_document: "bank document",
+};
+
 /**
- * The name a download gets, e.g. "Acme – bank document – 2026-12-18.pdf".
+ * The name a download gets, e.g. "Acme – bank document – 2026-12-18.pdf"
+ * or "Acme – signed ACH authorization – 2026-12-20.pdf".
  * The client's own file name is never kept: it may hold an account number.
  */
 export function bankDocumentFileName(input: {
+  kind: BankFileKind;
   organizationName: string;
   uploadedOn: string;
   fileType: BankFileType;
@@ -109,7 +121,7 @@ export function bankDocumentFileName(input: {
       .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, " ")
       .replace(/\s+/g, " ")
       .trim() || "Client";
-  return `${client} – bank document – ${input.uploadedOn}.${input.fileType}`;
+  return `${client} – ${DOWNLOAD_LABELS[input.kind]} – ${input.uploadedOn}.${input.fileType}`;
 }
 
 /** The first name the upload page greets, or null. */

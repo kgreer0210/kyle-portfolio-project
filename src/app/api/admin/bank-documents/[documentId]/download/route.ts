@@ -17,17 +17,17 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
   }
   const { documentId } = await params;
-  if (!isRowId(documentId)) return jsonError("Bank document not found.", 404);
+  if (!isRowId(documentId)) return jsonError("File not found.", 404);
 
   try {
     const url = await createProductionBankDocumentService().downloadUrl(documentId);
-    if (!url) return jsonError("Bank document not found.", 404);
+    if (!url) return jsonError("File not found.", 404);
     const response = NextResponse.redirect(url, 303);
     response.headers.set("Cache-Control", "no-store");
     response.headers.set("Referrer-Policy", "no-referrer");
     return response;
   } catch (error) {
     console.error("[bank-documents] download failed:", errorSummary(error));
-    return jsonError("Unable to download the Bank document.", 500);
+    return jsonError("Unable to download the file.", 500);
   }
 }

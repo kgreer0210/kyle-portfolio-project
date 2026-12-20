@@ -116,23 +116,34 @@ _Avoid_: Manual ticket, quick-add (that is the tool, not the thing)
 
 ## Payments
 
+**ACH authorization**:
+A client's agreement letting Kyle debit one bank account, and the record
+that keeps its two files together: the **Signed form** and the **Bank
+document** for that account. It is complete only when both are there; either
+can arrive first. A client who switches banks gets a new ACH authorization.
+_Avoid_: Request, packet, ACH form
+
+**Signed form**:
+The ACH debit authorization form a client signed outside the site, which
+Kyle adds to their **ACH authorization** himself.
+_Avoid_: Agreement, contract, ACH form
+
 **Bank document**:
-A voided check or direct deposit form a client sends Kyle so he can set up
-an ACH authorization with his credit union. The authorization itself is
-signed elsewhere. Each Bank document has its own **Revocation date**, so a
-client who switches banks has one revoked document and one active one.
+A voided check or direct deposit form a client sends Kyle to show which bank
+account an **ACH authorization** covers.
 _Avoid_: ACH form, authorization (that is the signed agreement), voided check
 (when the file could be either kind)
 
 **Revocation date**:
-The day the ACH authorization a **Bank document** supports was revoked,
-which Kyle records on that document. The credit union requires the document
-to be kept for two years after this date; until it is set, the document is
-active and has no end date for keeping it.
+The day an **ACH authorization** was revoked, which Kyle records once for
+both of its files. The credit union requires them to be kept for two years
+after this date; until it is set, the authorization is active and has no end
+date for keeping them. A client who switches banks has one revoked ACH
+authorization and one active one.
 _Avoid_: Expiry, deletion date
 
 **Upload link**:
-A private link Kyle makes for one client so they can send one **Bank
-document** without signing in. It works once: it closes after a file
-arrives, after 7 days, or when Kyle cancels it.
+A private link Kyle makes for one **ACH authorization** so the client can
+send its **Bank document** without signing in. It works once: it closes
+after a file arrives, after 7 days, or when Kyle cancels it.
 _Avoid_: Portal link, invite, upload token (the secret inside the link)
