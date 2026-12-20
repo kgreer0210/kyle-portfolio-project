@@ -1,4 +1,5 @@
 import Link from "next/link";
+import IncompleteAuthorizations from "@/components/crm/IncompleteAuthorizations";
 import PriorityBadge from "@/components/crm/PriorityBadge";
 import StatusBadge from "@/components/crm/StatusBadge";
 import {
@@ -9,6 +10,8 @@ import {
   ticketStatusLabels,
 } from "@/lib/crm";
 import { requireAdminUser } from "@/lib/auth";
+import { createProductionBankDocumentService } from "@/lib/bankDocuments/production";
+import { errorSummary } from "@/lib/safeError";
 import type { TicketPriority, TicketStatus } from "@/types/crm";
 
 interface ActiveTicket {
@@ -46,6 +49,7 @@ export default async function AdminDashboardPage() {
     { count: clientCount },
     { data: activeTicketsData },
     { data: recentMessagesData },
+    incompleteAuthorizations,
   ] = await Promise.all([
     supabase.from("organizations").select("*", { count: "exact", head: true }),
     // Aggregations run in JS over the returned rows. A generous cap keeps the
@@ -65,6 +69,13 @@ export default async function AdminDashboardPage() {
       )
       .order("created_at", { ascending: false })
       .limit(8),
+    // Server-side, after the admin check above.
+    createProductionBankDocumentService()
+      .listIncompleteAuthorizations()
+      .catch((error: unknown) => {
+        console.error("[bank-documents] load Overview list failed:", errorSummary(error));
+        return null;
+      }),
   ]);
 
   const activeTickets = (activeTicketsData || []) as ActiveTicket[];
@@ -144,6 +155,8 @@ export default async function AdminDashboardPage() {
           </p>
         </Link>
       </section>
+
+      <IncompleteAuthorizations authorizations={incompleteAuthorizations} />
 
       <section className="grid gap-6 lg:grid-cols-2">
         <div className="admin-panel p-6">

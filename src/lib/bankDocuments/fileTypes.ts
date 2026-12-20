@@ -1,10 +1,16 @@
 /**
- * The files a Bank document may be, shared by the server and the upload
- * page (no Node APIs here, so the browser bundle can import it).
+ * The files an ACH authorization may hold, shared by the server and the
+ * upload forms (no Node APIs here, so the browser bundle can import it).
  */
 
-/** The largest file the client may send (the bucket enforces it too). */
+/** The largest file accepted (the bucket enforces it too). */
 export const MAX_BANK_DOCUMENT_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Which slot of an ACH authorization a file fills: the signed form, or the
+ * Bank document (a voided check or direct deposit form).
+ */
+export type BankFileKind = "signed_form" | "bank_document";
 
 export type BankFileType = "pdf" | "jpg" | "png";
 

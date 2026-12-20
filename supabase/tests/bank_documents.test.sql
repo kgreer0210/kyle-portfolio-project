@@ -1,5 +1,6 @@
 -- Database tests for Bank documents and Upload links
--- (20261218120000_bank_documents.sql). Run with
+-- (20261218120000_bank_documents.sql) and ACH authorizations
+-- (20261220200000_ach_authorizations.sql). Run with
 -- supabase/tests/run-ticket-desk-tests.sh after ticket_desk.test.sql, on the
 -- same throwaway database. Any failed assert aborts with a non-zero exit.
 -- Never run this against a real project.
@@ -14,6 +15,32 @@ insert into public.organizations (id, name, slug, primary_contact_name)
 values
   ('00000000-0000-0000-0000-0000000bd001', 'Bankco', 'bankco', 'Jane Doe'),
   ('00000000-0000-0000-0000-0000000bd002', 'Otherco', 'otherco', null);
+
+-- Helpers: a link on a new ACH authorization for the client, and cancelling
+-- the client's open one.
+create function public.bank_test_authorization(p_organization_id uuid) returns uuid
+language sql as $$
+  insert into public.ach_authorizations (organization_id) values (p_organization_id) returning id
+$$;
+create function public.bank_test_link(p_organization_id uuid, p_token_hash text, p_created_by uuid,
+  p_now timestamptz, p_expires_at timestamptz)
+returns table (out_link_id uuid, out_replaced_link_ids uuid[])
+language plpgsql as $$
+declare
+  r record;
+begin
+  select * into r from public.bank_create_upload_link(
+    public.bank_test_authorization(p_organization_id), p_token_hash, p_created_by, p_now, p_expires_at);
+  assert r.out_status = 'created', 'link helper: created';
+  return query select l.id, r.out_replaced_link_ids from public.bank_upload_links l
+    where l.token_hash = p_token_hash;
+end $$;
+create function public.bank_test_cancel(p_organization_id uuid, p_now timestamptz) returns uuid[]
+language sql as $$
+  select public.bank_cancel_upload_link((
+    select authorization_id from public.bank_upload_links
+    where organization_id = p_organization_id and used_at is null and cancelled_at is null), p_now)
+$$;
 
 -- 1. The bucket is private, 10 MB, PDF/JPG/PNG only, and no storage policy
 --    lets a signed-in user or visitor at it.
@@ -89,14 +116,14 @@ declare
   r record;
   v_first uuid;
 begin
-  select * into r from public.bank_create_upload_link(
+  select * into r from public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd001', repeat('a', 64), '00000000-0000-0000-0000-0000000000a1',
     '2026-12-18 10:00Z', '2026-12-25 10:00Z');
   v_first := r.out_link_id;
   assert v_first is not null, 'create: a link';
   assert r.out_replaced_link_ids = '{}', 'create: nothing replaced';
 
-  select * into r from public.bank_create_upload_link(
+  select * into r from public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd001', repeat('b', 64), '00000000-0000-0000-0000-0000000000a1',
     '2026-12-18 11:00Z', '2026-12-25 11:00Z');
   assert r.out_replaced_link_ids = array[v_first], 'create again: the first link is replaced';
@@ -108,15 +135,19 @@ begin
 
   select * into r from public.bank_create_upload_link(
     gen_random_uuid(), repeat('c', 64), null, '2026-12-18 10:00Z', '2026-12-25 10:00Z');
-  assert not found, 'create: unknown client gets no link';
+  assert r.out_status = 'not_found', 'create: unknown ACH authorization gets no link';
+  assert not exists (select 1 from public.bank_upload_links where token_hash = repeat('c', 64)),
+    'create: no row for it';
 end $$;
 
 -- The database refuses a second open link even without the function.
 do $$
 begin
   begin
-    insert into public.bank_upload_links (organization_id, token_hash, expires_at)
-    values ('00000000-0000-0000-0000-0000000bd001', repeat('d', 64), '2026-12-25 10:00Z');
+    insert into public.bank_upload_links (organization_id, authorization_id, token_hash, expires_at)
+    values ('00000000-0000-0000-0000-0000000bd001',
+      public.bank_test_authorization('00000000-0000-0000-0000-0000000bd001'),
+      repeat('d', 64), '2026-12-25 10:00Z');
     assert false, 'second open link: expected a unique violation';
   exception when unique_violation then
     null;
@@ -161,7 +192,7 @@ begin
   assert not public.bank_start_upload(v_link, '2026-12-18 11:07Z', 'staging/test'), 'start: a used link does not start';
 
   -- Making a new link leaves a used one alone.
-  perform public.bank_create_upload_link(
+  perform public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd001', repeat('e', 64), null, '2026-12-18 12:00Z', '2026-12-25 12:00Z');
   assert (select cancelled_at from public.bank_upload_links where id = v_link) is null,
     'a used link is never cancelled';
@@ -175,13 +206,13 @@ declare
 begin
   select id into v_link from public.bank_upload_links where token_hash = repeat('e', 64);
   assert public.bank_start_upload(v_link, '2026-12-18 12:01Z', 'staging/test'), 'start: second link';
-  v_cancelled := public.bank_cancel_upload_link('00000000-0000-0000-0000-0000000bd001', '2026-12-18 12:02Z');
+  v_cancelled := public.bank_test_cancel('00000000-0000-0000-0000-0000000bd001', '2026-12-18 12:02Z');
   assert v_cancelled = array[v_link], 'cancel: returns the cancelled link';
   assert not public.bank_start_upload(v_link, '2026-12-18 12:03Z', 'staging/test'), 'start: cancelled link does not start';
   select * into r from public.bank_complete_upload(
     v_link, 'staging/test', '00000000-0000-0000-0000-0000000bd001/y', 'png', 1000, '2026-12-18 12:03Z');
   assert not found, 'complete: cancelled link records nothing';
-  assert public.bank_cancel_upload_link('00000000-0000-0000-0000-0000000bd001', '2026-12-18 12:04Z') = '{}',
+  assert public.bank_test_cancel('00000000-0000-0000-0000-0000000bd001', '2026-12-18 12:04Z') = '{}',
     'cancel: nothing left to cancel';
 end $$;
 
@@ -192,7 +223,7 @@ declare
   v_link uuid;
   r record;
 begin
-  select out_link_id into v_link from public.bank_create_upload_link(
+  select out_link_id into v_link from public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('f', 64), null, '2026-12-01 10:00Z', '2026-12-08 10:00Z');
   assert not public.bank_start_upload(v_link, '2026-12-08 10:00Z', 'staging/test'), 'start: expired link does not start';
   assert public.bank_start_upload(v_link, '2026-12-08 09:30Z', 'staging/test'), 'start: just before expiry';
@@ -209,7 +240,7 @@ do $$
 declare
   v_link uuid;
 begin
-  select out_link_id into v_link from public.bank_create_upload_link(
+  select out_link_id into v_link from public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('9', 64), null, '2026-12-18 10:00Z', '2026-12-25 10:00Z');
   perform public.bank_start_upload(v_link, '2026-12-18 10:01Z', 'staging/test');
   begin
@@ -225,8 +256,10 @@ begin
   exception when check_violation then null;
   end;
   begin
-    insert into public.bank_upload_links (organization_id, token_hash, expires_at)
-    values ('00000000-0000-0000-0000-0000000bd001', 'not-a-hash', '2026-12-25 10:00Z');
+    insert into public.bank_upload_links (organization_id, authorization_id, token_hash, expires_at)
+    values ('00000000-0000-0000-0000-0000000bd001',
+      public.bank_test_authorization('00000000-0000-0000-0000-0000000bd001'),
+      'not-a-hash', '2026-12-25 10:00Z');
     assert false, 'hash: expected a check violation';
   exception when check_violation then null;
   end;
@@ -240,7 +273,7 @@ declare
   v_link uuid;
   r record;
 begin
-  select out_link_id into v_link from public.bank_create_upload_link(
+  select out_link_id into v_link from public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('5', 64), null, '2026-12-18 14:00Z', '2026-12-25 14:00Z');
   perform public.bank_start_upload(v_link, '2026-12-18 14:01Z', 'staging/first');
   perform public.bank_start_upload(v_link, '2026-12-18 14:02Z', 'staging/second');
@@ -252,7 +285,7 @@ begin
   select * into r from public.bank_claim_upload_sweep(v_link, '2026-12-18 16:03Z', '2026-12-18 16:03Z');
   assert not found, 'claim: an open link with a live slot is not swept';
 
-  perform public.bank_cancel_upload_link('00000000-0000-0000-0000-0000000bd002', '2026-12-18 14:04Z');
+  perform public.bank_test_cancel('00000000-0000-0000-0000-0000000bd002', '2026-12-18 14:04Z');
   select * into r from public.bank_claim_upload_sweep(v_link, '2026-12-18 16:03Z', '2026-12-18 16:03Z');
   assert found and not r.out_used and r.out_document_path is null, 'claim: cancelled link claimed';
   assert (select swept_at from public.bank_upload_links where id = v_link) = '2026-12-18 16:03Z', 'claim: marked';
@@ -265,7 +298,7 @@ declare
   v_link uuid;
   r record;
 begin
-  select out_link_id into v_link from public.bank_create_upload_link(
+  select out_link_id into v_link from public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('6', 64), null, '2026-12-18 15:00Z', '2026-12-18 15:30Z');
   perform public.bank_start_upload(v_link, '2026-12-18 15:20Z', 'staging/late');
   -- The sweep claims it once its slot ran out...
@@ -308,7 +341,7 @@ insert into public.organizations (id, name, slug)
 values ('00000000-0000-0000-0000-0000000bd003', 'Linkonly', 'linkonly');
 do $$
 begin
-  perform public.bank_create_upload_link(
+  perform public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd003', repeat('4', 64), null, '2026-12-18 10:00Z', '2026-12-25 10:00Z');
   begin
     delete from public.organizations where id = '00000000-0000-0000-0000-0000000bd003';
@@ -360,7 +393,7 @@ commit;
 --    waits on the link's lock, then returns the first's document.
 set role service_role;
 select set_config('bank_test.link', (
-  select out_link_id::text from public.bank_create_upload_link(
+  select out_link_id::text from public.bank_test_link(
     '00000000-0000-0000-0000-0000000bd002', repeat('7', 64), null, '2026-12-18 13:00Z', '2026-12-25 13:00Z')
 ), false) \g /dev/null
 select public.bank_start_upload(current_setting('bank_test.link')::uuid, '2026-12-18 13:01Z', 'staging/test') \g /dev/null
@@ -396,6 +429,168 @@ begin
           where storage_path = '00000000-0000-0000-0000-0000000bd002/r') = 1, 'race: one document';
 end $$;
 select dblink_disconnect('bank_racer') \g /dev/null
+
+-- 9. ACH authorizations. Nobody but the server writes them or sees Kyle's
+--    unfinished uploads.
+do $$
+declare
+  f text;
+begin
+  assert not has_table_privilege('authenticated', 'public.ach_authorizations', 'insert, update, delete'),
+    'authenticated cannot write ach_authorizations';
+  assert not has_table_privilege('anon', 'public.ach_authorizations', 'select'),
+    'anon cannot select ach_authorizations';
+  assert not has_table_privilege('authenticated', 'public.bank_admin_uploads', 'select'),
+    'authenticated cannot select bank_admin_uploads';
+  foreach f in array array[
+    'public.bank_create_upload_link(uuid, text, uuid, timestamptz, timestamptz)',
+    'public.bank_cancel_upload_link(uuid, timestamptz)',
+    'public.ach_remove_authorization(uuid, uuid, timestamptz)',
+    'public.bank_start_admin_upload(uuid, uuid, text, text, uuid, timestamptz)',
+    'public.bank_complete_admin_upload(uuid, text, text, bigint, timestamptz)',
+    'public.bank_claim_admin_upload_sweep(uuid, timestamptz, timestamptz)'
+  ] loop
+    assert not has_function_privilege('authenticated', f, 'execute'), f || ': not for authenticated';
+    assert not has_function_privilege('anon', f, 'execute'), f || ': not for anon';
+    assert has_function_privilege('service_role', f, 'execute'), f || ': for the server';
+  end loop;
+end $$;
+
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-0000000bd004', 'Pairco', 'pairco');
+set role service_role;
+
+-- The client's file and Kyle's signed form land in the same record; each
+-- slot keeps one file, and frees up when that file is deleted.
+do $$
+declare
+  v_auth uuid := public.bank_test_authorization('00000000-0000-0000-0000-0000000bd004');
+  v_link uuid;
+  v_first uuid := gen_random_uuid();
+  v_second uuid := gen_random_uuid();
+  r record;
+begin
+  perform public.bank_create_upload_link(v_auth, repeat('1', 64), null, '2026-12-20 10:00Z', '2026-12-27 10:00Z');
+  select id into v_link from public.bank_upload_links where token_hash = repeat('1', 64);
+  perform public.bank_start_upload(v_link, '2026-12-20 10:01Z', 'staging/pair');
+  perform public.bank_complete_upload(v_link, 'staging/pair', 'pair/check', 'pdf', 100, '2026-12-20 10:02Z');
+  assert (select kind from public.bank_documents
+          where authorization_id = v_auth and deleted_at is null) = 'bank_document',
+    'pair: the client''s file is in the link''s record';
+
+  select * into r from public.bank_create_upload_link(
+    v_auth, repeat('2', 64), null, '2026-12-20 10:03Z', '2026-12-27 10:03Z');
+  assert r.out_status = 'slot_filled', 'pair: no link while the slot has a file';
+  assert public.bank_start_admin_upload(gen_random_uuid(), v_auth, 'bank_document', 'staging/x', null,
+    '2026-12-20 10:03Z') = 'slot_filled', 'pair: nor an upload';
+
+  -- Two signed form uploads at once: the first to finish wins.
+  assert public.bank_start_admin_upload(v_first, v_auth, 'signed_form', 'staging/f1',
+    '00000000-0000-0000-0000-0000000000a1', '2026-12-20 10:04Z') = 'started', 'pair: form starts';
+  assert public.bank_start_admin_upload(v_second, v_auth, 'signed_form', 'staging/f2',
+    '00000000-0000-0000-0000-0000000000a1', '2026-12-20 10:04Z') = 'started', 'pair: form starts twice';
+  select * into r from public.bank_complete_admin_upload(v_first, 'pair/form', 'pdf', 100, '2026-12-20 10:05Z');
+  assert r.out_status = 'recorded', 'pair: form recorded';
+  select * into r from public.bank_complete_admin_upload(v_first, 'pair/form', 'pdf', 100, '2026-12-20 10:05Z');
+  assert r.out_status = 'recorded', 'pair: a retry answers the same';
+  select * into r from public.bank_complete_admin_upload(v_second, 'pair/form2', 'pdf', 100, '2026-12-20 10:05Z');
+  assert r.out_status = 'slot_filled', 'pair: the second is refused';
+  assert (select count(*) from public.bank_documents where authorization_id = v_auth) = 2, 'pair: two files';
+  assert (select alerted_at is not null and uploaded_by = '00000000-0000-0000-0000-0000000000a1'
+          from public.bank_documents where storage_path = 'pair/form'), 'pair: Kyle''s own upload, no alert due';
+
+  begin
+    insert into public.bank_documents (organization_id, authorization_id, kind, storage_path, file_type, file_size)
+    values ('00000000-0000-0000-0000-0000000bd004', v_auth, 'signed_form', 'pair/form3', 'pdf', 100);
+    assert false, 'pair: expected a unique violation';
+  exception when unique_violation then null;
+  end;
+
+  select * into r from public.ach_remove_authorization(v_auth, null, '2026-12-20 10:06Z');
+  assert r.out_status = 'has_files', 'remove: refused with files';
+  update public.bank_documents set deleted_at = '2026-12-20 10:07Z' where authorization_id = v_auth;
+  select * into r from public.ach_remove_authorization(v_auth, null, '2026-12-20 10:08Z');
+  assert r.out_status = 'has_files', 'remove: refused even once the files are deleted';
+  select * into r from public.bank_create_upload_link(
+    v_auth, repeat('2', 64), null, '2026-12-20 10:09Z', '2026-12-27 10:09Z');
+  assert r.out_status = 'created', 'pair: a deleted file frees its slot';
+
+  -- Uploading the Bank document himself cancels the open link.
+  perform public.bank_start_admin_upload('00000000-0000-0000-0000-0000000bdc01', v_auth, 'bank_document',
+    'staging/own', null, '2026-12-20 10:10Z');
+  select * into r from public.bank_complete_admin_upload(
+    '00000000-0000-0000-0000-0000000bdc01', 'pair/own', 'png', 100, '2026-12-20 10:11Z');
+  assert r.out_status = 'recorded' and cardinality(r.out_cancelled_link_ids) = 1, 'own: cancels the link';
+  assert (select cancelled_at from public.bank_upload_links where token_hash = repeat('2', 64))
+    = '2026-12-20 10:11Z', 'own: the link is cancelled';
+end $$;
+
+-- Removing an empty record cancels its link and refuses a late upload.
+do $$
+declare
+  v_auth uuid := public.bank_test_authorization('00000000-0000-0000-0000-0000000bd004');
+  v_upload uuid := gen_random_uuid();
+  v_late uuid := gen_random_uuid();
+  r record;
+begin
+  perform public.bank_create_upload_link(v_auth, repeat('3', 64), null, '2026-12-20 11:00Z', '2026-12-27 11:00Z');
+  perform public.bank_start_admin_upload(v_upload, v_auth, 'signed_form', 'staging/r1', null, '2026-12-20 11:00Z');
+  select * into r from public.ach_remove_authorization(
+    v_auth, '00000000-0000-0000-0000-0000000000a1', '2026-12-20 11:01Z');
+  assert r.out_status = 'removed' and cardinality(r.out_cancelled_link_ids) = 1, 'remove: with its link';
+  select * into r from public.bank_complete_admin_upload(v_upload, 'r/form', 'pdf', 100, '2026-12-20 11:02Z');
+  assert r.out_status = 'closed', 'remove: a late upload is refused';
+  select * into r from public.bank_create_upload_link(
+    v_auth, repeat('8', 64), null, '2026-12-20 11:02Z', '2026-12-27 11:02Z');
+  assert r.out_status = 'not_found', 'remove: no new link';
+  assert public.bank_start_admin_upload(gen_random_uuid(), v_auth, 'signed_form', 'staging/r2', null,
+    '2026-12-20 11:02Z') = 'not_found', 'remove: no new upload';
+  select * into r from public.ach_remove_authorization(v_auth, null, '2026-12-20 11:03Z');
+  assert r.out_status = 'not_found', 'remove: once';
+
+  -- The sweep claims an upload only after its two hours, and then it can't finish.
+  v_auth := public.bank_test_authorization('00000000-0000-0000-0000-0000000bd004');
+  perform public.bank_start_admin_upload(v_late, v_auth, 'signed_form', 'staging/late1', null, '2026-12-20 12:00Z');
+  select * into r from public.bank_claim_admin_upload_sweep(v_late, '2026-12-20 12:00Z', '2026-12-20 14:00Z');
+  assert not found, 'sweep: not while its slot works';
+  select * into r from public.bank_claim_admin_upload_sweep(v_late, '2026-12-20 12:01Z', '2026-12-20 14:01Z');
+  assert found and r.out_document_path is null, 'sweep: claimed, nothing kept';
+  select * into r from public.bank_complete_admin_upload(v_late, 'late/form', 'pdf', 100, '2026-12-20 12:30Z');
+  assert r.out_status = 'closed', 'sweep: a swept upload records nothing';
+  select * into r from public.bank_claim_admin_upload_sweep('00000000-0000-0000-0000-0000000bdc01',
+    '2026-12-20 14:00Z', '2026-12-20 14:00Z');
+  assert r.out_document_path = 'pair/own', 'sweep: returns the kept path';
+end $$;
+
+-- A kept file and an open link always have a record.
+do $$
+begin
+  begin
+    insert into public.bank_documents (organization_id, storage_path, file_type, file_size)
+    values ('00000000-0000-0000-0000-0000000bd004', 'loose', 'pdf', 100);
+    assert false, 'loose file: expected a check violation';
+  exception when check_violation then null;
+  end;
+  begin
+    insert into public.bank_upload_links (organization_id, token_hash, expires_at)
+    values ('00000000-0000-0000-0000-0000000bd004', repeat('0', 64), '2026-12-27 10:00Z');
+    assert false, 'loose link: expected a check violation';
+  exception when check_violation then null;
+  end;
+end $$;
+reset role;
+
+-- Clients never see ACH authorizations, even their own.
+begin;
+set local role authenticated;
+select set_config('request.jwt.claims',
+  '{"sub": "00000000-0000-0000-0000-0000000bdb01", "role": "authenticated"}', true) \g /dev/null
+select set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000bdb01', true) \g /dev/null
+do $$
+begin
+  assert (select count(*) from public.ach_authorizations) = 0, 'client: no ACH authorizations';
+end $$;
+commit;
 
 \o
 \echo 'bank_documents tests passed'

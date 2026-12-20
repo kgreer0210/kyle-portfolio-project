@@ -1,11 +1,12 @@
-_Added Dec 18, 2026. This file is the source of truth for Bank documents and Upload links._
+_Added Dec 18, 2026; ACH authorizations added Dec 20, 2026. This file is the source of truth for ACH authorizations, Bank documents and Upload links._
 
-## Bank documents and Upload links
+## ACH authorizations, Bank documents and Upload links
 
-A client sends Kyle a voided check or direct deposit form (a **Bank
-document**) so he can set up an ACH authorization with Robins Financial
-Credit Union. The authorization itself is signed outside the site; this
-feature only receives the file. Terms are in `GLOSSARY.md`.
+To debit a client through Robins Financial Credit Union, Kyle needs two
+files for each of their bank accounts: the **Signed form**, signed outside
+the site, and a voided check or direct deposit form (the **Bank
+document**). An **ACH authorization** keeps the two together. Terms are in
+`GLOSSARY.md`.
 
 Robins requires each authorization to be kept for two years past its
 revocation, and banking information sent over an unsecured network to be
@@ -14,6 +15,8 @@ Storage bucket; Supabase encrypts stored data at rest (AES-256).
 
 ### Rules to preserve
 
+- Below, "file" means a Signed form or a Bank document; every rule covers
+  both. They share the `bank_documents` table (`kind`).
 - Bank documents live only in the private `bank-documents` bucket (10 MB,
   PDF/JPG/PNG), never in `ticket-attachments` (which organization members can
   read). The bucket has no storage policies: only the server (service role)
@@ -28,19 +31,45 @@ Storage bucket; Supabase encrypts stored data at rest (AES-256).
   `/api/bank-upload/*` in request bodies. The page is noindex, has no
   referrer, no GA (`ANALYTICS_EXCLUDED_PREFIXES`) and no marketing chrome or
   chat widget (`AppShell`).
-- There is no automatic deletion. Each Bank document has its own Revocation
-  date, which Kyle records; the admin shows "Keep until" (two years later; a
-  Feb 29 revocation keeps until Mar 1). Kyle may delete at any time: inside
-  the window, or while the document is active, the confirmation warns
-  "Robins requires keeping this until …" and asks again. Deleting removes the
-  file for good and keeps the row (`deleted_at`) as the retention record. A
-  client with Bank documents can't be deleted (`on delete restrict`).
+- There is no automatic deletion: Robins requires two years past each
+  ACH authorization's Revocation date. Kyle records that one date for both
+  files; the admin shows "Keep both files until" (two years later; a Feb 29
+  revocation keeps until Mar 1). Kyle may delete a file at any time: inside
+  the window, or while the ACH authorization is active, the confirmation
+  warns "Robins requires keeping this until …" and asks again. Deleting
+  removes the file for good and keeps the row (`deleted_at`) as the
+  retention record. A client who has had an ACH authorization, even a
+  removed one, can't be deleted (`on delete restrict`).
 - Any admin can open Bank documents (same as the rest of the CRM).
+
+### ACH authorizations
+
+Kyle starts one per bank account on the client record's **Bank documents**
+tab (`/admin/clients/[organizationId]?tab=bank-documents`). It has two slots,
+Signed form and Bank document, filled in either order, and is complete only
+while both hold a file.
+
+- Kyle uploads the Signed form. The Bank document comes from the client's
+  Upload link, made inside the ACH authorization, or from Kyle's own upload,
+  which cancels that link.
+- A slot holds one file (`bank_documents_one_kept_per_slot`). To replace a
+  wrong one, Kyle deletes it and adds the right one; the deletion stays
+  listed. A filled slot takes no link and no upload.
+- One started by mistake can be removed only while it has never held a file,
+  even a deleted one (`ach_remove_authorization`). Removing cancels its link.
+- A client who switches banks gets a second one, which may be active at the
+  same time as the first.
+- Overview lists every client's active, unrevoked ones that are missing a
+  file (`listIncompleteAuthorizations`), linking to the tab.
+- Files from before ACH authorizations existed: the migration gave each kept
+  Bank document, and each Upload link still open, its own. A Bank document
+  already deleted has none and isn't shown.
+
+If they can't be loaded, the tab and Overview say so rather than show none.
 
 ### Upload links
 
-Kyle makes a link on the client record's **Bank documents** tab
-(`/admin/clients/[organizationId]?tab=bank-documents`). The full URL is shown
+Kyle makes one inside an ACH authorization. The full URL is shown
 once, with Copy; Kyle sends it himself (the site never texts or emails it).
 A link works for one file, for 7 days, until Kyle cancels it. A client has
 at most one open link: making a new one cancels the unused one
@@ -95,6 +124,18 @@ three routes share a per-IP rate limit (`bank-upload`, keyed by
 `RATE_LIMIT_SECRET`); missing Turnstile configuration bypasses it with a
 diagnostic log, like the chat.
 
+### Kyle's own uploads
+
+Same checks, bucket and paths, without Turnstile (the routes require the
+admin): `POST …/files` records the attempt in `bank_admin_uploads` and
+returns a signed slot at `staging/<upload_id>/<random>`; the browser uploads
+straight to the bucket; `…/finish` checks the first bytes, copies the file to
+`<organization_id>/<upload_id>/<random>` and records it
+(`bank_complete_admin_upload`). If the client's file landed first, Kyle's is
+dropped. The browser sends only the type and size, never the file's name. No
+Relay alert. The daily sweep removes what an unfinished one left after two
+hours.
+
 ### Relay alert
 
 `[Acme] Bank document received` plus the link to the client's Bank documents
@@ -108,10 +149,14 @@ opt-out like every other alert.
 
 ### Admin routes
 
-- `POST`/`DELETE /api/admin/clients/[organizationId]/bank-upload-link` —
+- `POST /api/admin/clients/[organizationId]/ach-authorizations` — start one.
+- `PATCH /api/admin/ach-authorizations/[authorizationId]` — set or clear the
+  Revocation date (not in the future). `DELETE` removes one that never held
+  a file.
+- `POST`/`DELETE /api/admin/ach-authorizations/[authorizationId]/upload-link` —
   make (URL in this response only) or cancel the link.
-- `PATCH /api/admin/bank-documents/[documentId]` — set or clear the
-  Revocation date (not in the future).
+- `POST /api/admin/ach-authorizations/[authorizationId]/files`, then
+  `POST /api/admin/bank-uploads/[uploadId]/finish` — Kyle's own upload.
 - `DELETE /api/admin/bank-documents/[documentId]` — delete the file, keep
   the row.
 - `GET /api/admin/bank-documents/[documentId]/download` — a 303 to a
@@ -128,5 +173,13 @@ before any query.
 - `supabase/tests/bank_documents.test.sql` (run by
   `run-ticket-desk-tests.sh`) — bucket, grants, RLS, the functions, and a
   two-connection race on finishing.
+- `src/components/crm/__tests__/BankDocumentsPanel.test.tsx` — the tab and
+  Overview's list.
 - `e2e/bank-upload-layout.spec.ts` — the page in Chromium and WebKit
   (`npm run test:layout` after a build).
+- `e2e/ach-authorizations.spec.ts` — the whole flow as a signed-in admin, in
+  Chromium and WebKit. It needs a local Supabase with the migrations applied
+  (`supabase start` in a scratch folder holding a copy of
+  `supabase/migrations`) and a build made with that stack's
+  `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` and
+  `SUPABASE_SERVICE_ROLE_KEY`; otherwise it is skipped.

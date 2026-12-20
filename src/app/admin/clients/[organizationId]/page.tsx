@@ -14,7 +14,7 @@ import { activeTicketStatuses, formatDateTime } from "@/lib/crm";
 import { getOrganizationActivity } from "@/lib/crm-activity";
 import { requireAdminUser } from "@/lib/auth";
 import type { BillingType, TicketStatus } from "@/types/crm";
-import { safeOperationError } from "@/lib/safeError";
+import { errorSummary, safeOperationError } from "@/lib/safeError";
 import { createProductionBankDocumentService } from "@/lib/bankDocuments/production";
 import { easternDate } from "@/lib/bankDocuments/rules";
 import { isRowId } from "@/lib/adminRouteInput";
@@ -96,10 +96,14 @@ export default async function AdminClientDetailPage({
       .maybeSingle(),
     getOrganizationActivity(organizationId),
   ]);
-  // Server-side, after the admin check above. Throws rather than show an
-  // empty list.
-  const bankDocuments =
-    await createProductionBankDocumentService().listBankDocuments(organizationId);
+  // Server-side, after the admin check above. Null (the tab says it couldn't
+  // load) rather than an empty list when it fails.
+  const achAuthorizations = await createProductionBankDocumentService()
+    .listAuthorizations(organizationId)
+    .catch((error: unknown) => {
+      console.error("[bank-documents] load tab failed:", errorSummary(error));
+      return null;
+    });
 
   if (!organization) {
     notFound();
@@ -355,8 +359,7 @@ export default async function AdminClientDetailPage({
             content: (
               <BankDocumentsPanel
                 organizationId={organization.id}
-                documents={bankDocuments.documents}
-                openLink={bankDocuments.openLink}
+                authorizations={achAuthorizations}
                 today={easternDate(new Date())}
               />
             ),

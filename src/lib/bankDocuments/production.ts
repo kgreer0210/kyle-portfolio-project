@@ -6,9 +6,10 @@
  * Postgres message can echo a path or value.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { BankFileType } from "@/lib/bankDocuments/rules";
+import type { BankFileKind, BankFileType } from "@/lib/bankDocuments/rules";
 import {
   createBankDocumentService,
+  type AchAuthorizationRecord,
   type BankDocumentAlerts,
   type BankDocumentRecord,
   type BankDocumentStore,
@@ -25,7 +26,8 @@ export const BANK_DOCUMENT_BUCKET = "bank-documents";
 const LINK_COLUMNS =
   "id, organization_id, expires_at, used_at, cancelled_at, upload_started_at, upload_path, bank_document_id";
 const DOCUMENT_COLUMNS =
-  "id, organization_id, storage_path, file_type, file_size, uploaded_at, revocation_date, deleted_at, alerted_at";
+  "id, organization_id, authorization_id, kind, storage_path, file_type, file_size, uploaded_at, deleted_at, alerted_at";
+const AUTHORIZATION_COLUMNS = "id, organization_id, created_at, revocation_date";
 
 interface LinkRow {
   id: string;
@@ -38,14 +40,29 @@ interface LinkRow {
   bank_document_id: string | null;
 }
 
+interface AuthorizationRow {
+  id: string;
+  organization_id: string;
+  created_at: string;
+  revocation_date: string | null;
+}
+
+interface AdminUploadRow {
+  id: string;
+  upload_path: string;
+  bank_document_id: string | null;
+  ach_authorizations: { organization_id: string };
+}
+
 interface DocumentRow {
   id: string;
   organization_id: string;
+  authorization_id: string | null;
+  kind: BankFileKind;
   storage_path: string;
   file_type: BankFileType;
   file_size: number;
   uploaded_at: string;
-  revocation_date: string | null;
   deleted_at: string | null;
   alerted_at: string | null;
 }
@@ -63,15 +80,25 @@ function toLink(row: LinkRow): UploadLinkRecord {
   };
 }
 
+function toAuthorization(row: AuthorizationRow): AchAuthorizationRecord {
+  return {
+    id: row.id,
+    organizationId: row.organization_id,
+    createdAt: new Date(row.created_at).toISOString(),
+    revocationDate: row.revocation_date,
+  };
+}
+
 function toDocument(row: DocumentRow): BankDocumentRecord {
   return {
     id: row.id,
     organizationId: row.organization_id,
+    authorizationId: row.authorization_id,
+    kind: row.kind,
     storagePath: row.storage_path,
     fileType: row.file_type,
     fileSize: Number(row.file_size),
     uploadedAt: new Date(row.uploaded_at).toISOString(),
-    revocationDate: row.revocation_date,
     deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null,
     alertedAt: row.alerted_at,
   };
@@ -91,22 +118,114 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
         : null;
     },
 
+    async startAuthorization(input) {
+      const { data, error } = await supabase
+        .from("ach_authorizations")
+        .insert({
+          organization_id: input.organizationId,
+          created_by: input.createdBy,
+          created_at: input.now,
+        })
+        .select("id")
+        .single();
+      // 23503: no such client.
+      if (error?.code === "23503") return null;
+      if (error) throw safeOperationError("achStartAuthorization", error);
+      return data.id as string;
+    },
+
+    async getAuthorization(id) {
+      const { data, error } = await supabase
+        .from("ach_authorizations")
+        .select(AUTHORIZATION_COLUMNS)
+        .eq("id", id)
+        .is("removed_at", null)
+        .maybeSingle();
+      if (error) throw safeOperationError("achGetAuthorization", error);
+      return data ? toAuthorization(data as AuthorizationRow) : null;
+    },
+
+    async listAuthorizations(organizationId) {
+      const { data, error } = await supabase
+        .from("ach_authorizations")
+        .select(AUTHORIZATION_COLUMNS)
+        .eq("organization_id", organizationId)
+        .is("removed_at", null);
+      if (error) throw safeOperationError("achListAuthorizations", error);
+      return ((data as AuthorizationRow[] | null) ?? []).map(toAuthorization);
+    },
+
+    async listActiveAuthorizations() {
+      const { data, error } = await supabase
+        .from("ach_authorizations")
+        .select("id, organization_id, created_at, organizations!ach_authorizations_organization_id_fkey(name), bank_documents!bank_documents_authorization_id_fkey(kind, deleted_at)")
+        .is("removed_at", null)
+        .is("revocation_date", null);
+      if (error) throw safeOperationError("achListActive", error);
+      const rows = (data ?? []) as unknown as Array<{
+        id: string;
+        organization_id: string;
+        created_at: string;
+        organizations: { name: string } | null;
+        bank_documents: Array<{ kind: BankFileKind; deleted_at: string | null }>;
+      }>;
+      return rows.map((row) => ({
+        id: row.id,
+        organizationId: row.organization_id,
+        organizationName: row.organizations?.name ?? "Client",
+        createdAt: new Date(row.created_at).toISOString(),
+        kept: row.bank_documents.filter((file) => !file.deleted_at).map((file) => file.kind),
+      }));
+    },
+
+    async setRevocationDate(authorizationId, revocationDate) {
+      const { data, error } = await supabase
+        .from("ach_authorizations")
+        .update({ revocation_date: revocationDate })
+        .eq("id", authorizationId)
+        .is("removed_at", null)
+        .select("id");
+      if (error) throw safeOperationError("achSetRevocationDate", error);
+      return (data?.length ?? 0) > 0;
+    },
+
+    async removeAuthorization(input) {
+      const { data, error } = await supabase.rpc("ach_remove_authorization", {
+        p_authorization_id: input.authorizationId,
+        p_removed_by: input.removedBy,
+        p_now: input.now,
+      });
+      const row = (
+        data as Array<{
+          out_status: "removed" | "not_found" | "has_files";
+          out_cancelled_link_ids: string[];
+        }> | null
+      )?.[0];
+      if (error || !row) throw safeOperationError("achRemoveAuthorization", error);
+      return { status: row.out_status, cancelledLinkIds: row.out_cancelled_link_ids };
+    },
+
     async createUploadLink(input) {
       const { data, error } = await supabase.rpc("bank_create_upload_link", {
-        p_organization_id: input.organizationId,
+        p_authorization_id: input.authorizationId,
         p_token_hash: input.tokenHash,
         p_created_by: input.createdBy,
         p_now: input.now,
         p_expires_at: input.expiresAt,
       });
-      if (error) throw safeOperationError("bankCreateUploadLink", error);
-      const row = (data as Array<{ out_link_id: string; out_replaced_link_ids: string[] }> | null)?.[0];
-      return row ? { linkId: row.out_link_id, replacedLinkIds: row.out_replaced_link_ids ?? [] } : null;
+      const row = (
+        data as Array<{
+          out_status: "created" | "not_found" | "slot_filled";
+          out_replaced_link_ids: string[];
+        }> | null
+      )?.[0];
+      if (error || !row) throw safeOperationError("bankCreateUploadLink", error);
+      return { status: row.out_status, replacedLinkIds: row.out_replaced_link_ids };
     },
 
-    async cancelUploadLinks(organizationId, now) {
+    async cancelUploadLinks(authorizationId, now) {
       const { data, error } = await supabase.rpc("bank_cancel_upload_link", {
-        p_organization_id: organizationId,
+        p_authorization_id: authorizationId,
         p_now: now,
       });
       if (error) throw safeOperationError("bankCancelUploadLink", error);
@@ -126,13 +245,15 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
     async findUnusedUploadLink(organizationId) {
       const { data, error } = await supabase
         .from("bank_upload_links")
-        .select(LINK_COLUMNS)
+        .select("authorization_id, expires_at")
         .eq("organization_id", organizationId)
         .is("used_at", null)
         .is("cancelled_at", null)
         .maybeSingle();
       if (error) throw safeOperationError("bankFindUnusedUploadLink", error);
-      return data ? toLink(data as LinkRow) : null;
+      return data
+        ? { authorizationId: data.authorization_id as string, expiresAt: data.expires_at as string }
+        : null;
     },
 
     async startUpload(linkId, now, uploadPath) {
@@ -159,6 +280,54 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
       return row ? { documentId: row.out_document_id, created: row.out_created } : null;
     },
 
+    async startAdminUpload(input) {
+      const { data, error } = await supabase.rpc("bank_start_admin_upload", {
+        p_upload_id: input.id,
+        p_authorization_id: input.authorizationId,
+        p_kind: input.kind,
+        p_upload_path: input.uploadPath,
+        p_created_by: input.createdBy,
+        p_now: input.now,
+      });
+      if (error) throw safeOperationError("bankStartAdminUpload", error);
+      return data as "started" | "not_found" | "slot_filled";
+    },
+
+    async getAdminUpload(id) {
+      const { data, error } = await supabase
+        .from("bank_admin_uploads")
+        .select("id, upload_path, bank_document_id, ach_authorizations(organization_id)")
+        .eq("id", id)
+        .maybeSingle();
+      if (error) throw safeOperationError("bankGetAdminUpload", error);
+      if (!data) return null;
+      const row = data as unknown as AdminUploadRow;
+      return {
+        id: row.id,
+        organizationId: row.ach_authorizations.organization_id,
+        uploadPath: row.upload_path,
+        bankDocumentId: row.bank_document_id,
+      };
+    },
+
+    async completeAdminUpload(input) {
+      const { data, error } = await supabase.rpc("bank_complete_admin_upload", {
+        p_upload_id: input.uploadId,
+        p_storage_path: input.storagePath,
+        p_file_type: input.fileType,
+        p_file_size: input.fileSize,
+        p_now: input.now,
+      });
+      const row = (
+        data as Array<{
+          out_status: "recorded" | "slot_filled" | "closed";
+          out_cancelled_link_ids: string[];
+        }> | null
+      )?.[0];
+      if (error || !row) throw safeOperationError("bankCompleteAdminUpload", error);
+      return { status: row.out_status, cancelledLinkIds: row.out_cancelled_link_ids };
+    },
+
     async listBankDocuments(organizationId) {
       const { data, error } = await supabase
         .from("bank_documents")
@@ -177,17 +346,6 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
         .maybeSingle();
       if (error) throw safeOperationError("bankGetDocument", error);
       return data ? toDocument(data as DocumentRow) : null;
-    },
-
-    async setRevocationDate(id, revocationDate) {
-      const { data, error } = await supabase
-        .from("bank_documents")
-        .update({ revocation_date: revocationDate })
-        .eq("id", id)
-        .is("deleted_at", null)
-        .select("id");
-      if (error) throw safeOperationError("bankSetRevocationDate", error);
-      return (data?.length ?? 0) > 0;
     },
 
     async markDeleted(id, now, deletedBy) {
@@ -230,6 +388,38 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
     async releaseSweep(linkId) {
       const { error } = await supabase.from("bank_upload_links").update({ swept_at: null }).eq("id", linkId);
       if (error) throw safeOperationError("bankReleaseSweep", error);
+    },
+
+    async listAdminUploadsToSweep(startedBefore) {
+      const { data, error } = await supabase
+        .from("bank_admin_uploads")
+        .select("id, ach_authorizations(organization_id)")
+        .is("swept_at", null)
+        .lt("started_at", startedBefore)
+        .limit(500);
+      if (error) throw safeOperationError("bankListAdminUploadsToSweep", error);
+      return (
+        (data ?? []) as unknown as Array<Pick<AdminUploadRow, "id" | "ach_authorizations">>
+      ).map((row) => ({ id: row.id, organizationId: row.ach_authorizations.organization_id }));
+    },
+
+    async claimAdminUploadSweep({ uploadId, startedBefore, now }) {
+      const { data, error } = await supabase.rpc("bank_claim_admin_upload_sweep", {
+        p_upload_id: uploadId,
+        p_started_before: startedBefore,
+        p_now: now,
+      });
+      if (error) throw safeOperationError("bankClaimAdminUploadSweep", error);
+      const row = (data as Array<{ out_document_path: string | null }> | null)?.[0];
+      return row ? { documentPath: row.out_document_path } : null;
+    },
+
+    async releaseAdminUploadSweep(uploadId) {
+      const { error } = await supabase
+        .from("bank_admin_uploads")
+        .update({ swept_at: null })
+        .eq("id", uploadId);
+      if (error) throw safeOperationError("bankReleaseAdminUploadSweep", error);
     },
 
     async listUnalertedDocuments() {

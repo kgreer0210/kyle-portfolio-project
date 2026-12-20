@@ -2,13 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useTurnstile } from "@/components/useTurnstile";
+import { sendToUploadSlot } from "@/lib/bankDocuments/browserUpload";
 import {
   BANK_FILE_ACCEPT,
   MAX_BANK_DOCUMENT_BYTES,
   bankUploadMimeType,
 } from "@/lib/bankDocuments/fileTypes";
 import { BUSINESS_EMAIL, EMAIL_HREF } from "@/data/contact";
-import { createBrowserSupabaseClient } from "@/lib/supabase/browser";
 
 type PageState =
   | { kind: "loading" }
@@ -17,7 +17,6 @@ type PageState =
   | { kind: "open"; firstName: string | null }
   | { kind: "received" };
 
-const BUCKET = "bank-documents";
 const TURNSTILE_ACTION = "bank_upload";
 
 const fileTypeMessage = "Choose a PDF, JPG, or PNG file.";
@@ -162,16 +161,11 @@ export default function BankUploadForm({ turnstileSiteKey }: { turnstileSiteKey?
       if (startStatus === "rate_limited") return setError("Too many tries. Wait a few minutes, then try again.");
       if (!started.data || startStatus !== "ready" || !("path" in started.data)) return setError(genericError);
 
-      // Raw bytes with the declared type: a File or Blob would go as
-      // multipart form data, carrying the client's own file name and a
-      // generic type the bucket refuses.
       const bytes = await file.arrayBuffer();
       if (stale()) return;
-      const { error: uploadError } = await createBrowserSupabaseClient()
-        .storage.from(BUCKET)
-        .uploadToSignedUrl(started.data.path, started.data.uploadToken, bytes, { contentType: mimeType });
+      const arrived = await sendToUploadSlot(started.data, bytes, mimeType);
       if (stale()) return;
-      if (uploadError) return setError(genericError);
+      if (!arrived) return setError(genericError);
 
       const finished = await post<{ status: string }>("/api/bank-upload/finish", { token: secret });
       if (stale()) return;
