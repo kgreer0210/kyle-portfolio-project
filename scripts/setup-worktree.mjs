@@ -57,7 +57,12 @@ function git(root, args) {
 }
 
 function isTracked(root, name) {
-  return git(root, ["ls-files", "--error-unmatch", "--", name]).status === 0;
+  const result = git(root, ["ls-files", "--error-unmatch", "--", name]);
+  if (result.error || (result.status !== 0 && result.status !== 1)) {
+    // Fail closed: if git cannot confirm the file is untracked, skip linking.
+    return true;
+  }
+  return result.status === 0;
 }
 
 function isExampleEnvFile(name) {
@@ -66,10 +71,8 @@ function isExampleEnvFile(name) {
 
 function isGitignored(root, name) {
   const result = git(root, ["check-ignore", "-q", "--", name]);
-  if (result.status === 0) return true;
-  if (result.status === 1) return false;
-  // Source is not a git checkout: keep untracked, non-example env files.
-  return !isExampleEnvFile(name);
+  // Fail closed: only treat the file as ignored when git confirms it.
+  return !result.error && result.status === 0;
 }
 
 function isRegularFile(filePath) {
@@ -101,6 +104,11 @@ function linkEnvFile(sourceRoot, name) {
   const dest = path.join(cwd, name);
   if (pathExists(dest)) {
     log(`${name} already exists in the worktree; leaving it in place.`);
+    return;
+  }
+
+  if (!isGitignored(cwd, name)) {
+    log(`${name} is not gitignored in the worktree; skipping.`);
     return;
   }
 

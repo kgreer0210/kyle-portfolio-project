@@ -26,7 +26,7 @@ function git(cwd: string, args: string[]) {
   return result;
 }
 
-function writeStubBin(binDir: string, logFile: string) {
+function writeStubBin(binDir: string, logFile: string, gitFailCommand?: string) {
   fs.mkdirSync(binDir, { recursive: true });
   for (const name of ["npm", "npx"]) {
     const stub = path.join(binDir, name);
@@ -35,6 +35,24 @@ function writeStubBin(binDir: string, logFile: string) {
       `#!/bin/sh\nprintf '%s\\n' "${name} $*" >> "${logFile}"\nexit 0\n`,
     );
     fs.chmodSync(stub, 0o755);
+  }
+
+  if (gitFailCommand) {
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+    const gitStub = path.join(binDir, "git");
+    fs.writeFileSync(
+      gitStub,
+      `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "${gitFailCommand}" ]; then
+    echo "git ${gitFailCommand} failed" >&2
+    exit 128
+  fi
+done
+exec "${realGit}" "$@"
+`,
+    );
+    fs.chmodSync(gitStub, 0o755);
   }
 }
 
@@ -63,10 +81,11 @@ function runSetup(options: {
   cwd: string;
   env?: Record<string, string | undefined>;
   preload?: string;
+  gitFailCommand?: string;
 }) {
   const binDir = makeTempDir("t3-bin-");
   const logFile = path.join(binDir, "commands.log");
-  writeStubBin(binDir, logFile);
+  writeStubBin(binDir, logFile, options.gitFailCommand);
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -118,7 +137,7 @@ describe("t3.json", () => {
   });
 });
 
-describe("setup-worktree env linking", () => {
+describe("setup-worktree env linking", { timeout: 20_000 }, () => {
   it("symlinks gitignored untracked .env files and skips example, tracked, and non-ignored files", () => {
     const projectRoot = initProjectRoot({
       gitignore: ".env.local\n.env.development\n.env.example\n",
@@ -230,5 +249,72 @@ fs.symlinkSync = () => {
     expect(fs.readFileSync(path.join(projectRoot, ".env.local"), "utf8")).toBe(`SECRET=${DUMMY_SECRET}\n`);
     expect(sameDir.output).not.toContain(DUMMY_SECRET);
     expect(sameDir.commands).toContain("npm ci --prefer-offline --no-audit --no-fund");
+  });
+
+  it("skips linking when git cannot verify ignore or tracking status on the source", () => {
+    const projectRoot = initProjectRoot();
+    fs.writeFileSync(path.join(projectRoot, ".env.local"), `SECRET=${DUMMY_SECRET}\n`);
+    const worktree = addWorktree(projectRoot);
+
+    const ignoreUnknown = runSetup({
+      cwd: worktree,
+      env: { T3CODE_PROJECT_ROOT: projectRoot },
+      gitFailCommand: "check-ignore",
+    });
+    expect(ignoreUnknown.status).toBe(0);
+    expect(fs.existsSync(path.join(worktree, ".env.local"))).toBe(false);
+    expect(ignoreUnknown.output).not.toContain(DUMMY_SECRET);
+
+    const trackingUnknown = runSetup({
+      cwd: worktree,
+      env: { T3CODE_PROJECT_ROOT: projectRoot },
+      gitFailCommand: "ls-files",
+    });
+    expect(trackingUnknown.status).toBe(0);
+    expect(fs.existsSync(path.join(worktree, ".env.local"))).toBe(false);
+    expect(trackingUnknown.output).not.toContain(DUMMY_SECRET);
+
+    const nonGitSource = makeTempDir("t3-nongit-");
+    fs.writeFileSync(path.join(nonGitSource, ".env.local"), `SECRET=${DUMMY_SECRET}\n`);
+    const nonGit = runSetup({
+      cwd: worktree,
+      env: { T3CODE_PROJECT_ROOT: nonGitSource },
+    });
+    expect(nonGit.status).toBe(0);
+    expect(fs.existsSync(path.join(worktree, ".env.local"))).toBe(false);
+    expect(nonGit.output).not.toContain(DUMMY_SECRET);
+  });
+
+  it("skips linking when the destination worktree does not gitignore the env file", () => {
+    const projectRoot = initProjectRoot();
+    fs.writeFileSync(path.join(projectRoot, ".env.local"), `SECRET=${DUMMY_SECRET}\n`);
+
+    git(projectRoot, ["checkout", "-b", "no-env-ignore"]);
+    fs.writeFileSync(path.join(projectRoot, ".gitignore"), "node_modules\n");
+    git(projectRoot, ["add", ".gitignore"]);
+    git(projectRoot, ["commit", "-m", "stop ignoring env files"]);
+    git(projectRoot, ["checkout", "-"]);
+
+    const worktree = makeTempDir("t3-worktree-");
+    fs.rmSync(worktree, { recursive: true, force: true });
+    git(projectRoot, ["worktree", "add", worktree, "no-env-ignore"]);
+
+    const result = runSetup({
+      cwd: worktree,
+      env: { T3CODE_PROJECT_ROOT: projectRoot },
+    });
+
+    expect(result.status).toBe(0);
+    expect(fs.existsSync(path.join(worktree, ".env.local"))).toBe(false);
+    expect(result.output).not.toContain(DUMMY_SECRET);
+
+    const destIgnoreUnknown = runSetup({
+      cwd: worktree,
+      env: { T3CODE_PROJECT_ROOT: projectRoot },
+      gitFailCommand: "check-ignore",
+    });
+    expect(destIgnoreUnknown.status).toBe(0);
+    expect(fs.existsSync(path.join(worktree, ".env.local"))).toBe(false);
+    expect(destIgnoreUnknown.output).not.toContain(DUMMY_SECRET);
   });
 });
