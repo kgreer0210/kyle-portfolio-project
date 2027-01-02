@@ -24,7 +24,7 @@
  *    name and breadcrumb URLs lose their query; then a generic pass over
  *    every string (message, exception values, breadcrumbs, extra, contexts,
  *    tags) redacts phone numbers (E.164 and US formats), `kygr_share_*`
- *    values, and the query string of anything that looks like a URL or path.
+ *    values, signed-URL tokens, JWTs and upload claims, and the query string of anything that looks like a URL or path.
  * 3. `scrubSpan` (`beforeSendSpan`) on every span: request/response header,
  *    cookie, body, query and client address/user attributes are dropped,
  *    URL attributes, name and description lose their query, and the same
@@ -110,6 +110,14 @@ const SHARE_COOKIE_PAIR = /(kygr_share_[A-Za-z0-9_]*)=[^;,\s&"']*/gi;
 /** The query and fragment of a URL or path: `/x?a=1`, `https://h/x#y`, `?share=abc`. */
 const URL_QUERY = /((?:[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*|(?:^|[\s"'(=])\/[^\s?#"'<>]*|^))[?#][^\s"'<>]*/gi;
 
+/** `token=…` anywhere, even after a relative path `URL_QUERY` misses. */
+const TOKEN_PAIR = /(^|[^A-Za-z0-9])((?:access_|refresh_)?token)=[^&;,\s"'<>]+/gi;
+/** Supabase signed URL tokens are JWTs. */
+const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g;
+/** Ticket upload claims (`uploadClaimPrefix` in src/lib/ticketUploads.ts). */
+const UPLOAD_CLAIM = /kygr_upload_[A-Za-z0-9_.-]*/g;
+const UPLOAD_SECRET_KEYS = new Set(["uploadurl", "uploadtoken", "signedurl"]);
+
 function redactPhones(value: string): string {
   return value.replace(PHONE_PATTERN, `$1${FILTERED}`);
 }
@@ -125,6 +133,9 @@ export function scrubText(value: string): string {
     next = next.replace(SHARE_COOKIE_PAIR, `$1=${FILTERED}`);
   }
   next = stripQuery(next);
+  if (next.includes("=")) next = next.replace(TOKEN_PAIR, `$1$2=${FILTERED}`);
+  if (next.includes("eyJ")) next = next.replace(JWT, FILTERED);
+  if (next.includes("kygr_upload_")) next = next.replace(UPLOAD_CLAIM, FILTERED);
   return redactPhones(next);
 }
 
@@ -171,7 +182,7 @@ function scrubDeep(value: unknown, depth = 0): unknown {
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
     if (SKIPPED_KEYS.has(key)) continue;
-    if (key.toLowerCase().startsWith(SHARE_COOKIE_PREFIX)) {
+    if (key.toLowerCase().startsWith(SHARE_COOKIE_PREFIX) || UPLOAD_SECRET_KEYS.has(key.toLowerCase())) {
       record[key] = FILTERED;
       continue;
     }
