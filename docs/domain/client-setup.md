@@ -39,3 +39,26 @@ per field (`fieldErrors`) so the form marks the right input.
 
 Admin routes validate params and bodies with zod before any query
 (`src/lib/adminRouteInput.ts`: row IDs are UUIDs).
+
+### Revoking portal access
+
+Each client member on the People tab of the client record has a "Revoke
+access" button, which asks for confirmation, or a "Restore access" button
+once access is revoked. Both call
+`PATCH /api/admin/clients/[organizationId]/members/[userId]`, an admin-only
+route that writes `profiles.status` with the service role. The route refuses
+anyone who isn't a member of that organization, the caller themselves, and
+every admin profile, for restoring as well as revoking.
+
+Revoking sets the status to `disabled`, which removes portal, API, passkey
+and database access (`docs/domain/auth.md`) and stops client emails to that
+address. The status belongs to the person, so it applies to every client
+they are a member of. The membership rows stay. Saved mobile numbers and
+open Upload links don't depend on the profile and keep working until Kyle
+changes them. Existing Supabase sessions aren't ended, because the Supabase
+admin API can only end them with the user's own token; they grant no access
+while the profile is disabled.
+
+Restoring sets the status back to `active`. A person who has never signed
+in goes back to `invited` instead, so their next sign-in link still asks
+them to choose a password or passkey. Restoring sends no email.
