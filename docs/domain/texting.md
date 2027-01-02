@@ -214,7 +214,10 @@ resumed. Follow-ups are claimed with `desk_claim_ticket_follow_up` (a
 resume after triage still has the Notion summary. The follow-up is marked
 done only when triage ran (a failed run or save leaves the Ticket untriaged
 and is run again; triage that is off counts as done) and the Notion task
-and welcome text didn't fail; otherwise it stays open. A provider error
+and welcome text didn't fail; otherwise it stays open. A welcome text
+skipped because the number has no recorded SMS consent isn't a failure, so
+it doesn't keep the follow-up open; a failed consent lookup is a failure
+and does. A provider error
 whose outcome is unknown (`providerOutcomeUncertain` in `rules.ts`: a
 timeout, a lost connection, or a 408/500/502/504) counts as possibly done,
 never as failed. Converting the same texts again (or assigning such an
@@ -307,8 +310,9 @@ logged with `unmatched_text_id`.
   Inbox. Assignments are serialized per sender number (an advisory lock
   taken before any row lock), so two assignments of texts from one number
   can't deadlock. After the response the desk sends the welcome text if
-  the number was newly saved (once per number); assigning again re-sends
-  one that failed. The page then shows the result with a link to the
+  the number was newly saved and has recorded SMS consent (once per
+  number). An ordinary Unmatched text isn't consent. Assigning again sends a welcome that failed or was skipped,
+  if the number has consent by then. The page then shows the result with a link to the
   client's conversation. The next text from that number matches the client
   automatically. (`desk_assign_unmatched_texts`, which opened a Ticket,
   stays in the database unused; a repeat of such an older assignment still
@@ -395,11 +399,25 @@ logged with `unmatched_text_id`.
   (`TWILIO_SEND_TIMEOUT_MS`, `NOTION_REQUEST_TIMEOUT_MS`).
 - Client setup: saving a new contact number with texting on, or turning
   texting on for a saved one (client creation or the client record), sends
-  `WELCOME_TEXT` after the response, once per number
+  `WELCOME_TEXT` after the response if the number has recorded SMS consent,
+  once per number
   (`contact_phone_welcome_texts`; removing a number clears it). A welcome
-  that wasn't sent (gateway disabled, Twilio error) isn't recorded. Kyle can
-  resend it per number on the client record
+  that wasn't sent (no consent, gateway disabled, Twilio error) isn't
+  recorded. Kyle can resend it per number on the client record
   (`POST /api/admin/clients/[organizationId]/phones/welcome`).
+- Every welcome text needs recorded SMS consent: `sms_consent_status` (the
+  store's `getSmsConsentStatus`) must answer `opted_in`, which means a
+  checked `/sms` form or a START-type keyword and no outstanding STOP.
+  `welcomeContactNumber` and `resendWelcomeText` check it before anything
+  else, so client creation, saving numbers, resends, Unmatched assignments
+  and older follow-ups are all covered. A number without consent gets the
+  status `no_consent` (or `texting_off` when its texting is off): nothing
+  is sent, recorded or logged, and it isn't a failure. A failed lookup
+  sends nothing and counts as a failure. Opting in later sends no welcome
+  by itself; Kyle sends it with Resend welcome text on the client record,
+  which shows each number's consent status. Only the welcome text has this
+  check. Kyle's replies and Done notices don't, so keep it out of
+  `sendText`.
 - `sms_consents` and `contact_phone_welcome_texts` are service-role only,
   like `inbound_texts`.
 - Nothing is texted unless `SMS_GATEWAY_MODE=live`; it defaults to

@@ -241,7 +241,10 @@ export type SendTextResult =
   /** `failed`: the gateway errored (worth retrying), not merely disabled. */
   | { status: "not_sent"; failed?: true };
 
-export type WelcomeTextResult = SendTextResult | { status: "already_sent" };
+/** `no_consent`: the number has no recorded SMS consent, so no welcome text. */
+export type ResendWelcomeTextResult = SendTextResult | { status: "no_consent" };
+
+export type WelcomeTextResult = ResendWelcomeTextResult | { status: "already_sent" };
 
 export interface ClientTextInput {
   /** Sender number in E.164, as the SMS provider reports it. */
@@ -597,6 +600,24 @@ export function createTicketDesk(ports: DeskPorts) {
       return providerMessageId ? { status: "sent" } : { status: "not_sent" };
     } catch (error) {
       logFailure("text failed")(error);
+      return { status: "not_sent", failed: true };
+    }
+  }
+
+  /**
+   * Why the number may not get the welcome text, or null when it has
+   * recorded SMS consent. Only the welcome text asks this. Never throws,
+   * and logs nothing about the answer.
+   */
+  async function welcomeRefusal(phoneE164: string): Promise<ResendWelcomeTextResult | null> {
+    try {
+      const consent = await store.getSmsConsentStatus(phoneE164);
+      if (consent === "opted_in") return null;
+      if (consent === "opted_out") return { status: "opted_out" };
+      if (await store.isTextingDisabled(phoneE164)) return { status: "texting_off" };
+      return { status: "no_consent" };
+    } catch (error) {
+      logFailure("welcome text check failed")(error);
       return { status: "not_sent", failed: true };
     }
   }
@@ -1502,7 +1523,8 @@ export function createTicketDesk(ports: DeskPorts) {
       if (followUp.welcomePhone) {
         try {
           const welcome = await desk.welcomeContactNumber(followUp.welcomePhone);
-          // A gateway error is retried; disabled texting or an opt-out isn't.
+          // A gateway error or failed check is retried; disabled texting, an
+          // opt-out or missing consent isn't.
           welcomeOk = !(welcome.status === "not_sent" && welcome.failed);
         } catch (error) {
           welcomeOk = false;
@@ -1952,11 +1974,13 @@ export function createTicketDesk(ports: DeskPorts) {
 
     /**
      * Client setup saved a new contact number: send the welcome text, once
-     * per number. A welcome that wasn't sent (texting off, a failure) is not
-     * counted, so a later save or Kyle's resend can send it.
+     * per number, and only with recorded SMS consent. A welcome that wasn't
+     * sent (no consent, texting off, a failure) is not counted, so a later
+     * save or Kyle's resend can send it.
      */
     async welcomeContactNumber(phoneE164: string): Promise<WelcomeTextResult> {
-      if (await store.isTextOptedOut(phoneE164)) return { status: "opted_out" };
+      const refusal = await welcomeRefusal(phoneE164);
+      if (refusal) return refusal;
       const claimed = await store.claimWelcomeText(phoneE164, nowIso());
       if (!claimed) return { status: "already_sent" };
 
@@ -1990,8 +2014,10 @@ export function createTicketDesk(ports: DeskPorts) {
       });
     },
 
-    /** Kyle resends the welcome text from the admin. Opted-out numbers get nothing. */
-    async resendWelcomeText(phoneE164: string): Promise<SendTextResult> {
+    /** Kyle resends the welcome text from the admin. Only numbers with recorded SMS consent get it. */
+    async resendWelcomeText(phoneE164: string): Promise<ResendWelcomeTextResult> {
+      const refusal = await welcomeRefusal(phoneE164);
+      if (refusal) return refusal;
       const result = await sendText({ to: phoneE164, body: WELCOME_TEXT });
       if (result.status === "sent") {
         await store
@@ -2025,8 +2051,8 @@ export function createTicketDesk(ports: DeskPorts) {
      * contact (so the next text matches automatically) and every held text
      * from it moves into the client's conversation as a Pending text. No
      * Ticket, triage or Notion task until Kyle converts, and no alert: Kyle
-     * acted himself. A newly saved number gets the welcome text after the
-     * response.
+     * acted himself. A newly saved number with recorded SMS consent gets
+     * the welcome text after the response.
      */
     async assignUnmatchedText(input: AssignUnmatchedTextInput): Promise<AssignUnmatchedTextResult> {
       const unmatched = await store.getUnmatchedText(input.unmatchedTextId);

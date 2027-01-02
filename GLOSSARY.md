@@ -35,8 +35,9 @@ _Avoid_: Testimonial (when the source is Google), quote
 
 **Client setup**:
 Getting a new client able to reach Kyle: their contacts and mobile numbers
-are saved, they get a welcome text from the Business number, and, only if
-they want history and status, a portal invite.
+are saved, each number with recorded **SMS consent** gets a welcome text
+from the Business number, and, only if they want history and status, they
+get a portal invite.
 _Avoid_: Onboarding (that word now means only the retired questionnaire)
 
 **Ticket**:

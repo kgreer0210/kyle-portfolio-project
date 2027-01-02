@@ -18,6 +18,7 @@ import { errorSummary, safeOperationError } from "@/lib/safeError";
 import { createProductionBankDocumentService } from "@/lib/bankDocuments/production";
 import { easternDate } from "@/lib/bankDocuments/rules";
 import { isRowId } from "@/lib/adminRouteInput";
+import { loadSmsConsentStatuses } from "@/lib/smsConsentStore";
 
 interface ClientDetailPageProps {
   params: Promise<{
@@ -144,6 +145,13 @@ export default async function AdminClientDetailPage({
     phoneE164: row.phone_e164,
     textingEnabled: row.texting_enabled !== false,
   }));
+  // Service role, after the admin check. Null: the form says it's unavailable.
+  const consentStatuses = await loadSmsConsentStatuses(
+    contactPhones.map((phone) => phone.phoneE164),
+  ).catch((error: unknown) => {
+    console.error("[sms-consent] load status failed:", errorSummary(error));
+    return null;
+  });
   const hasArchivedOnboarding = (onboardingResponses || []).length > 0;
   const lastActivityAt = activity[0]?.occurredAt;
   const hasActiveMember = organizationMembers.some(
@@ -419,7 +427,8 @@ export default async function AdminClientDetailPage({
                     Texts from these numbers match this client. Each number
                     can belong to only one client. The client can see their
                     own numbers. A newly saved number gets a welcome text
-                    from the Business number.
+                    from the Business number only if it has recorded SMS
+                    consent.
                   </p>
                   <div className="mt-4">
                     <ContactPhonesForm
@@ -428,6 +437,7 @@ export default async function AdminClientDetailPage({
                         organization.primary_contact_name || undefined
                       }
                       initialPhones={contactPhones}
+                      consentStatuses={consentStatuses}
                     />
                   </div>
                 </div>

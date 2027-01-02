@@ -3,6 +3,7 @@
  * production adapter (`production.ts`) and an in-memory fake (`testing.ts`).
  * See GLOSSARY.md ("Client work") for Ticket, Channel and Ticket state.
  */
+import type { SmsConsentStatus } from "@/lib/smsConsentStatus";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type {
   BillingType,
@@ -418,6 +419,12 @@ export interface TicketStore {
    * keyword, or checked web form, withdrew consent. Admin-only data.
    */
   isTextOptedOut(phoneE164: string): Promise<boolean>;
+  /**
+   * The number's SMS consent (`sms_consent_status`): `opted_in` only with a
+   * checked web form or a START-type keyword and no outstanding STOP.
+   * Throws when it can't be read. Admin-only data.
+   */
+  getSmsConsentStatus(phoneE164: string): Promise<SmsConsentStatus>;
   /**
    * Whether the number is saved to a contact with texting turned off in
    * Client setup. Numbers not saved to any contact are not.

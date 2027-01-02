@@ -149,6 +149,10 @@ export interface InMemoryTicketStore extends TicketStore {
   recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
   /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
   readonly smsConsents: TextKeywordConsent[];
+  /** Seed a `web_form` row in `sms_consents`, as an /sms submission would. */
+  seedWebFormConsent(phoneE164: string, consent?: boolean): void;
+  /** Make the SMS consent lookup before a welcome text fail. */
+  failConsentLookup: boolean;
   /** Contact numbers that got their Client setup welcome text, with when. */
   readonly welcomeTexts: Map<string, string>;
   /** Delivery outcomes of replies and Done notices (`ticket_deliveries`), oldest first. */
@@ -195,6 +199,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
   const relayAlerts: RelayAlert[] = [];
   const smsConsents: TextKeywordConsent[] = [];
+  const webFormConsents: Array<{ phoneE164: string; consent: boolean }> = [];
   const welcomeTexts = new Map<string, string>();
   const inboundEmailAlerts = new Set<string>();
   const tickets = new Map<string, DeskTicket>();
@@ -521,6 +526,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     inboundTexts,
     relayAlerts,
     smsConsents,
+    failConsentLookup: false,
     welcomeTexts,
     tickets,
     messages,
@@ -1162,6 +1168,21 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async recordTextKeywordConsent(event) {
       smsConsents.push({ ...event });
+    },
+
+    seedWebFormConsent(phoneE164, consent = true) {
+      webFormConsents.push({ phoneE164, consent });
+    },
+
+    // sms_consent_status (20270102194060_sms_consent_status.sql).
+    async getSmsConsentStatus(phoneE164) {
+      if (store.failConsentLookup) throw new Error("connection to the database lost");
+      if (optedOutNow(phoneE164)) return "opted_out";
+      return [...smsConsents, ...webFormConsents].some(
+        (row) => row.phoneE164 === phoneE164 && row.consent,
+      )
+        ? "opted_in"
+        : "no_consent";
     },
 
     async claimWelcomeText(phoneE164, at) {

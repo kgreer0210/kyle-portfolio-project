@@ -84,6 +84,18 @@ use it for texting.
   then `id`. With no keyword rows the number is not opted out. The ticket
   desk writes the `sms_keyword` rows (insert only, never HELP) and reads
   this function (see "Texting opt-out and the welcome text").
+- A number's consent status is `select public.sms_consent_status('+1...')`
+  (service role RPC, `20270102194060_sms_consent_status.sql`). It is
+  `opted_out` when `sms_is_opted_out` is true. Otherwise it is `opted_in`
+  when the number has any checked `web_form` row or START-type keyword row,
+  and `no_consent` when it has neither. An unchecked form changes nothing.
+  There is no admin attestation: only the `/sms` form and START opt a number
+  in. The desk requires `opted_in` before every welcome text, and the admin
+  client record shows the status per number (`src/lib/smsConsentStore.ts`).
+  The status stays in the admin and the desk. Never put it in a log, a URL,
+  or anything sent to Resend, Notion or Sentry. Apply that migration before
+  deploying the code that reads it; without it no welcome text is sent and
+  the client record says SMS consent is unavailable.
 - Deploy order: apply `supabase/migrations/20261202160000_sms_consents.sql`
   to the target database **before** deploying the `/sms` form. Without the
   table every `/sms` submission returns the generic error and stores

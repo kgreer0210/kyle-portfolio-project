@@ -37,5 +37,17 @@ on by default). The admin form saves the whole list through
 `PUT /api/admin/clients/[organizationId]/phones`; validation errors come back
 per field (`fieldErrors`) so the form marks the right input.
 
+Saving a number doesn't record SMS consent. The welcome text goes only to a
+number with recorded consent (see "Texting opt-out and the welcome text" in
+`docs/domain/texting.md`), and the client creation form says so. The client
+record shows each saved number's status (Opted in, No consent recorded, or
+Opted out) beside its Resend welcome text button. The page reads it on the
+server with the service role, after the admin check
+(`loadSmsConsentStatuses`); if that read fails, the record still opens and
+says SMS consent is unavailable. For a number without consent, the record
+explains that the client can opt in at `/sms` or text START. The button
+stays usable, because the client may have opted in since the page loaded
+and the desk checks again on every send.
+
 Admin routes validate params and bodies with zod before any query
 (`src/lib/adminRouteInput.ts`: row IDs are UUIDs).

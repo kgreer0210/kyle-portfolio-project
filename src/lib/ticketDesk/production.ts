@@ -14,6 +14,7 @@ import { createNotionTasks, getNotionConfig } from "@/lib/notionTasks";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
+import { readSmsConsentStatus } from "@/lib/smsConsentStore";
 import { createTicketDesk, type TicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   ClaimSendState,
@@ -755,6 +756,10 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data === true;
     },
 
+    getSmsConsentStatus(phoneE164) {
+      return readSmsConsentStatus(supabase, phoneE164);
+    },
+
     async claimWelcomeText(phoneE164, at) {
       const { error } = await supabase
         .from("contact_phone_welcome_texts")
@@ -1288,7 +1293,8 @@ export async function welcomeContactNumbers(
   for (const phone of phones) {
     try {
       const result = await desk.welcomeContactNumber(phone);
-      if (result.status !== "sent") {
+      // Consent outcomes stay out of the logs; the client record shows them.
+      if (result.status !== "sent" && result.status !== "no_consent" && result.status !== "opted_out") {
         console.info(`[ticket-desk] welcome text ${result.status} for a saved number`);
       }
     } catch (error) {

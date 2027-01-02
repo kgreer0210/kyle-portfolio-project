@@ -197,8 +197,15 @@ describe("ticket desk: STOP, START and HELP", () => {
 });
 
 describe("ticket desk: Client setup welcome text", () => {
+  // The welcome text needs recorded SMS consent (welcomeTextConsent.test.ts).
+  function setupConsented() {
+    const world = setup();
+    world.store.seedWebFormConsent(janePhone);
+    return world;
+  }
+
   it("welcomes a newly saved number once", async () => {
-    const { desk, sms } = setup();
+    const { desk, sms } = setupConsented();
 
     expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "sent" });
     expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "already_sent" });
@@ -208,7 +215,7 @@ describe("ticket desk: Client setup welcome text", () => {
   });
 
   it("lets Kyle resend the welcome text", async () => {
-    const { desk, sms } = setup();
+    const { desk, sms } = setupConsented();
     await desk.welcomeContactNumber(janePhone);
 
     expect(await desk.resendWelcomeText(janePhone)).toEqual({ status: "sent" });
@@ -220,7 +227,7 @@ describe("ticket desk: Client setup welcome text", () => {
   });
 
   it("never welcomes an opted-out number, even on resend", async () => {
-    const { desk, sms } = setup();
+    const { desk, sms } = setupConsented();
     await desk.receiveClientText(text("STOP"));
 
     expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "opted_out" });
@@ -229,7 +236,7 @@ describe("ticket desk: Client setup welcome text", () => {
   });
 
   it("doesn't count a welcome as sent while texting is off or failing", async () => {
-    const { desk, sms } = setup();
+    const { desk, sms } = setupConsented();
 
     sms.disabled = true;
     expect(await desk.welcomeContactNumber(janePhone)).toEqual({ status: "not_sent" });
@@ -253,6 +260,7 @@ describe("ticket desk: a number saved with texting turned off", () => {
       phoneE164: "+14785550102",
       textingEnabled: false,
     });
+    world.store.seedWebFormConsent("+14785550102");
     return world;
   }
 
