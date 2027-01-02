@@ -31,9 +31,13 @@ retries" below assumes this override. It then calls the desk's
   `inbound_texts` (service-role only), saves the text to the client's
   conversation (`text_conversations`, `text_conversation_messages`), and
   decides where it goes:
-  - `joined`: the client has an Open or Waiting-on-client Ticket, so the
-    text joins the most recently active one as a Ticket message (Waiting
-    reopens to Open).
+  - `joined`: the client has an Open or Waiting-on-client Ticket that isn't
+    a Logged ticket, so the text joins the most recently active one as a
+    Ticket message (Waiting reopens to Open). Logged tickets are skipped
+    because they are silent and Kyle couldn't answer the text there. This
+    narrows ADR-0003's rule that a text joins the client's Open or
+    Waiting-on-client Ticket. `20270102194040_text_intake_skips_logged.sql`
+    makes the change; code deployed before it keeps working either way.
   - `pending`: otherwise it is a Pending text in the client's current
     Pending group (`pending_group_id`: the group of the client's latest
     still-pending text, or a new one), for Kyle to handle in the Inbox
@@ -52,12 +56,16 @@ retries" below assumes this override. It then calls the desk's
   texts (`desk_record_unmatched_text`) are claimed the same way.
   `desk_append_client_text` and `desk_open_text_ticket` stay in the
   database, unused: a text never opens a Ticket on arrival.
-- Kyle's public replies on a Text Ticket (admin Ticket page) go
-  to the number that last texted about it, as an SMS from the Business
-  number, instead of a client email. The number must still be saved to the
+- Kyle's public replies on a Text Ticket, or on a Portal or Email Ticket
+  that a client has texted into (on arrival or through Add to Ticket), go
+  from the admin Ticket page to the number that last texted about it, as an
+  SMS from the Business number, instead of a client email. Once a client
+  has texted into a Ticket, later replies go by text too, even after a
+  portal or email message. The send button names that number. The number must still be saved to the
   Ticket's client with texting on; a former contact, a number now saved to
   another client, an opted-out number, or any send failure gets the client
-  email instead. The Done notice does the same (`doneText`). A failed
+  email instead. The Done notice does the same on a Text Ticket
+  (`doneText`); on a Portal or Email Ticket it is always an email. A failed
   lookup of the number or its owner counts as not sent: the client is
   emailed, never skipped. A texted reply is also saved in the client's
   conversation with its `MessageSid` (`desk_record_ticket_reply_text`), so
@@ -143,7 +151,8 @@ are no live updates. Every action is a route under
   one of that client's Tickets (`desk_attach_pending_texts`). A
   Waiting-on-client or Done Ticket reopens to Open, and a Done one's Notion
   task goes back to To do, as a client message does. No alert or client
-  message.
+  message. Texts may be added to a Logged ticket, which stays silent: its
+  admin page then points Kyle to the client's Inbox conversation to answer.
 - `retry` → `retryText`: Try again on an outbound text Twilio reported
   failed or undelivered sends it as a new outbound text (`retry_of_id`;
   same body, number and Ticket) and leaves the failed one as it was. Each
@@ -223,8 +232,8 @@ Relay alerts only; he replies from the admin. Alerts go out for:
   `[#12 Acme · Jane Doe] can you swap the hero image?` (the Ticket number
   only when it joined one) with an excerpt of about 80 characters and a
   link on the next line to the Ticket or the client's Inbox conversation
-  (`formatClientTextAlert`). A text that joins a Logged ticket still
-  alerts, or nobody would see it.
+  (`formatClientTextAlert`). Every client text alerts, or nobody would
+  see it.
 - A new Portal Ticket and a client's portal or email reply, on any Channel
   except Logged: `[#12 Acme] …` with an excerpt of about 80 characters
   and the admin Ticket link on the last line (`formatRelayAlert`). A new
@@ -407,7 +416,7 @@ fine.
 | --- | --- | --- |
 | Welcome (Client setup) | `WELCOME_TEXT` | the desk |
 | Done notice on a Text Ticket | `doneText(number)` | the desk |
-| Kyle's replies (Inbox quick replies, Text Ticket replies, Try again) | his own words | the desk |
+| Kyle's replies (Inbox quick replies, replies on a Ticket the client texted into, Try again) | his own words | the desk |
 | STOP confirmation | `TEXT_STOP_REPLY` | Twilio Advanced Opt-Out |
 | START confirmation | `TEXT_START_REPLY` | Twilio Advanced Opt-Out |
 | HELP reply | `TEXT_HELP_REPLY` | Twilio Advanced Opt-Out |

@@ -131,17 +131,21 @@ describe("ticket desk: Logged ticket", () => {
     expect(clientFacing(world)).toEqual({ emails: [], texts: [] });
   });
 
-  it("never texts the client Kyle's reply, even after a client text joins it", async () => {
+  it("never texts the client Kyle's reply, even after Kyle adds a client text to it", async () => {
     const world = setup();
     const { ticket } = await world.desk.createLoggedTicket(loggedTicket());
 
-    const joined = await world.desk.receiveClientText({
+    const received = await world.desk.receiveClientText({
       from: janePhone,
       body: "Any update?",
       providerMessageId: "SMlogged1",
       mediaCount: 0,
     });
-    expect(joined).toMatchObject({ status: "joined", ticket: { id: ticket.id } });
+    expect(received).toMatchObject({ status: "pending" });
+    const pendingGroupId = world.store.conversationFor(ticket.organizationId)[0].pendingGroupId!;
+    expect(
+      await world.desk.attachPendingTexts({ organizationId: ticket.organizationId, pendingGroupId, ticketId: ticket.id }),
+    ).toMatchObject({ status: "attached" });
 
     await world.desk.recordKyleReply({
       ticketId: ticket.id,

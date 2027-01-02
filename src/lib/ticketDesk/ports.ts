@@ -180,7 +180,7 @@ export interface ConversationMessage {
 /** `TicketStore.receiveClientTextIntake`'s outcome. */
 export type ClientTextIntakeResult =
   | {
-      /** It joined the client's latest Open or Waiting-on-client Ticket. */
+      /** It joined the client's latest Open or Waiting-on-client Ticket that isn't Logged. */
       status: "joined";
       /** The Ticket as it was before the text (a Waiting Ticket is now Open). */
       ticket: DeskTicket;
@@ -259,8 +259,8 @@ export interface TicketStore {
    * under the number's lock it checks the number is still saved to
    * `organizationId` (else `rerouted`), claims the MessageSid (else
    * `duplicate`), and under the client's intake lock decides where it
-   * goes. If the client has an Open or Waiting-on-client Ticket, it joins
-   * the most recently active one: a public client message, linked to the
+   * goes. If the client has an Open or Waiting-on-client Ticket that isn't
+   * Logged, it joins the most recently active one: a public client message, linked to the
    * claim, with last activity bumped and Waiting reopened to Open. A Done
    * Ticket is never joined. Otherwise it is a Pending text, in the same
    * pending group as the client's other pending texts. Either way it is
@@ -341,7 +341,7 @@ export interface TicketStore {
     at: string;
   }): Promise<void>;
   /**
-   * A Text Ticket reply that couldn't go by text was emailed instead: save
+   * A Ticket reply that couldn't go by text was emailed instead: save
    * it in the client's conversation as an outbound row with status
    * `email_fallback` (no MessageSid), linked to the Ticket message. Once
    * per Ticket message.

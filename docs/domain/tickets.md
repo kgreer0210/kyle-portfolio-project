@@ -114,7 +114,9 @@ which email audiences got the message, never an address or content.
 `deliverToClient` in `desk.ts` is the one delivery path for first tries and
 retries, so every guard is checked each time. Replies go through
 `deliverKyleReply`, and anything delivery needs must come from the saved
-reply so a retry has it too.
+reply so a retry has it too. A reply goes by text on a Text Ticket and on a
+Portal or Email Ticket a client has texted into, with email as the fallback
+(see `docs/domain/texting.md`). Other replies go by email.
 
 A failed recipient lookup throws in `listClientContactEmails` and is
 recorded as a failure, as is a refused email to either audience. The reply
@@ -155,12 +157,18 @@ other Ticket's), and shows in the client's portal history. Kyle logs one from
 the admin quick-add screen, `/admin/tickets/new`, opened directly or through
 the Android share sheet (see Admin workspace).
 
+A client's text to the Business number never joins a Logged ticket on
+arrival. Kyle can still add Pending texts to one with Add to Ticket, and
+texts that joined one before this rule stay there. When a Logged ticket
+holds client texts, the notice above its reply box links to the client's
+Inbox conversation, where Kyle can answer them.
+
 A Ticket is Open, Waiting on client, or Done (`src/lib/ticketStatus.ts`;
 see GLOSSARY.md). Admin may set any of the three. A public client reply on a
 Waiting-on-client or Done Ticket reopens it to Open (`statusAfterReply` in
 `src/lib/ticketDesk/rules.ts`). The only status message a client gets is one Done
 notice when a Ticket moves to Done (a text for Text Tickets, otherwise an
-email). A Done notice that definitely failed is retried by the daily cron
+email, even when the client texted into a Portal or Email Ticket). A Done notice that definitely failed is retried by the daily cron
 (see "Reply delivery and Done notice retries"). Nothing nudges or
 auto-resolves Tickets. The portal's open view is Open plus Waiting on client.
 

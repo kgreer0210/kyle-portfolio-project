@@ -192,7 +192,7 @@ const STAGED_TEXT_DELIVERY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /*
  * Every text a client can get from the Business number. Each names the
  * brand, because carriers check the campaign's sample messages against
- * what is sent. Kyle's own replies on a Text Ticket are sent as he wrote
+ * what is sent. Kyle's own texted replies on a Ticket are sent as he wrote
  * them. A client's text gets no automated reply.
  */
 
@@ -258,9 +258,9 @@ export interface ClientTextInput {
 }
 
 export type ClientTextResult =
-  /** No Open or Waiting-on-client Ticket: a Pending text in the client's conversation. */
+  /** No Open or Waiting-on-client Ticket but Logged ones: a Pending text in the client's conversation. */
   | { status: "pending"; organizationId: string; conversationMessageId: string }
-  /** It joined the client's Open or Waiting-on-client Ticket. */
+  /** It joined the client's Open or Waiting-on-client Ticket (never a Logged one). */
   | { status: "joined"; ticket: DeskTicket; messageId: string }
   | { status: "duplicate" }
   /** A number not saved to any client: an Unmatched text, not a Ticket. */
@@ -780,7 +780,8 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Kyle's reply (or the Done notice) on a Text Ticket goes to the client as
+   * Kyle's reply on a Ticket a client texted into (or a Text Ticket's Done
+   * notice) goes to the client as
    * a text from the Business number, to whoever last texted about it. The
    * send is authorized in one database call (`authorizeClientText`): under
    * the number's lock, the number must still be saved to the Ticket's
@@ -1240,11 +1241,28 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
+   * Whether a delivery goes by text: anything on a Text Ticket, and Kyle's
+   * reply on a Portal or Email Ticket a client has texted into. The Done
+   * notice on those stays an email. `unknown` when the lookup failed.
+   */
+  async function goesByText(ticket: DeskTicket, kind: "reply" | "done"): Promise<boolean | "unknown"> {
+    if (ticket.channel === "text") return true;
+    if (kind !== "reply" || !messagesClient(ticket.channel)) return false;
+    try {
+      return Boolean(await store.findTextNumberForTicket(ticket.id));
+    } catch (error) {
+      logFailure(`text lookup failed for ticket #${ticket.number}; emailing`)(error);
+      return "unknown";
+    }
+  }
+
+  /**
    * The one path a reply or a Done notice takes to the client, first try
-   * and retries alike: a text for Text Tickets, otherwise (or when the text
-   * can't be sent) an email. Every guard is checked here on each run. A
-   * retry after some audience was emailed only emails the rest. An
-   * automatic retry stops when its text may have gone out. Never throws.
+   * and retries alike: a text where `goesByText` says so, otherwise (or
+   * when the text can't be sent) an email. Every guard is checked here on
+   * each run. A retry after some audience was emailed only emails the
+   * rest. An automatic retry stops when its text may have gone out. Never
+   * throws. `byText`: a text was the intended way.
    */
   async function deliverToClient(
     ticket: DeskTicket,
@@ -1252,20 +1270,30 @@ export function createTicketDesk(ports: DeskPorts) {
       | { kind: "reply"; body: string; exclude: string; reply: { messageId: string; authorId: string } }
       | { kind: "done" },
     retry: { emailedAudiences: EmailAudience[]; automatic: boolean } = { emailedAudiences: [], automatic: false },
-  ): Promise<{ outcome: DeliveryOutcome; texted: boolean }> {
+  ): Promise<{ outcome: DeliveryOutcome; texted: boolean; byText: boolean }> {
     if (!messagesClient(ticket.channel)) {
-      return { outcome: { status: "cancelled", failure: null, emailedAudiences: retry.emailedAudiences }, texted: false };
+      return {
+        outcome: { status: "cancelled", failure: null, emailedAudiences: retry.emailedAudiences },
+        texted: false,
+        byText: false,
+      };
     }
+    const route = await goesByText(ticket, content.kind);
+    const byText = route === true;
     let text: ClientTextOutcome = "unavailable";
-    if (ticket.channel === "text" && retry.emailedAudiences.length === 0) {
+    // A failed lookup counts as a failed text, as a failed authorization does.
+    if (route === "unknown" && retry.emailedAudiences.length === 0) text = "failed";
+    if (byText && retry.emailedAudiences.length === 0) {
       text =
         content.kind === "reply"
           ? await textReplyToClient(ticket, content.body, "reply", content.reply)
           : await textReplyToClient(ticket, doneText(ticket.number), "done");
     }
-    if (text === "sent") return { outcome: { status: "sent", failure: null, emailedAudiences: [] }, texted: true };
+    if (text === "sent") {
+      return { outcome: { status: "sent", failure: null, emailedAudiences: [] }, texted: true, byText };
+    }
     if (text === "uncertain" && retry.automatic) {
-      return { outcome: { status: "uncertain", failure: "text", emailedAudiences: [] }, texted: false };
+      return { outcome: { status: "uncertain", failure: "text", emailedAudiences: [] }, texted: false, byText };
     }
 
     const outcome =
@@ -1277,7 +1305,9 @@ export function createTicketDesk(ports: DeskPorts) {
             retry.emailedAudiences,
           )
         : await emailClients({ ...ticket, status: "done" }, { kind: "done" }, undefined, retry.emailedAudiences);
-    if (outcome.status === "sent" || (text !== "failed" && text !== "uncertain")) return { outcome, texted: false };
+    if (outcome.status === "sent" || (text !== "failed" && text !== "uncertain")) {
+      return { outcome, texted: false, byText };
+    }
     return {
       outcome: {
         ...outcome,
@@ -1285,6 +1315,7 @@ export function createTicketDesk(ports: DeskPorts) {
         failure: outcome.failure ?? "text",
       },
       texted: false,
+      byText,
     };
   }
 
@@ -1307,8 +1338,8 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Deliver Kyle's public reply on the Ticket's Channel: a text for Text
-   * Tickets, otherwise an email to the client contacts (never its author).
+   * Deliver Kyle's public reply: a text on a Text Ticket or one a client
+   * texted into, otherwise an email to the client contacts (never its author).
    * `recordKyleReply` and `retryReplyDelivery` both deliver through here,
    * so anything delivery needs must come from the saved reply. Never
    * throws. Null for a Logged ticket, which is silent.
@@ -1323,13 +1354,13 @@ export function createTicketDesk(ports: DeskPorts) {
     // A Logged ticket is silent: no reply text or email reaches the client.
     if (!messagesClient(ticket.channel)) return null;
 
-    const { texted, outcome } = await deliverToClient(
+    const { texted, byText, outcome } = await deliverToClient(
       ticket,
       { kind: "reply", body, exclude: author.email, reply: { messageId, authorId: author.id } },
       { emailedAudiences, automatic: false },
     );
     // Only once every email went out does the conversation show it went by email instead.
-    if (ticket.channel === "text" && !texted && outcome.status === "sent") {
+    if (byText && !texted && outcome.status === "sent") {
       await store
         .recordTicketReplyEmailFallback({
           ticketId: ticket.id,
@@ -1544,9 +1575,8 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * Alert Kyle about a client's text: the client, the contact, an excerpt
    * and a link (the Ticket it joined, or the client's conversation for a
-   * Pending text). Every client text alerts, whatever the Ticket's Channel:
-   * a Business-number text that joins a Logged ticket still alerts, or
-   * nobody would see it. Never throws.
+   * Pending text). Every client text alerts, whatever the Ticket's Channel,
+   * or nobody would see it. Never throws.
    */
   async function alertKyleAboutText(
     contact: TextContact,
@@ -1577,7 +1607,7 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * A saved client's text, written in one transaction
    * (`receiveClientTextIntake`): the claim, the conversation message, and
-   * when it joins an Open or Waiting-on-client Ticket, the Ticket message
+   * when it joins an Open or Waiting-on-client Ticket (never a Logged one), the Ticket message
    * and update. Where it goes is decided there, under the client's intake
    * lock, so two texts close together can't split between a Ticket and
    * pending. A retried webhook finds the claim and writes nothing. No
@@ -1651,7 +1681,7 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * Route a client's (non-keyword) text by its sender: a saved number's
-   * text joins an Open or Waiting Ticket or becomes a Pending text; any
+   * text joins an Open or Waiting non-Logged Ticket or becomes a Pending text; any
    * other becomes an Unmatched text. Each write
    * re-checks the number's owner under its lock, so if an admin saves,
    * removes or moves the number between the lookup and the write, nothing
@@ -1807,7 +1837,7 @@ export function createTicketDesk(ports: DeskPorts) {
      * client's text conversation (the Inbox). It joins the client's most
      * recently active Open or Waiting-on-client Ticket (Waiting goes back to
      * Open); otherwise it is a Pending text. A text never joins or reopens a
-     * Done Ticket, and the client gets no automated reply. Kyle gets an
+     * Done or Logged Ticket, and the client gets no automated reply. Kyle gets an
      * alert either way. A number not saved to any client becomes an
      * Unmatched text and Kyle gets an "[unknown]" alert.
      */

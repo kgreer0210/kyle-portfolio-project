@@ -256,17 +256,27 @@ export const LOGGED_TICKET_NOTICE =
 
 /**
  * Where Kyle's public reply on a Ticket goes, for the reply box's switch
- * and send button. A Text ticket texts the number that last texted about
- * it while it is still saved to the client with texting on (the desk
- * re-checks, and emails instead if it can't text); otherwise the client
- * is emailed. A Logged ticket's reply is saved, never sent.
+ * and send button. Any Ticket but a Logged one texts the number that last
+ * texted about it while it is still saved to the client with texting on
+ * (the desk re-checks, and emails instead if it can't text); otherwise the
+ * client is emailed. A Logged ticket's reply is saved, never sent; when it
+ * holds client texts, `inboxHref` says where to answer them.
  */
 export function ticketReplyDestination(input: {
   channel: TicketChannel;
   textNumber: string | null;
-}): { label: string; sendLabel: string; notice: string | null } {
-  if (input.channel === "logged") return { label: "Reply", sendLabel: "Save reply", notice: LOGGED_TICKET_NOTICE };
-  if (input.channel === "text" && input.textNumber) {
+  /** Logged tickets only: the Inbox conversation holding this Ticket's client texts. */
+  inboxHref?: string | null;
+}): { label: string; sendLabel: string; notice: string | null; inboxHref?: string } {
+  if (input.channel === "logged") {
+    return {
+      label: "Reply",
+      sendLabel: "Save reply",
+      notice: LOGGED_TICKET_NOTICE,
+      ...(input.inboxHref ? { inboxHref: input.inboxHref } : {}),
+    };
+  }
+  if (input.textNumber) {
     return { label: "Text client", sendLabel: textDestinationLabel(input.textNumber), notice: null };
   }
   return { label: "Reply to client", sendLabel: "Email client", notice: null };

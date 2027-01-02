@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
@@ -22,6 +23,8 @@ export interface TicketReplyDestination {
   sendLabel: string;
   /** Shown above the reply box (the Logged-ticket notice). */
   notice: string | null;
+  /** Where to answer the client texts a Logged ticket holds. */
+  inboxHref?: string;
 }
 
 export interface TicketChatProps {
@@ -202,6 +205,15 @@ export default function TicketChat({
         {destination.notice ? (
           <p className="rounded-lg border border-penn-blue px-3 py-2 text-sm leading-6 text-text-secondary">
             {destination.notice}
+            {destination.inboxHref ? (
+              <>
+                {" "}To answer the client&apos;s texts here, use their{" "}
+                <Link href={destination.inboxHref} className="font-semibold text-blue-ncs underline hover:text-white">
+                  Inbox conversation
+                </Link>
+                .
+              </>
+            ) : null}
           </p>
         ) : null}
       </div>

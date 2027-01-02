@@ -221,17 +221,23 @@ export async function loadTicketChat(
   );
 
   if (!admin) return { items, destination: null };
+  const logged = ticket.channel === "logged";
   return {
     items,
     destination: ticketReplyDestination({
       channel: ticket.channel,
-      textNumber: ticket.channel === "text" ? await textReplyNumber(supabase, ticket) : null,
+      textNumber: logged ? null : await textReplyNumber(supabase, ticket),
+      // Only texts in the conversation: without one the Inbox page is a 404.
+      inboxHref:
+        logged && chatTexts.some((text) => text.direction === "in")
+          ? `/admin/inbox/${encodeURIComponent(ticket.organization_id)}`
+          : null,
     }),
   };
 }
 
 /**
- * The number a Text ticket's reply would go to: the number that last
+ * The number a Ticket's reply would go to: the number that last
  * texted about it (as `desk_authorize_client_text` picks it), while still
  * saved to the Ticket's client with texting on and not opted out. The desk
  * checks all of it again when it sends, and emails if it can't text.

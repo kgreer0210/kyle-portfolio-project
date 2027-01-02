@@ -87,13 +87,14 @@ _Avoid_: Notification (too broad), forward
 **Inbox**:
 The admin's list of clients who have texted the Business number, each with
 one text conversation: every text from and to that client, whatever Ticket
-it belongs to. Kyle answers texts there, or on the Ticket a text joined.
+it belongs to. Kyle answers texts there, or on the Ticket a text joined
+(any Ticket but a **Logged ticket**).
 _Avoid_: Messages, SMS log
 
 **Pending text**:
 A client's text to the Business number that joined no Ticket: the client
-had no Open or Waiting-on-client Ticket, or it was an **Unmatched text** Kyle
-assigned to them. It waits in the **Inbox** until Kyle answers it, marks
+had no Open or Waiting-on-client Ticket other than **Logged tickets**, or it
+was an **Unmatched text** Kyle assigned to them. It waits in the **Inbox** until Kyle answers it, marks
 it No reply needed, or uses **Convert** or Add to Ticket.
 _Avoid_: New ticket, unread text
 
@@ -112,6 +113,8 @@ _Avoid_: Promote, escalate, split
 A Ticket Kyle creates himself from a text sent to his personal phone. It is
 silent: the system never messages the client about it, and Kyle keeps the
 conversation on his personal phone. It still appears in the client's history.
+A text to the Business number never joins one on its own; if Kyle adds one,
+he answers it in the **Inbox**.
 _Avoid_: Manual ticket, quick-add (that is the tool, not the thing)
 
 ## Payments

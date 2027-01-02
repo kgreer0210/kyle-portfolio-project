@@ -43,7 +43,7 @@ import type {
   UnmatchedText,
   TextKeywordConsent,
 } from "@/lib/ticketDesk/ports";
-import { statusAfterReply, textDeliveryAdvances } from "@/lib/ticketDesk/rules";
+import { messagesClient, statusAfterReply, textDeliveryAdvances } from "@/lib/ticketDesk/rules";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type { BillingType } from "@/types/crm";
 
@@ -286,12 +286,16 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     notionTasks.set(ticketId, { ...next, revision: changed ? task.revision + 1 : task.revision });
   }
 
-  /** The client's most recently active Open or Waiting-on-client Ticket: a text joins it. */
+  /**
+   * The client's most recently active Open or Waiting-on-client Ticket that
+   * isn't Logged: a text joins it.
+   */
   function activeTicketOf(organizationId: string): DeskTicket | undefined {
     return [...tickets.values()]
       .filter(
         (ticket) =>
           ticket.organizationId === organizationId &&
+          messagesClient(ticket.channel) &&
           (ticket.status === "open" || ticket.status === "waiting_on_client"),
       )
       .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];

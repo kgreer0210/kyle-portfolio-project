@@ -355,14 +355,14 @@ describe("ticket desk: Kyle's alert about a client text", () => {
     expect(excerpt.endsWith("…")).toBe(true);
   });
 
-  it("still alerts for a text that joins an open Logged ticket", async () => {
+  it("alerts with the Inbox link for a text that skips an open Logged ticket", async () => {
     const { desk, sms, store } = setup();
-    const logged = store.seedTicket({ organizationId: "org-1", channel: "logged", status: "open" });
+    store.seedTicket({ organizationId: "org-1", channel: "logged", status: "open" });
 
     await desk.receiveClientText(text("Following up by text"));
 
     expect(sms.sent.map((message) => message.body)).toEqual([
-      `[#${logged.number} Acme · Jane Doe] Following up by text\n${testSiteUrl}/admin/tickets/${logged.id}`,
+      `[Acme · Jane Doe] Following up by text\n${testSiteUrl}/admin/inbox/org-1`,
     ]);
   });
 
