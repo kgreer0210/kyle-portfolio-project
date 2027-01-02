@@ -618,6 +618,11 @@ export interface TicketStore {
    * (nothing went out, so the attempt is cleared and the alert stays owed).
    */
   settleTicketFollowUpAlert(ticketId: string, outcome: "settled" | "failed"): Promise<void>;
+  /**
+   * Whether the Relay alert log holds an alert about the new Ticket itself
+   * (no message) that went out or may have (still pending).
+   */
+  hasNewTicketAlert(ticketId: string): Promise<boolean>;
   /** What a `new_ticket` follow-up triages with when it is resumed. */
   getNewTicketTriageContext(ticket: DeskTicket): Promise<NewTicketTriageContext>;
   /**

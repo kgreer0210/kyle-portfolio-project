@@ -221,7 +221,11 @@ run. An alert counts as gone out only when Twilio or a fallback channel
 took it (see "When a Relay alert can't be texted"), so one that reached
 Kyle on no channel stays owed, even when no channel is configured. The
 Notion task is created regardless. One that may have gone out, including
-an attempt a died request left with no outcome, is never sent again. A provider error
+an attempt a died request left with no outcome, is never sent again. Before
+sending, the desk also checks `relay_alerts`: a sent or pending alert about
+the Ticket itself settles the follow-up's alert without another send. That
+covers a Portal Ticket the earlier code opened and alerted about between
+the migration that added the trigger and the deploy that uses it. A provider error
 whose outcome is unknown (`providerOutcomeUncertain` in `rules.ts`: a
 timeout, a lost connection, or a 408/500/502/504) counts as possibly done,
 never as failed. Converting the same texts again (or assigning such an

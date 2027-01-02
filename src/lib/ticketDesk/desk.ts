@@ -1415,6 +1415,12 @@ export function createTicketDesk(ports: DeskPorts) {
         await store.settleTicketFollowUpAlert(ticket.id, "settled");
         return true;
       }
+      // The code before follow-ups alerted without marking them, for Tickets
+      // opened between that migration and the deploy.
+      if (await store.hasNewTicketAlert(ticket.id)) {
+        await store.settleTicketFollowUpAlert(ticket.id, "settled");
+        return true;
+      }
       // Someone else started it: theirs to settle, so this stays open.
       if (!(await store.startTicketFollowUpAlert(ticket.id))) return false;
       // Only the first alert for a Ticket carries its triage flags.

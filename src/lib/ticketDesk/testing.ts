@@ -905,6 +905,15 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry && entry.kyleAlert !== "settled") entry.kyleAlert = outcome === "settled" ? "settled" : "owed";
     },
 
+    async hasNewTicketAlert(ticketId) {
+      return relayAlerts.some(
+        (alert) =>
+          alert.ticketId === ticketId &&
+          alert.messageId === null &&
+          (alert.providerMessageId !== null || pendingAlerts.has(alert)),
+      );
+    },
+
     async getNewTicketTriageContext(ticket) {
       return {
         billingType: organizations.get(ticket.organizationId)?.billingType ?? null,

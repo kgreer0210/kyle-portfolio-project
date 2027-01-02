@@ -749,6 +749,18 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("settleTicketFollowUpAlert", error);
     },
 
+    async hasNewTicketAlert(ticketId) {
+      const { data, error } = await supabase
+        .from("relay_alerts")
+        .select("id")
+        .eq("ticket_id", ticketId)
+        .is("message_id", null)
+        .or("provider_message_id.not.is.null,pending.is.true")
+        .limit(1);
+      if (error) throw safeOperationError("hasNewTicketAlert", error);
+      return (data ?? []).length > 0;
+    },
+
     async getNewTicketTriageContext(ticket) {
       const [organization, files] = await Promise.all([
         supabase.from("organizations").select("billing_type").eq("id", ticket.organizationId).maybeSingle(),
