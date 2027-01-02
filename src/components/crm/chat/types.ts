@@ -131,6 +131,8 @@ export interface ChatComposerMode {
   placeholder?: string;
   /** Set when this mode can't send now; shown instead of the box. */
   disabledReason?: string | null;
+  /** Shown while files are attached in this mode. */
+  attachmentWarning?: string | null;
 }
 
 /** Twilio's limit for one message body: the quick reply box's maximum. */

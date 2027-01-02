@@ -15,7 +15,7 @@
  */
 import type { ChatAttachment, ChatChannel, ChatDelivery, ChatTimelineItem } from "@/components/crm/chat/types";
 import { chatItemTime, textChatDelivery, textDestinationLabel } from "@/lib/chatTimeline";
-import type { ConversationDeliveryStatus, DeliveryFailure, DeliveryStatus } from "@/lib/ticketDesk/ports";
+import type { ClientEmailRecipients, ConversationDeliveryStatus, DeliveryFailure, DeliveryStatus } from "@/lib/ticketDesk/ports";
 import type { TicketChannel, TicketMessageVisibility } from "@/types/crm";
 
 export type TicketChatAudience = "admin" | "client";
@@ -280,4 +280,30 @@ export function ticketReplyDestination(input: {
     return { label: "Text client", sendLabel: textDestinationLabel(input.textNumber), notice: null };
   }
   return { label: "Reply to client", sendLabel: "Email client", notice: null };
+}
+
+/**
+ * What to tell Kyle when he attaches files to a public reply that its
+ * recipient can't open from the message they get. `texted`: the reply goes
+ * by text, which carries no files and doesn't mention them. An email names
+ * them, but only portal members can open them. `recipients` is null when
+ * the lookup failed. Null when there is nothing to warn about.
+ */
+export function replyAttachmentWarning(input: {
+  texted: boolean;
+  recipients: ClientEmailRecipients | null;
+}): string | null {
+  const portal = (input.recipients?.portalMembers.length ?? 0) > 0;
+  const direct = (input.recipients?.directContacts.length ?? 0) > 0;
+  if (input.texted) {
+    const lead = "Texts don't include or mention attachments.";
+    if (!input.recipients) return `${lead} Only someone with portal access can open them, in the portal.`;
+    if (!portal) return `${lead} This client has no portal access, so they can't open these files.`;
+    return `${lead} The client can open them only in the portal.`;
+  }
+  if (!direct) return null;
+  const lead = "The email only names attachments.";
+  return portal
+    ? `${lead} Some of this client's contacts have no portal access, so they can't open these files.`
+    : `${lead} This client has no portal access, so they can't open these files.`;
 }

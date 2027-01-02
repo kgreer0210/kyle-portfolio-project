@@ -244,6 +244,12 @@ export default function ChatComposer({
         </div>
       ) : null}
 
+      {attachments && !blocked && files.length > 0 && mode.attachmentWarning ? (
+        <p role="status" className="rounded-lg border border-amber-400/50 bg-amber-400/10 px-3 py-2 text-sm leading-6 text-amber-100">
+          {mode.attachmentWarning}
+        </p>
+      ) : null}
+
       {notice ? (
         <p role="status" className="text-sm text-amber-200">
           {notice}

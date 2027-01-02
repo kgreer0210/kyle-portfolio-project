@@ -25,6 +25,8 @@ export interface TicketReplyDestination {
   notice: string | null;
   /** Where to answer the client texts a Logged ticket holds. */
   inboxHref?: string;
+  /** Shown when files attached to a public reply can't be opened by its recipient. */
+  attachmentWarning?: string;
 }
 
 export interface TicketChatProps {
@@ -252,6 +254,7 @@ export default function TicketChat({
                   label: destination.label,
                   sendLabel: destination.sendLabel,
                   placeholder: "Write a reply",
+                  attachmentWarning: destination.attachmentWarning,
                 },
                 {
                   key: "note",

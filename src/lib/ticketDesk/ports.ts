@@ -232,6 +232,11 @@ export interface TicketStore {
   } | null>;
   attachFiles(input: AttachFilesInput): Promise<void>;
   /**
+   * Names of the public files stored with a reply by its own author,
+   * oldest first. Throws when the lookup fails.
+   */
+  listReplyAttachmentNames(input: { ticketId: string; organizationId: string; messageId: string }): Promise<string[]>;
+  /**
    * Apply a patch. With `expectedStatus`, only applies if the Ticket is still
    * in that state (so a race can't apply a change twice); with
    * `expectedRevision`, only if the Ticket hasn't changed at all since it
@@ -939,6 +944,8 @@ export type DeskEmail =
       ticket: DeskTicket;
       authorEmail: string;
       body: string;
+      /** Names of the files stored with the reply; unset when it has none. */
+      attachmentNames?: string[];
     }
   | { kind: "done"; to: string[]; audience: EmailAudience; ticket: DeskTicket };
 

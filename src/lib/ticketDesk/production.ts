@@ -208,6 +208,31 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       await uploadTicketAttachments(input);
     },
 
+    async listReplyAttachmentNames(input) {
+      const { data, error } = await supabase
+        .from("ticket_attachments")
+        .select("file_name, uploaded_by")
+        .eq("ticket_id", input.ticketId)
+        .eq("organization_id", input.organizationId)
+        .eq("message_id", input.messageId)
+        .eq("visibility", "public")
+        .order("created_at", { ascending: true });
+      if (error) throw safeOperationError("listReplyAttachmentNames", error);
+      const rows = (data ?? []) as Array<{ file_name: string; uploaded_by: string }>;
+      if (rows.length === 0) return [];
+      // The member insert policy lets a member file a row under any
+      // message, so only the reply author's own files count.
+      const message = await supabase
+        .from("ticket_messages")
+        .select("author_id")
+        .eq("id", input.messageId)
+        .eq("ticket_id", input.ticketId)
+        .maybeSingle();
+      if (message.error) throw safeOperationError("listReplyAttachmentNames", message.error);
+      const authorId = (message.data as { author_id: string | null } | null)?.author_id;
+      return rows.filter((row) => row.uploaded_by === authorId).map((row) => row.file_name);
+    },
+
     async updateTicket(ticketId, patch, options) {
       let query = supabase.from("tickets").update(toTicketRow(patch)).eq("id", ticketId);
       if (options?.expectedStatus) {
@@ -1188,6 +1213,7 @@ export const resendMailer: Mailer = {
         ticketId: ticket.id,
         title: ticket.title,
         body: email.body,
+        attachmentNames: email.attachmentNames,
       });
       return;
     }

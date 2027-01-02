@@ -76,7 +76,9 @@ retries" below assumes this override. It then calls the desk's
   reply shows as not delivered in the admin Ticket chat. Try again runs the
   same checks and delivery again, or only emails the remaining audience
   when one already got it (see "Reply delivery and Done notice retries" in
-  `docs/domain/tickets.md`).
+  `docs/domain/tickets.md`). A texted reply carries only Kyle's words, with
+  no files and no mention of them, so the reply box warns him when he
+  attaches files. The fallback email names them.
 - Client emails (replies, Done notices, and these fallbacks) go to the
   organization's portal members plus its primary contact email from Client
   setup, deduplicated ignoring case (`listClientEmails`), so a client
@@ -89,7 +91,10 @@ retries" below assumes this override. It then calls the desk's
   contact who isn't a member, or a disabled member) get no reply address,
   no portal link and no "reply to this email", only "text me at
   (478) 777-5799 or email me at kylegreer@kygrsolutions.com"
-  (`src/lib/crm-notifications.ts`). A refused reply to a Ticket's signed
+  (`src/lib/crm-notifications.ts`). A `direct` contact's reply email holds
+  the whole reply and names any attached files without linking to them
+  (see "Reply delivery and Done notice retries" in
+  `docs/domain/tickets.md`). A refused reply to a Ticket's signed
   reply address sends Kyle one Relay alert and never emails the sender.
 
 ## Inbox (ADR-0003)

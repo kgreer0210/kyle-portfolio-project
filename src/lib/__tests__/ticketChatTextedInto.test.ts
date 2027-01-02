@@ -88,7 +88,7 @@ describe.each(["portal", "email"] as const)("reply destination on a %s Ticket", 
   it("names the number that last texted into it", async () => {
     const expected = { label: "Text client", sendLabel: "Text (478) …-1234", notice: null };
     expect(ticketReplyDestination({ channel, textNumber: "+14785551234" })).toEqual(expected);
-    expect((await load(channel)).destination).toEqual(expected);
+    expect((await load(channel)).destination).toEqual({ ...expected, attachmentWarning: expect.any(String) });
   });
 
   it("emails when nobody texted into it or the number can't be texted", async () => {

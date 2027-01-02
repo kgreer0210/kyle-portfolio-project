@@ -644,11 +644,15 @@ export function createTicketDesk(ports: DeskPorts) {
    * Audiences in `alreadyEmailed` are skipped and stay in the outcome.
    * Failures are logged and returned, never thrown: a failed lookup or any
    * failed audience leaves the outcome failed (uncertain when an email may
-   * have gone out).
+   * have gone out). A reply's email names the files stored with its
+   * message, read here so a retry names the same ones. When they can't be
+   * read, a retryable reply fails; a copy nobody retries goes without them.
    */
   async function emailClients(
     ticket: DeskTicket,
-    email: { kind: "reply"; authorEmail: string; body: string } | { kind: "done" },
+    email:
+      | { kind: "reply"; authorEmail: string; body: string; messageId: string; retryable: boolean }
+      | { kind: "done" },
     exclude?: string,
     alreadyEmailed: EmailAudience[] = [],
   ): Promise<DeliveryOutcome> {
@@ -667,6 +671,19 @@ export function createTicketDesk(ports: DeskPorts) {
       ["portal", keep(recipients.portalMembers)],
       ["direct", keep(recipients.directContacts)],
     ];
+    let attachmentNames: string[] = [];
+    if (email.kind === "reply" && audiences.some(([audience, to]) => to.length > 0 && !emailedAudiences.includes(audience))) {
+      try {
+        attachmentNames = await store.listReplyAttachmentNames({
+          ticketId: ticket.id,
+          organizationId: ticket.organizationId,
+          messageId: email.messageId,
+        });
+      } catch (error) {
+        logFailure("reply attachments lookup failed")(error);
+        if (email.retryable) return { status: "failed", failure: "email", emailedAudiences };
+      }
+    }
     let failed = false;
     let uncertain = false;
     for (const [audience, to] of audiences) {
@@ -674,7 +691,15 @@ export function createTicketDesk(ports: DeskPorts) {
       try {
         await mailer.send(
           email.kind === "reply"
-            ? { ...email, to, audience, ticket }
+            ? {
+                kind: "reply",
+                authorEmail: email.authorEmail,
+                body: email.body,
+                ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+                to,
+                audience,
+                ticket,
+              }
             : { kind: "done", to, audience, ticket },
         );
         emailedAudiences.push(audience);
@@ -1300,7 +1325,13 @@ export function createTicketDesk(ports: DeskPorts) {
       content.kind === "reply"
         ? await emailClients(
             ticket,
-            { kind: "reply", authorEmail: content.exclude, body: content.body },
+            {
+              kind: "reply",
+              authorEmail: content.exclude,
+              body: content.body,
+              messageId: content.reply.messageId,
+              retryable: true,
+            },
             content.exclude,
             retry.emailedAudiences,
           )
@@ -1376,9 +1407,18 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /** Email a public message to the client contacts, never its author. */
-  async function emailClientContacts(ticket: DeskTicket, author: DeskAuthor, body: string): Promise<void> {
+  async function emailClientContacts(
+    ticket: DeskTicket,
+    author: DeskAuthor,
+    body: string,
+    messageId: string,
+  ): Promise<void> {
     if (!messagesClient(ticket.channel)) return;
-    await emailClients(ticket, { kind: "reply", authorEmail: author.email, body }, author.email);
+    await emailClients(
+      ticket,
+      { kind: "reply", authorEmail: author.email, body, messageId, retryable: false },
+      author.email,
+    );
   }
 
   /**
@@ -1550,7 +1590,7 @@ export function createTicketDesk(ports: DeskPorts) {
       if (reopensTicket) {
         await Promise.all([
           relayToKyle(ticket, input.body, message.id),
-          emailClientContacts(ticket, input.author, input.body),
+          emailClientContacts(ticket, input.author, input.body, message.id),
         ]);
       } else {
         const outcome = await deliverKyleReply(ticket, input.author, input.body, message.id);

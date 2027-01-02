@@ -118,6 +118,28 @@ reply so a retry has it too. A reply goes by text on a Text Ticket and on a
 Portal or Email Ticket a client has texted into, with email as the fallback
 (see `docs/domain/texting.md`). Other replies go by email.
 
+A reply email to a `direct` contact (no portal access) carries the whole
+reply, since they have nowhere else to read it; portal members get the
+first 500 characters and the portal link. The HTML version escapes the
+text and keeps its line breaks. Neither emails nor texts carry a reply's
+files. The email names the public files the reply's author stored with it
+(`listReplyAttachmentNames`) and never links to them: portal members are
+pointed to the portal, and direct contacts are asked to contact Kyle for
+them. The names are read from the saved reply on every try, so a retry
+names the same files and a failed upload mentions only what was stored.
+If they can't be read, Kyle's reply is recorded as a failed email and can
+be tried again; the copy of a client's own reply, which has no retry, goes
+out without them. A texted reply is only Kyle's words.
+
+When Kyle attaches files to a public reply in the admin Ticket chat, the
+reply box warns him if the recipient can't open them from that message:
+always for a texted reply, and for an emailed one when any recipient is a
+direct contact. `loadTicketChat` works this out on the server from the
+same destination the send button names and from `listClientContactEmails`,
+and passes only the warning to the page. If that lookup fails, the page
+still loads, with a general warning for a texted reply and none for an
+emailed one.
+
 A failed recipient lookup throws in `listClientContactEmails` and is
 recorded as a failure, as is a refused email to either audience. The reply
 stays saved and the route still answers `201`. A client with nobody to

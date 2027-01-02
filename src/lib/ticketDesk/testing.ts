@@ -155,6 +155,8 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly deliveries: FakeDelivery[];
   /** Make the client email recipient lookup fail, as a lost database connection would. */
   failClientEmailLookup: boolean;
+  /** Make the lookup of a reply's stored attachments fail. */
+  failAttachmentLookup: boolean;
   /** Make recording a delivery outcome fail. */
   failDeliveryRecord: boolean;
   readonly tickets: Map<string, DeskTicket>;
@@ -510,6 +512,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     failNextFollowUpClaim: false,
     deliveries,
     failClientEmailLookup: false,
+    failAttachmentLookup: false,
     failDeliveryRecord: false,
     outboundTexts,
     followUps,
@@ -661,6 +664,21 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async attachFiles({ files, ...rest }) {
       attachments.push({ ...rest, fileNames: files.map((file) => file.name) });
+    },
+
+    async listReplyAttachmentNames({ ticketId, organizationId, messageId }) {
+      if (store.failAttachmentLookup) throw new Error("connection to the database lost");
+      const authorId = messages.find((message) => message.id === messageId)?.authorId;
+      return attachments
+        .filter(
+          (row) =>
+            row.ticketId === ticketId &&
+            row.organizationId === organizationId &&
+            row.messageId === messageId &&
+            row.visibility === "public" &&
+            row.uploadedBy === authorId,
+        )
+        .flatMap((row) => row.fileNames);
     },
 
     async updateTicket(ticketId, patch: TicketPatch, options) {

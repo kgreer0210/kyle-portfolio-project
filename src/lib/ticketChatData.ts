@@ -16,11 +16,13 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ChatTimelineItem } from "@/components/crm/chat/types";
 import { formatFileSize } from "@/lib/crm";
+import { listClientContactEmails } from "@/lib/crm-notifications";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createSignedAttachmentUrls } from "@/lib/ticket-attachments";
 import { errorSummary, safeOperationError } from "@/lib/safeError";
 import { resolveTicketAuthors, textMessageAuthorName } from "@/lib/ticket-authors";
 import {
+  replyAttachmentWarning,
   ticketChatTimeline,
   ticketReplyDestination,
   type TicketChatAudience,
@@ -44,7 +46,7 @@ export interface TicketChatTicket {
 export interface TicketChat {
   items: ChatTimelineItem[];
   /** Admin only: where a public reply goes. Null for the client. */
-  destination: ReturnType<typeof ticketReplyDestination> | null;
+  destination: (ReturnType<typeof ticketReplyDestination> & { attachmentWarning?: string }) | null;
 }
 
 type Profile = { full_name?: string | null; email?: string | null; role?: string | null } | null;
@@ -222,17 +224,31 @@ export async function loadTicketChat(
 
   if (!admin) return { items, destination: null };
   const logged = ticket.channel === "logged";
+  // Only a hint for the reply box: a failed lookup never fails the page.
+  const [textNumber, recipients] = logged
+    ? [null, null]
+    : await Promise.all([
+        textReplyNumber(supabase, ticket),
+        listClientContactEmails(ticket.organization_id).catch((error: unknown) => {
+          console.error("Ticket chat recipients error:", errorSummary(error));
+          return null;
+        }),
+      ]);
+  const attachmentWarning = logged ? null : replyAttachmentWarning({ texted: Boolean(textNumber), recipients });
   return {
     items,
-    destination: ticketReplyDestination({
-      channel: ticket.channel,
-      textNumber: logged ? null : await textReplyNumber(supabase, ticket),
-      // Only texts in the conversation: without one the Inbox page is a 404.
-      inboxHref:
-        logged && chatTexts.some((text) => text.direction === "in")
-          ? `/admin/inbox/${encodeURIComponent(ticket.organization_id)}`
-          : null,
-    }),
+    destination: {
+      ...ticketReplyDestination({
+        channel: ticket.channel,
+        textNumber,
+        // Only texts in the conversation: without one the Inbox page is a 404.
+        inboxHref:
+          logged && chatTexts.some((text) => text.direction === "in")
+            ? `/admin/inbox/${encodeURIComponent(ticket.organization_id)}`
+            : null,
+      }),
+      ...(attachmentWarning ? { attachmentWarning } : {}),
+    },
   };
 }
 
