@@ -4,7 +4,11 @@ import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
 import { requireApiClientUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
-import { readTriageGuidelines } from "@/lib/ticketTriage";
+import {
+  readTicketAssistChecklist,
+  ticketAssistRateLimit,
+  ticketAssistRateLimitMessage,
+} from "@/lib/ticketAssist";
 
 export const runtime = "nodejs";
 // Up to 5 minutes per request to allow longer streaming completions on
@@ -38,7 +42,7 @@ function buildAssistSystemPrompt(draft: {
     "You help clients of Kyle Greer's portal write a complete support ticket before they submit it. You do NOT fix anything yourself and you do NOT speak for Kyle — you only help the client describe their problem or request clearly.",
     "",
     "Rules:",
-    "- Ask at most 3 clarifying questions, ONE at a time. Use the missing-info checklists in the guidelines below to decide what to ask. If the client's description already covers the essentials, skip straight to the summary.",
+    "- Ask at most 3 clarifying questions, ONE at a time. Use the checklist below to decide what to ask. If the client's description already covers the essentials, skip straight to the summary.",
     "- Never promise fixes, timelines, or outcomes. Never estimate or discuss price. Kyle reviews every ticket personally.",
     "- Never ask for passwords, credentials, or payment details.",
     "- Write in plain prose. No markdown — no asterisks, no bullet lists, no headers. The chat UI renders raw text.",
@@ -59,14 +63,15 @@ function buildAssistSystemPrompt(draft: {
     `Description: ${draft.description || "(empty)"}`,
     "",
     "----",
-    "# Triage Guidelines (context for what a complete ticket needs)",
-    readTriageGuidelines(),
+    "# Checklist (what a complete ticket needs)",
+    readTicketAssistChecklist(),
   ].join("\n");
 }
 
 export async function POST(req: NextRequest) {
+  let userId: string;
   try {
-    await requireApiClientUser();
+    userId = (await requireApiClientUser()).user.id;
   } catch (error) {
     return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
   }
@@ -101,6 +106,13 @@ export async function POST(req: NextRequest) {
   const lastMessage = trimmedMessages[trimmedMessages.length - 1];
   if (!lastMessage || lastMessage.role !== "user") {
     return jsonError("messages must end with a non-empty user message");
+  }
+
+  const wait = await ticketAssistRateLimit(userId);
+  if (wait !== null) {
+    const response = jsonError(ticketAssistRateLimitMessage(wait), 429);
+    response.headers.set("Retry-After", String(wait));
+    return response;
   }
 
   const systemPrompt = buildAssistSystemPrompt({

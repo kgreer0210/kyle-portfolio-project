@@ -4,6 +4,7 @@ import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { newTicketAttachmentsFailedMessage } from "@/lib/crm";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import { errorSummary } from "@/lib/safeError";
+import { withStagedAttachments } from "@/lib/ticketUploadProduction";
 
 // Triage (an LLM call) runs after the response; the default serverless
 // timeout is too tight once that's added.
@@ -40,6 +41,14 @@ export async function POST(request: NextRequest) {
 
 
     const organizationId = context.membership.organization_id;
+    const attachments = await withStagedAttachments(
+      formData,
+      { userId: context.user.id, organizationId, ticketId: null },
+      files,
+    );
+    if (attachments.status === "invalid") {
+      return jsonError(attachments.error);
+    }
     const desk = createProductionTicketDesk();
 
     let created;
@@ -53,7 +62,7 @@ export async function POST(request: NextRequest) {
         author: { id: context.user.id, email: context.profile.email },
         title,
         description,
-        files,
+        files: attachments.files,
       });
     } catch (ticketError) {
       console.error("Ticket creation error:", errorSummary(ticketError));

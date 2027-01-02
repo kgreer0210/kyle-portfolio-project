@@ -111,6 +111,16 @@ function renderChat(items = ticketChatTimeline(source, { audience: "client", now
   return render(<ClientTicketChat ticketId={TICKET} heading={<h1>Footer link</h1>} items={items} />);
 }
 
+function slots(count = 1) {
+  return new Response(JSON.stringify({
+    uploads: Array.from({ length: count }, (_, i) => ({
+      uploadUrl: `https://storage.test/upload/${i}?token=t`,
+      contentType: "image/png",
+      claim: `claim-${i}`,
+    })),
+  }));
+}
+
 describe("ClientTicketChat", () => {
   it("never shows notes, triage, delivery status or conversation-only texts", () => {
     const { container } = renderChat();
@@ -164,7 +174,10 @@ describe("ClientTicketChat", () => {
   });
 
   it("posts the reply and files to the Ticket's reply route, never with a visibility, then refreshes", async () => {
-    fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 201 }));
+    fetchMock
+      .mockResolvedValueOnce(slots())
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 201 }));
     renderChat();
     const file = new File(["png"], "screen.png", { type: "image/png" });
     fireEvent.change(screen.getByLabelText("Attach files"), { target: { files: [file] } });
@@ -172,13 +185,49 @@ describe("ClientTicketChat", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send to Kyle" }));
 
     await waitFor(() => expect(router.refresh).toHaveBeenCalled());
-    const [url, init] = fetchMock.mock.calls[0];
+    const [issueUrl, issueInit] = fetchMock.mock.calls[0];
+    expect(issueUrl).toBe("/api/crm/tickets/uploads");
+    expect(JSON.parse(issueInit.body)).toEqual({
+      ticketId: TICKET,
+      files: [{ name: "screen.png", size: 3, type: "image/png" }],
+    });
+    const [uploadUrl, uploadInit] = fetchMock.mock.calls[1];
+    expect(uploadUrl).toBe("https://storage.test/upload/0?token=t");
+    expect(uploadInit.method).toBe("PUT");
+    expect(uploadInit.body.byteLength).toBe(file.size);
+    const [url, init] = fetchMock.mock.calls[2];
     expect(url).toBe(`/api/crm/tickets/${TICKET}/messages`);
     const form = init.body as FormData;
     expect(form.get("body")).toBe("still broken on mobile");
     expect(form.has("visibility")).toBe(false);
-    expect((form.getAll("attachments") as File[]).map((entry) => entry.name)).toEqual(["screen.png"]);
+    expect(form.has("attachments")).toBe(false);
+    expect(form.getAll("stagedAttachments")).toEqual(["claim-0"]);
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it.each([
+    ["storage refuses the file", () => fetchMock.mockResolvedValueOnce(slots()).mockResolvedValueOnce(new Response("", { status: 400 })), /screen\.png/],
+    ["the connection drops", () => fetchMock.mockRejectedValueOnce(new TypeError("Load failed")), /connection/],
+    ["uploads are rate limited", () => fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: "Too many uploads." }), { status: 429 })), /Too many uploads/],
+  ])("keeps the draft and files and posts nothing when %s", async (_label, arrange, message) => {
+    arrange();
+    renderChat();
+    const file = new File(["png"], "screen.png", { type: "image/png" });
+    fireEvent.change(screen.getByLabelText("Attach files"), { target: { files: [file] } });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to Kyle" }));
+
+    expect((await screen.findByRole("alert")).textContent).toMatch(message);
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("hello");
+    expect(screen.getByText("screen.png")).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/messages"))).toBe(false);
+
+    fetchMock
+      .mockResolvedValueOnce(slots())
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 201 }));
+    fireEvent.click(screen.getByRole("button", { name: "Send to Kyle" }));
+    await waitFor(() => expect(router.refresh).toHaveBeenCalled());
   });
 
   it("keeps the draft and shows the error when the reply fails", async () => {

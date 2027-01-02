@@ -101,8 +101,8 @@ export interface TicketTriageInput {
 }
 
 // Read fresh per request, matching chatKnowledge.ts — edits to the markdown
-// take effect on the next ticket without a restart. Also used by the
-// pre-submit assist endpoint so both flows share one source of truth.
+// take effect on the next ticket without a restart. Internal only: the
+// client-facing assist endpoint reads its own checklist (ticketAssist.ts).
 export function readTriageGuidelines(): string {
   try {
     return fs.readFileSync(

@@ -10,6 +10,8 @@
 import { dedupeEmails } from "@/lib/emailAddresses";
 import { SafeOperationError } from "@/lib/safeError";
 import { createTicketDesk } from "@/lib/ticketDesk/desk";
+import { isStagedTicketFile, stagedFileBelongs } from "@/lib/ticketUploads";
+import { createTicketUploads, stagingFolder, type TicketUploadStorage } from "@/lib/ticketUploadService";
 import type {
   AttachFilesInput,
   Clock,
@@ -143,6 +145,7 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly tickets: Map<string, DeskTicket>;
   readonly messages: DeskMessage[];
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
+  readonly uploadStorage: InMemoryUploadStorage;
   /** Each Ticket's Notion task, by Ticket ID. */
   readonly notionTasks: Map<string, TicketNotionTask>;
   /** Each Ticket's Notion task create claim (`ticket_notion_task_creates`), by Ticket ID. */
@@ -169,6 +172,55 @@ export interface InMemoryTicketStore extends TicketStore {
   messagesFor(ticketId: string): DeskMessage[];
 }
 
+export interface InMemoryUploadStorage extends TicketUploadStorage {
+  /** Staged files by path, with their size. */
+  readonly objects: Map<string, number>;
+  readonly used: Set<string>;
+  /** The browser's PUT to a signed upload URL; no upsert. */
+  browserUpload(uploadUrl: string, size: number): void;
+}
+
+export function createInMemoryUploadStorage(): InMemoryUploadStorage {
+  const objects = new Map<string, number>();
+  const used = new Set<string>();
+  const base = "https://storage.test/";
+  return {
+    objects,
+    used,
+    browserUpload(uploadUrl, size) {
+      const path = uploadUrl.slice(base.length);
+      if (!uploadUrl.startsWith(base) || objects.has(path)) throw new Error("upload refused");
+      objects.set(path, size);
+    },
+    async createUploadUrl(path) {
+      return `${base}${path}`;
+    },
+    async move(from, to) {
+      const size = objects.get(from);
+      if (size === undefined) return false;
+      objects.delete(from);
+      objects.set(to, size);
+      return true;
+    },
+    async sizeOf(path) {
+      return objects.get(path) ?? null;
+    },
+    async usedUploadIds(uploadIds) {
+      return uploadIds.filter((id) => used.has(id));
+    },
+    async listOldest(limit) {
+      return [...objects.keys()]
+        .filter((path) => path.startsWith(`${stagingFolder}/`))
+        .sort()
+        .slice(0, limit)
+        .map((path) => path.slice(stagingFolder.length + 1));
+    },
+    async remove(paths) {
+      for (const path of paths) objects.delete(path);
+    },
+  };
+}
+
 export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
   const contactPhones: FakeContactPhone[] = [];
@@ -179,6 +231,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const tickets = new Map<string, DeskTicket>();
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
+  const uploadStorage = createInMemoryUploadStorage();
   const notionTasks = new Map<string, TicketNotionTask>();
   const notionTaskCreates: InMemoryTicketStore["notionTaskCreates"] = new Map();
   // Relay alerts by ID, and the ones still pending (sent or being sent, outcome unrecorded).
@@ -496,6 +549,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     tickets,
     messages,
     attachments,
+    uploadStorage,
     notionTasks,
     notionTaskCreates,
     unmatchedTexts,
@@ -634,6 +688,14 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async attachFiles({ files, ...rest }) {
+      for (const file of files) {
+        if (!isStagedTicketFile(file)) continue;
+        const { uploadId, path } = file.staged;
+        if (!stagedFileBelongs(file, rest) || !uploadStorage.objects.delete(path) || uploadStorage.used.has(uploadId)) {
+          throw new SafeOperationError("move staged attachment");
+        }
+        uploadStorage.used.add(uploadId);
+      }
       attachments.push({ ...rest, fileNames: files.map((file) => file.name) });
     },
 
@@ -1599,5 +1661,10 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
       ...config,
     },
   };
-  return { ...ports, desk: createTicketDesk(ports) };
+  const uploads = createTicketUploads({
+    storage: ports.store.uploadStorage,
+    secret: "test-upload-secret",
+    now: () => ports.clock.now(),
+  });
+  return { ...ports, uploads, desk: createTicketDesk(ports) };
 }

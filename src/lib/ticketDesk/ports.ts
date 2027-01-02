@@ -4,6 +4,7 @@
  * See GLOSSARY.md ("Client work") for Ticket, Channel and Ticket state.
  */
 import type { TicketTriage } from "@/lib/ticketTriage";
+import type { TicketAttachmentFile } from "@/lib/ticketUploads";
 import type {
   BillingType,
   TicketCategory,
@@ -100,7 +101,7 @@ export interface AttachFilesInput {
   organizationId: string;
   uploadedBy: string;
   visibility: TicketMessageVisibility;
-  files: File[];
+  files: TicketAttachmentFile[];
   messageId?: string;
 }
 

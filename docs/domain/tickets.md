@@ -45,12 +45,51 @@ task, and `POST /api/crm/tickets` answers `201` with the `ticketId` and an
 opens the Ticket with `?attachments=failed`, which shows that message, so
 the client never resubmits and duplicates the Ticket.
 
+Vercel caps request bodies at 4.5 MB, so the new Ticket form and both reply
+boxes upload attachments straight to storage
+(`src/lib/browserTicketUpload.ts`). `POST /api/crm/tickets/uploads` applies
+the same access rules as the submit routes and gives each signed-in user 10
+uploads a minute and 60 an hour. For each file it returns a single-use signed
+upload URL (no upsert) for `staging/<issued at>-<upload id>` in the
+`ticket-attachments` bucket, plus an HMAC-signed claim that binds the file to
+that user, organization and Ticket (or to a new Ticket) for one hour
+(`src/lib/ticketUploadService.ts`). The form submits only the claims. Before
+anything is saved, the route checks each claim and the file count, takes
+each file by moving it to a fresh name in staging, and checks that its
+stored size is within the limit. A claim therefore works once: when two
+submits race on one claim, the second gets a `400` and saves nothing. The
+desk then moves the
+file into the usual layout through `uploadTicketAttachments`, with the
+message's visibility. The upload ID becomes the `ticket_attachments` row ID,
+so an upload is attached at most once. If an upload fails, nothing is
+submitted and the draft stays; a retry uploads the files again. Any file type
+is accepted, including HEIC and files with no type. The declared type is only
+recorded, and downloads are always served as attachments. Files left in
+staging for over three hours are removed after the next upload starts. The
+routes still accept files sent in the form itself, for older open tabs.
+Never log a signed URL or a claim.
+
+Only the service role writes `tickets`, `ticket_messages`,
+`ticket_attachments` and the files in the `ticket-attachments` bucket. The
+signed-in connection, an admin's included, can only read them: it has no
+write grants or write policies, so a client can't write around the desk
+through the Supabase API (`supabase/tests/ticket_privacy.test.sql`).
+
+A client can read a file in that bucket only when a public
+`ticket_attachments` row names its path and that row, its Ticket and its
+message (which must be public too) all belong together in the client's
+organization. The path must be
+`<organization_id>/<ticket_id>/<message_id or "root">/<file name>`, the
+only layout the app has used, so any new upload path has to keep it.
+Admins can read every file. `createSignedAttachmentUrls` signs with the
+service role, so it checks the same layout against the Ticket being shown
+and gives no link for any other path.
+
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
-`text`, or `logged`). Only the desk picks it: an insert by a client
-connection (`anon` or `authenticated`, e.g. through the member insert
-policies) is forced to `portal` by a BEFORE INSERT trigger
-(`force_client_channel`), so a client can't pick `logged` and silence
-every message to them; service-role writes keep what they set. Tickets
+`text`, or `logged`). Only the desk picks it: should a client connection
+(`anon` or `authenticated`) ever insert again, a BEFORE INSERT trigger
+(`force_client_channel`) forces `portal`, so a client can't pick `logged`
+and silence every message to them; service-role writes keep what they set. Tickets
 also have a human-facing `number`, which only the database assigns and
 which never changes: a BEFORE INSERT trigger (`assign_ticket_number`,
 security definer, `tickets_number_seq`) overwrites any supplied value on
@@ -59,7 +98,7 @@ any change. No role but the owner has any privilege on the sequence (not
 even `service_role`), and nobody has UPDATE on `tickets.number`: table
 UPDATE is replaced by column-level UPDATE on every other column, so a
 column added to `tickets` later needs its own
-`grant update (col) ... to authenticated, service_role`. Never insert or
+`grant update (col) ... to service_role`. Never insert or
 set `number` from code.
 `tickets.created_by` is null for Tickets with no client author (Text and
 Logged).
@@ -88,7 +127,19 @@ New client tickets are triaged after creation (the desk's `followUp`, run with
 Next's `after()`). AI may add an internal-only analysis note, raise priority,
 infer category, and add flags to Kyle's first Relay alert. A triage failure must not block
 ticket creation. Never return internal notes to a client. The editable rubric
-is `src/data/knowledge/ticket-triage.md`.
+is `src/data/knowledge/ticket-triage.md`, and only internal triage reads it.
+
+Before submitting a Portal Ticket, a client can use the ticket assistant
+(`POST /api/crm/tickets/assist`, `src/lib/ticketAssist.ts`). A client can coax
+the model into repeating its prompt, so the prompt holds only the client-safe
+checklist in `src/data/knowledge/ticket-assist.md`. Never give it the triage
+rubric, and keep priority, scope and billing rules out of the checklist.
+Each signed-in user gets 10 assistant messages a minute and 60 an hour,
+checked before the model is called through the shared limiter
+(`src/lib/sharedRateLimiter.ts`, keyed with an HMAC of the user ID under
+`RATE_LIMIT_SECRET`). Over the limit the route answers `429` with an `error`
+and `Retry-After`, and the panel keeps the unsent text for a retry. This limit
+does not apply to the plain Ticket form.
 
 ### Notion sync
 

@@ -11,12 +11,14 @@ import {
   maxTicketAttachmentsPerSubmission,
   validateAttachmentSelection,
 } from "@/lib/crm";
+import { attachTicketUploads } from "@/lib/browserTicketUpload";
 
 const MAX_DESCRIPTION_LENGTH = 5000;
 
 export default function NewTicketForm() {
   const router = useRouter();
   const formRef = useRef<HTMLFormElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [error, setError] = useState("");
@@ -40,11 +42,10 @@ export default function NewTicketForm() {
     setError("");
 
     const formData = new FormData(event.currentTarget);
-    const selectedFiles = formData
-      .getAll("attachments")
-      .filter(
-        (entry): entry is File => entry instanceof File && entry.size > 0,
-      );
+    formData.delete("attachments");
+    const selectedFiles = Array.from(fileInputRef.current?.files ?? []).filter(
+      (file) => file.size > 0,
+    );
     const fileError = validateAttachmentSelection(selectedFiles);
 
     if (fileError) {
@@ -55,6 +56,12 @@ export default function NewTicketForm() {
     setIsSubmitting(true);
 
     try {
+      const uploadError = await attachTicketUploads(formData, selectedFiles, null);
+      if (uploadError) {
+        setError(uploadError);
+        return;
+      }
+
       const response = await fetch("/api/crm/tickets", {
         method: "POST",
         body: formData,
@@ -136,6 +143,7 @@ export default function NewTicketForm() {
           Attachments
         </label>
         <input
+          ref={fileInputRef}
           name="attachments"
           type="file"
           multiple

@@ -70,6 +70,12 @@ function ok(body: unknown = { ok: true }) {
   return new Response(JSON.stringify(body), { status: 201, headers: { "content-type": "application/json" } });
 }
 
+function mockUpload() {
+  fetchMock
+    .mockResolvedValueOnce(ok({ uploads: [{ uploadUrl: "https://storage.test/u?token=t", contentType: "image/png", claim: "claim-0" }] }))
+    .mockResolvedValueOnce(ok({}));
+}
+
 function sentForm(): FormData {
   const [url, init] = fetchMock.mock.calls.at(-1)!;
   expect(url).toBe(`/api/crm/tickets/${TICKET}/messages`);
@@ -124,6 +130,7 @@ describe("TicketChat reply box", () => {
   });
 
   it("sends a public reply with its attachments and clears them", async () => {
+    mockUpload();
     fetchMock.mockResolvedValueOnce(ok());
     renderChat();
 
@@ -137,8 +144,32 @@ describe("TicketChat reply box", () => {
     const form = sentForm();
     expect(form.get("visibility")).toBe("public");
     expect(form.get("body")).toBe("Fixed it");
-    expect((form.getAll("attachments")[0] as File).name).toBe("logo.png");
+    expect(form.has("attachments")).toBe(false);
+    expect(form.getAll("stagedAttachments")).toEqual(["claim-0"]);
     expect(screen.queryByText("logo.png")).not.toBeInTheDocument();
+  });
+
+  it("saves an internal note with an uploaded attachment, keeping the draft if the upload fails", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("", { status: 500 }));
+    renderChat();
+    fireEvent.click(screen.getByRole("radio", { name: "Internal note" }));
+    const file = new File(["dns"], "notes.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByLabelText("Attach files"), { target: { files: [file] } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Internal note" }), { target: { value: "check DNS" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/upload/i);
+    expect(screen.getByRole("textbox", { name: "Internal note" })).toHaveValue("check DNS");
+    expect(screen.getByText("notes.txt")).toBeInTheDocument();
+
+    mockUpload();
+    fetchMock.mockResolvedValueOnce(ok());
+    fireEvent.click(screen.getByRole("button", { name: "Save note" }));
+    await waitFor(() => expect(router.refresh).toHaveBeenCalled());
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).ticketId).toBe(TICKET);
+    const form = sentForm();
+    expect(form.get("visibility")).toBe("internal");
+    expect(form.getAll("stagedAttachments")).toEqual(["claim-0"]);
   });
 
   it("refuses too many files before sending", async () => {

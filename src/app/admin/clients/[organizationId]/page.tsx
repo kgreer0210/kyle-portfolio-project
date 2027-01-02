@@ -44,14 +44,16 @@ export default async function AdminClientDetailPage({
     { data: tickets },
     { count: openTicketCount },
     { count: totalTicketCount },
-    { data: notes },
+    { data: notes, error: notesError },
     { data: phoneRows, error: phoneError },
     { data: notionLink, error: notionLinkError },
     activity,
   ] = await Promise.all([
     supabase
       .from("organizations")
-      .select("*")
+      .select(
+        "id, name, client_kind, billing_type, primary_contact_name, primary_contact_email, website_url, created_at",
+      )
       .eq("id", organizationId)
       .maybeSingle(),
     supabase
@@ -112,6 +114,7 @@ export default async function AdminClientDetailPage({
   // Kyle might "fix" by saving over the real ones.
   if (phoneError) throw safeOperationError("load client phone numbers", phoneError);
   if (notionLinkError) throw safeOperationError("load client Notion link", notionLinkError);
+  if (notesError) throw safeOperationError("load client notes", notesError);
 
   const organizationMembers = (members || []) as Array<{
     role: string;
@@ -370,7 +373,7 @@ export default async function AdminClientDetailPage({
             content: (
               <section className="admin-panel p-6">
                 {" "}
-                <div className="mt-6 grid gap-4 md:grid-cols-2">
+                <div className="mt-6">
                   <div className="rounded-lg border border-penn-blue bg-rich-black/40 p-4">
                     <p className="text-xs font-medium text-text-secondary">
                       Contact
@@ -400,14 +403,6 @@ export default async function AdminClientDetailPage({
                     <p className="mt-2 text-xs capitalize text-text-secondary">
                       {organization.client_kind} client · since{" "}
                       {formatDateTime(organization.created_at)}
-                    </p>
-                  </div>
-                  <div className="rounded-lg border border-penn-blue bg-rich-black/40 p-4">
-                    <p className="text-xs font-medium text-text-secondary">
-                      General notes
-                    </p>
-                    <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-text-primary">
-                      {organization.notes || "No general notes."}
                     </p>
                   </div>
                 </div>

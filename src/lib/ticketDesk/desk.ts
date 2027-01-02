@@ -5,6 +5,7 @@
  * drive it with the in-memory fakes in `testing.ts`.
  */
 import { ticketStatusLabels, validateAttachmentSelection } from "@/lib/crm";
+import type { TicketAttachmentFile } from "@/lib/ticketUploads";
 import {
   LEGAL_CONTACT_EMAIL,
   LEGAL_ENTITY_NAME,
@@ -79,7 +80,7 @@ export interface PortalTicketInput {
   author: DeskAuthor;
   title: string;
   description: string;
-  files?: File[];
+  files?: TicketAttachmentFile[];
 }
 
 export interface LoggedTicketInput {
@@ -117,7 +118,7 @@ export interface ReplyInput {
   author: DeskAuthor;
   body: string;
   channel: TicketChannel;
-  files?: File[];
+  files?: TicketAttachmentFile[];
   /** Provider message ID (email Message-ID), so retries post once. */
   externalMessageId?: string | null;
 }

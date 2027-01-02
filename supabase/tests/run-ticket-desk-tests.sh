@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Applies every migration in supabase/migrations/ in order to a throwaway
 # Supabase Postgres container, then runs the database tests:
-# sms_consents.test.sql, ticket_desk.test.sql and bank_documents.test.sql. Needs
+# sms_consents.test.sql, ticket_desk.test.sql, bank_documents.test.sql and
+# ticket_privacy.test.sql. Needs
 # Docker; never touches a real project. Usage: supabase/tests/run-ticket-desk-tests.sh
 # (If your docker group membership isn't active in this shell, use
 #  sg docker -c 'supabase/tests/run-ticket-desk-tests.sh'.)
@@ -76,4 +77,11 @@ psql_run -v race_dsn="host=$CONTAINER_IP dbname=postgres user=postgres password=
 echo "test bank_documents.test.sql"
 psql_run -v race_dsn="host=$CONTAINER_IP dbname=postgres user=postgres password=test" \
   < "$ROOT/supabase/tests/bank_documents.test.sql"
+echo "test ticket_privacy.test.sql"
+psql_run < "$ROOT/supabase/tests/ticket_privacy.test.sql"
+echo "test organization_notes_privacy.test.sql"
+# The test applies this migration again over existing notes.
+docker cp "$ROOT/supabase/migrations/20270102192000_move_organization_notes.sql" \
+  "$NAME:/tmp/move_organization_notes.sql"
+psql_run < "$ROOT/supabase/tests/organization_notes_privacy.test.sql"
 echo "All database tests passed."

@@ -6,6 +6,7 @@ import { maxTicketAttachmentsPerSubmission } from "@/lib/crm";
 import { isRowId } from "@/lib/adminRouteInput";
 import { errorSummary } from "@/lib/safeError";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
+import { withStagedAttachments } from "@/lib/ticketUploadProduction";
 
 interface RouteParams {
   params: Promise<{
@@ -67,6 +68,15 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return jsonError("Ticket not found.", 404);
     }
 
+    const attachments = await withStagedAttachments(
+      formData,
+      { userId: context.user.id, organizationId: ticket.organizationId, ticketId: ticket.id },
+      files,
+    );
+    if (attachments.status === "invalid") {
+      return jsonError(attachments.error);
+    }
+
     const author = { id: context.user.id, email: context.profile.email };
 
     const reply = {
@@ -74,7 +84,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       author,
       body,
       channel: "portal" as const,
-      files,
+      files: attachments.files,
     };
     const result = isAdmin
       ? await desk.recordKyleReply({

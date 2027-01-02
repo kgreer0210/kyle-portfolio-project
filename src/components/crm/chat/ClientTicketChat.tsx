@@ -8,6 +8,7 @@ import {
   maxTicketAttachmentsPerSubmission,
   validateAttachmentSelection,
 } from "@/lib/crm";
+import { attachTicketUploads } from "@/lib/browserTicketUpload";
 import ChatComposer, { type ChatSendResult } from "./ChatComposer";
 import ChatView from "./ChatView";
 import type { ChatTimelineItem } from "./types";
@@ -44,7 +45,8 @@ export default function ClientTicketChat({ ticketId, heading, items }: ClientTic
 
     const form = new FormData();
     form.set("body", body);
-    for (const file of files) form.append("attachments", file);
+    const uploadError = await attachTicketUploads(form, files, ticketId);
+    if (uploadError) return { ok: false, error: uploadError };
 
     let response: Response;
     try {
