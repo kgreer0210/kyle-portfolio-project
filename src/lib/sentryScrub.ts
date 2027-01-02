@@ -104,28 +104,104 @@ export function ignoreAllRequestBodies(): boolean {
 const PHONE_PATTERN =
   /(^|[^\w+])((?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\+\d{8,15})(?!\w)/g;
 
-const SHARE_COOKIE_PREFIX = "kygr_share_";
-const SHARE_COOKIE_PAIR = /(kygr_share_[A-Za-z0-9_]*)=[^;,\s&"']*/gi;
+// Every pattern here must run in linear or bounded time: `/monitoring` runs
+// them on strings anyone can post. No unbounded quantifier may rescan the
+// same run of characters from each position in it.
 
-/** The query and fragment of a URL or path: `/x?a=1`, `https://h/x#y`, `?share=abc`. */
-const URL_QUERY = /((?:[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*|(?:^|[\s"'(=])\/[^\s?#"'<>]*|^))[?#][^\s"'<>]*/gi;
+const SHARE_COOKIE_PREFIX = "kygr_share_";
+// The value is optional so a name without `=` still consumes its whole run;
+// requiring it would rescan that run from every `kygr_share_` inside it.
+const SHARE_COOKIE_PAIR = /(kygr_share_[A-Za-z0-9_]*)(=[^;,\s&"']*)?/gi;
+
+/** A run of characters one URL or path, with its query, can occupy. */
+const URL_TOKEN = /[^\s"'<>]+/g;
+const QUERY_MARK = /[?#]/g;
+/**
+ * The start of a URL or path inside a run: a scheme (any letter, then
+ * `://`) or a `/` after `(` or `=`. `[0-9+.-]*` leaves out letters, so each
+ * stretch of the run is scanned once.
+ */
+const URL_START_IN_RUN = /[a-z][0-9+.-]*:\/\/|[(=]\//i;
 
 function redactPhones(value: string): string {
   return value.replace(PHONE_PATTERN, `$1${FILTERED}`);
 }
 
-function stripQuery(value: string): string {
-  return value.replace(URL_QUERY, "$1");
+function redactShareCookies(value: string): string {
+  return value.replace(SHARE_COOKIE_PAIR, (match, name: string, pair: string | undefined) =>
+    pair === undefined ? match : `${name}=${FILTERED}`,
+  );
 }
 
-/** Every rule that applies to a free-text string. */
-export function scrubText(value: string): string {
+/**
+ * Cuts a token at the first `?` or `#` that follows a URL (`https://h/x#y`)
+ * or a path (`/x?a=1`), or that opens the whole string (`?share=abc`).
+ * Each stretch between marks is checked once, so this is linear.
+ */
+function stripTokenQuery(token: string, offset: number, text: string): string {
+  let start = 0;
+  QUERY_MARK.lastIndex = 0;
+  while (QUERY_MARK.test(token)) {
+    const mark = QUERY_MARK.lastIndex - 1;
+    if (offset === 0 && mark === 0) return "";
+    // A path opens the token after the string start, whitespace or a quote, not `<` or `>`.
+    if (start === 0 && token[0] === "/" && text[offset - 1] !== "<" && text[offset - 1] !== ">") {
+      return token.slice(0, mark);
+    }
+    if (URL_START_IN_RUN.test(token.slice(start, mark))) return token.slice(0, mark);
+    start = mark + 1;
+  }
+  return token;
+}
+
+/** Drops the query and fragment of every URL or path in free text. */
+function stripQuery(value: string): string {
+  if (value.indexOf("?") === -1 && value.indexOf("#") === -1) return value;
+  return value.replace(URL_TOKEN, stripTokenQuery);
+}
+
+/**
+ * Every redaction rule, with no length cap. Call `scrubText` instead; this
+ * is exported only so tests can check that the rules stay linear.
+ */
+export function redactTextUncapped(value: string): string {
   let next = value;
   if (next.toLowerCase().includes(SHARE_COOKIE_PREFIX)) {
-    next = next.replace(SHARE_COOKIE_PAIR, `$1=${FILTERED}`);
+    next = redactShareCookies(next);
   }
   next = stripQuery(next);
   return redactPhones(next);
+}
+
+/** The longest string `scrubText` returns; far above ordinary error text. */
+export const MAX_SCRUBBED_LENGTH = 16 * 1024;
+/**
+ * Extra characters redacted past the cap and then dropped, so a value cut in
+ * two at the edge is never kept half-redacted. Raise it for a rule that
+ * needs the full length of a longer value to recognize it.
+ */
+const CUT_MARGIN = 512;
+const CUT_MARK = "...";
+
+/** The first `length` characters, without half of a surrogate pair. */
+function cutAt(value: string, length: number): string {
+  const last = value.charCodeAt(length - 1);
+  return value.slice(0, last >= 0xd800 && last <= 0xdbff ? length - 1 : length);
+}
+
+/** Every rule that applies to a free-text string, capped at `MAX_SCRUBBED_LENGTH`. */
+export function scrubText(value: string): string {
+  if (value.length <= MAX_SCRUBBED_LENGTH) return redactTextUncapped(value);
+  const limit = MAX_SCRUBBED_LENGTH + CUT_MARGIN;
+  let next: string;
+  if (value.length > limit) {
+    const redacted = redactTextUncapped(value.slice(0, limit));
+    next = cutAt(redacted, Math.max(0, redacted.length - CUT_MARGIN));
+  } else {
+    next = redactTextUncapped(value);
+    if (next.length <= MAX_SCRUBBED_LENGTH) return next;
+  }
+  return `${cutAt(next, Math.min(next.length, MAX_SCRUBBED_LENGTH - CUT_MARK.length))}${CUT_MARK}`;
 }
 
 /** Drops the query and fragment from a URL or path (absolute or relative), keeping the rest. */

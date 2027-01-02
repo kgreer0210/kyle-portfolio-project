@@ -124,6 +124,21 @@ use it for texting.
   `/api/sms-consent` route
   catches everything it throws and logs only the error name, so nothing
   reaches `onRequestError` with submitted data in its message.
+- Anyone can post to `/monitoring`, so the scrubber's cost is bounded. Every
+  pattern in `src/lib/sentryScrub.ts` must run in linear or bounded time and
+  use no regex lookbehind, because the same file runs in Safari. Query
+  strings are stripped with a single scan. `scrubText` cuts any string longer
+  than 16,384 characters (`MAX_SCRUBBED_LENGTH`). It redacts 512 characters
+  past that point and drops them, so a phone number cut at the edge is never
+  kept in part; raise that margin for a new rule that needs the full length
+  of a longer value. `src/lib/__tests__/sentryScrubBounds.test.ts` checks
+  this. Before reading the body, the route applies a per-IP limit of 300
+  envelopes a minute under its own `sentry-tunnel-ip` key
+  (`src/lib/sentryTunnelRateLimit.ts`) and answers 429 with `Retry-After`
+  past it. That limit uses the in-memory limiter from `src/lib/rateLimit.ts`
+  on each instance and never the database: every page view sends envelopes,
+  so a database write for each would load Supabase, store a hashed IP for
+  every visitor, and delay error reports when Supabase is slow.
 - Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use
   `sg docker -c '...'` if needed) starts a throwaway Postgres 16 with stub
   Supabase roles, applies the migration, and runs

@@ -6,13 +6,18 @@ import {
   TUNNEL_RESPONSE_HEADERS,
   prepareTunnelEnvelope,
 } from "@/lib/sentryTunnel";
+import { sentryTunnelRateLimit } from "@/lib/sentryTunnelRateLimit";
 
 /**
  * The browser's Sentry tunnel. Forwards the envelope and nothing else: no
  * client IP, User-Agent, Origin, Referer or cookie reaches Sentry
- * (src/lib/sentryTunnel.ts).
+ * (src/lib/sentryTunnel.ts). The IP only keys a per-instance rate limit.
  */
 export async function POST(request: Request): Promise<Response> {
+  const wait = await sentryTunnelRateLimit(request.headers);
+  // The SDK stops sending until Retry-After has passed.
+  if (wait !== null) return new Response(null, { status: 429, headers: { "Retry-After": String(wait) } });
+
   let body: Uint8Array | null;
   try {
     body = await readCappedBody(request, MAX_TUNNEL_ENVELOPE_BYTES);
