@@ -18,3 +18,13 @@ never rewrites the role. The activation applies only while the row is still
 `invited`, so a status changed meanwhile is kept and one request sends the
 invite-accepted notification. When a concurrent request gets there first,
 the sync reads the row again and continues from what is stored.
+
+After sign-in, a password change or an accepted invite, the `next` query
+parameter may send the user on only to a path on this site. Every caller
+checks it with `isSafeInternalPath` in `src/lib/crm.ts`, which parses the
+value with `new URL()` against the site origin and accepts it only when the
+origin matches. It refuses absolute and protocol-relative URLs, paths that
+become protocol-relative once normalized (such as `/.//example.com`), and
+any value containing a backslash or a control character. A refused value
+falls back to the default page for that flow. An accepted value is used as
+given, so its query string and hash are kept.

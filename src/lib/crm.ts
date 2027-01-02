@@ -21,13 +21,45 @@ export const maxTicketAttachmentsPerSubmission = 5;
 export const newTicketAttachmentsFailedMessage =
   "Your ticket was created, but the attachments didn't upload. Please attach them again in a reply.";
 
-/** Accept only same-origin absolute paths for post-authentication redirects. */
+const fallbackSiteUrl = "https://www.kygrsolutions.com";
+
+// Browsers read "\" as "/" and drop tabs and newlines when parsing a URL.
+const backslashOrControlCharacter = /[\\\u0000-\u001F\u007F-\u009F]/;
+
+function siteOrigin(): string {
+  try {
+    const { origin, protocol } = new URL(getSiteUrl());
+    return protocol === "https:" || protocol === "http:" ? origin : fallbackSiteUrl;
+  } catch {
+    return fallbackSiteUrl;
+  }
+}
+
+/**
+ * Accept only same-origin absolute paths for post-authentication redirects.
+ * Callers navigate to the value as given, so its query and hash are kept.
+ */
 export function isSafeInternalPath(value: string | null | undefined): value is string {
-  return Boolean(
-    value &&
-      value.startsWith("/") &&
-      !value.startsWith("//") &&
-      !value.startsWith("/\\"),
+  // A repeated `?next=` reaches the page as an array.
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) {
+    return false;
+  }
+  if (backslashOrControlCharacter.test(value)) return false;
+
+  const origin = siteOrigin();
+  let url: URL;
+  try {
+    url = new URL(value, origin);
+  } catch {
+    return false;
+  }
+
+  // "/.//evil.com" parses as same-origin, but its normalized path is
+  // "//evil.com", which leaves the site when resolved again.
+  return (
+    url.origin === origin &&
+    url.pathname.startsWith("/") &&
+    !url.pathname.startsWith("//")
   );
 }
 
@@ -413,7 +445,7 @@ export function normalizeEmail(email: string): string {
 }
 
 export function getSiteUrl(): string {
-  return process.env.NEXT_PUBLIC_SITE_URL || "https://www.kygrsolutions.com";
+  return process.env.NEXT_PUBLIC_SITE_URL || fallbackSiteUrl;
 }
 
 export function getAdminNotificationEmails(): string[] {
