@@ -35,7 +35,7 @@ import type {
   TextContact,
   TicketStore,
   Triage,
-  TriageAnalysis,
+  TriageOutcome,
   TriageRequest,
   UnmatchedText,
   TextKeywordConsent,
@@ -1535,12 +1535,12 @@ export function triageResult(overrides: Partial<TicketTriage> = {}): TicketTriag
 
 export interface FakeTriage extends Triage {
   /** What the next analysis returns, or an Error to throw. */
-  next: TriageAnalysis | null | Error;
+  next: TriageOutcome | Error;
   readonly requests: TriageRequest[];
 }
 
 export function createFakeTriage(
-  next: TriageAnalysis | null | Error = { triage: triageResult(), hasScope: false },
+  next: TriageOutcome | Error = { triage: triageResult(), hasScope: false },
 ): FakeTriage {
   const fake: FakeTriage = {
     next,

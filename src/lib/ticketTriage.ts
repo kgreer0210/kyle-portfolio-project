@@ -291,12 +291,13 @@ export function buildTriageUserPrompt(input: TicketTriageInput): string {
 
 /**
  * Run AI triage on a new ticket. Uses Claude Haiku 4.5 via OpenRouter for
- * speed + cost. Returns null if the OpenRouter key is missing or the call
- * fails — ticket creation must never depend on triage succeeding.
+ * speed + cost. Returns null if the OpenRouter key is missing (triage is
+ * off) and "failed" if the call fails or returns unusable output. Never
+ * throws — ticket creation must never depend on triage succeeding.
  */
 export async function triageTicket(
   input: TicketTriageInput,
-): Promise<TicketTriage | null> {
+): Promise<TicketTriage | "failed" | null> {
   const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) {
     console.warn("OPENROUTER_API_KEY not set — skipping ticket triage");
@@ -329,7 +330,7 @@ export async function triageTicket(
         isTicketCategory(output.suggested_category) ? null : "suggested_category",
       ].filter((field): field is string => field !== null);
       console.error("[ticket-triage] invalid enum values:", { fields: invalidFields });
-      return null;
+      return "failed";
     }
 
     return {
@@ -349,6 +350,6 @@ export async function triageTicket(
   } catch (error) {
     // A provider error can echo the prompt; log only its summary.
     console.error("[ticket-triage] triage failed:", errorSummary(error));
-    return null;
+    return "failed";
   }
 }

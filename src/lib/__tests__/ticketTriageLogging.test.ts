@@ -60,7 +60,7 @@ describe("triageTicket logging", () => {
       },
     });
 
-    await expect(triageTicket(input)).resolves.toBeNull();
+    await expect(triageTicket(input)).resolves.toBe("failed");
 
     expect(errorSpy).toHaveBeenCalledTimes(1);
     const logged = loggedText(errorSpy);
@@ -77,7 +77,7 @@ describe("triageTicket logging", () => {
     });
     generateText.mockRejectedValue(error);
 
-    await expect(triageTicket(input)).resolves.toBeNull();
+    await expect(triageTicket(input)).resolves.toBe("failed");
 
     expect(errorSpy).toHaveBeenCalledTimes(1);
     const logged = loggedText(errorSpy);

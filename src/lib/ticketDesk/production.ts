@@ -1122,7 +1122,8 @@ export function createOpenRouterTriage(): Triage {
         billingType,
         attachmentNames,
       });
-      return triage ? { triage, hasScope: false } : null;
+      if (triage === null || triage === "failed") return triage;
+      return { triage, hasScope: false };
     },
   };
 }

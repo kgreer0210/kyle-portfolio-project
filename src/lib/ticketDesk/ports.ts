@@ -979,9 +979,16 @@ export interface TriageAnalysis {
   hasScope: boolean;
 }
 
-/** Analyze a new Ticket. May return null or throw; the desk tolerates both. */
+/**
+ * What one analysis came to: the analysis; `null` when triage is off
+ * (nothing to retry); `"failed"` when it ran and failed (a follow-up stays
+ * open and tries again).
+ */
+export type TriageOutcome = TriageAnalysis | "failed" | null;
+
+/** Analyze a new Ticket. A throw counts as `"failed"`; the desk tolerates every outcome. */
 export interface Triage {
-  analyze(request: TriageRequest): Promise<TriageAnalysis | null>;
+  analyze(request: TriageRequest): Promise<TriageOutcome>;
 }
 
 export interface Clock {

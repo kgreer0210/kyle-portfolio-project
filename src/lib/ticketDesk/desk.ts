@@ -648,9 +648,9 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * `runTriage`, also saying whether triage is settled. `complete` is false
-   * when it failed (the provider threw, or saving it did) and the Ticket
-   * wasn't marked triaged: a follow-up then stays open and runs it again.
-   * Triage that is switched off or returned nothing is complete.
+   * when it failed (the provider failed or threw, or saving it did) and the
+   * Ticket wasn't marked triaged: a follow-up then stays open and runs it
+   * again. Triage that is switched off is complete.
    */
   async function triageTicket(
     ticket: DeskTicket,
@@ -666,6 +666,7 @@ export function createTicketDesk(ports: DeskPorts) {
   ): Promise<{ summary: TriageEmailSummary | null; complete: boolean }> {
     try {
       const analysis = await triage.analyze({ ticket, billingType, attachmentNames });
+      if (analysis === "failed") return { summary: null, complete: false };
       if (!analysis) return { summary: null, complete: true };
       const result = analysis.triage;
 
