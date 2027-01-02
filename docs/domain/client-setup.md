@@ -17,6 +17,19 @@ Creating a client (`/api/admin/clients`) never sends a portal invite. "Send port
 (`/api/admin/clients/[organizationId]/invite`) is the only invite path, and it
 is optional.
 
+Notes entered during Client setup are saved in `organization_notes`, which
+only admins can read (RLS) and only the service role writes. Kyle reads,
+adds, and deletes them on the client record's Notes tab. They follow the
+same 5000-character limit as notes added there. If the note can't be saved,
+the route removes the client it just created and returns an error, so the
+form keeps the note and a retry makes no duplicate. Organization members can
+read their `organizations` row, so `organizations.notes` is retired and
+always null: `20270102192000_move_organization_notes.sql` moved existing
+values into `organization_notes`, and its trigger moves any later write
+there. The column stays only so the previously deployed app keeps working.
+Moved notes are attributed to an admin, or have no author when no admin
+profile exists.
+
 Each client contact can have mobile numbers in `contact_phone_numbers`:
 stored in E.164, unique across all clients so a text matches one contact.
 Admins manage them; organization members can only read their own

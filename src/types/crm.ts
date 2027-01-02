@@ -63,7 +63,6 @@ export interface OrganizationSummary {
   billing_type?: BillingType | null;
   primary_contact_name: string | null;
   primary_contact_email: string | null;
-  notes: string | null;
   created_at?: string;
   updated_at?: string;
 }

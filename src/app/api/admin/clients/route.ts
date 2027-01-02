@@ -31,13 +31,15 @@ function isValidEmail(email: string) {
 /**
  * Create a client with its contact details and mobile numbers. The
  * organization is inserted before anything else so a failed insert never
- * leaves orphaned rows.
+ * leaves orphaned rows. Notes go to the admin-only `organization_notes`;
+ * members can read the `organizations` row itself.
  * Creating a client never sends a portal invite; that is a separate, optional
  * admin action (`/api/admin/clients/[organizationId]/invite`).
  */
 export async function POST(request: NextRequest) {
+  let context;
   try {
-    await requireApiAdminUser();
+    context = await requireApiAdminUser();
   } catch (error) {
     return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
   }
@@ -64,6 +66,11 @@ export async function POST(request: NextRequest) {
 
     if (!baseSlug) {
       return jsonError("Organization name must include letters or numbers.");
+    }
+
+    // The same limit as notes added on the client record.
+    if (notes && notes.length > 5000) {
+      return jsonError("Notes must be 5000 characters or fewer.");
     }
 
     const phoneEntries = parseContactPhoneEntries(body.contactPhones);
@@ -102,7 +109,6 @@ export async function POST(request: NextRequest) {
         primary_contact_name: primaryContactName,
         primary_contact_email: primaryContactEmail,
         website_url: websiteUrl,
-        notes,
       })
       .select("id, name")
       .single();
@@ -113,6 +119,32 @@ export async function POST(request: NextRequest) {
         organizationError?.message || "Unable to create the client organization.",
         400,
       );
+    }
+
+    if (notes) {
+      const { error: noteError } = await adminSupabase.from("organization_notes").insert({
+        organization_id: organization.id,
+        author_id: context.user.id,
+        body: notes,
+      });
+      if (noteError) {
+        console.error("Organization note creation error:", errorSummary(noteError));
+        // Nothing else hangs off the new client yet. Remove it and answer
+        // without an organizationId, so the form keeps the note and a retry
+        // doesn't create a second client.
+        const { error: cleanupError } = await adminSupabase
+          .from("organizations")
+          .delete()
+          .eq("id", organization.id);
+        if (cleanupError) {
+          console.error("Organization cleanup error:", errorSummary(cleanupError));
+          return jsonError(
+            "The client was created, but its notes and mobile numbers were not saved. Copy your notes and add them on the client's record; submitting again creates a duplicate.",
+            500,
+          );
+        }
+        return jsonError("Unable to save the notes, so the client was not created. Try again.", 500);
+      }
     }
 
     if (phoneValidation.numbers.length > 0) {
