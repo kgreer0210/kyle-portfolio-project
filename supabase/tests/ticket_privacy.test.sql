@@ -1,6 +1,7 @@
 -- Database tests for Ticket privacy: the signed-in connection only reads
 -- Tickets, messages and attachments
--- (20270102191000_ticket_writes_service_role_only.sql). Run with
+-- (20270102191000_ticket_writes_service_role_only.sql), and members read
+-- only public files (20270102191100_ticket_attachment_storage_read.sql). Run with
 -- supabase/tests/run-ticket-desk-tests.sh on the same throwaway database.
 -- Everything here is rolled back. Any failed assert aborts with a non-zero
 -- exit. Never run this against a real project.
@@ -220,6 +221,122 @@ begin
   values (v_ticket, pg_temp.fid('c001'), v_message, pg_temp.fid('b1'),
     concat_ws('/', pg_temp.fid('c001'), v_ticket, v_message, 'desk.png'), 'desk.png', 1);
   assert (select priority from public.tickets where id = v_ticket) = 'high', 'service_role writes';
+end $$;
+reset role;
+
+-- 6. Files in the bucket: a member reads only those with a consistent,
+--    public attachment row in their own organization.
+create function pg_temp.files() returns text[] language sql as $$
+  select coalesce(array_agg(regexp_replace(name, '^.*/', '') order by name), '{}')
+  from storage.objects where name like '7e000000-%' or name = 'loose.png'
+$$;
+
+-- Legitimate files with the characters the upload keeps.
+select pg_temp.attach('c001', 'f2', 'e3',
+  pg_temp.store(pg_temp.path('c001', 'f2', 'e3', '0b9e7c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b-Scan_v1..final-2.PDF')));
+
+-- An internal file on the Ticket itself, and one no row describes (an
+-- upload whose row was never saved).
+select pg_temp.attach('c001', 'f1', null,
+  pg_temp.store(pg_temp.path('c001', 'f1', null, 'internal-root.png')), 'internal');
+select pg_temp.store(pg_temp.path('c001', 'f1', 'e2', 'orphan.png'));
+
+-- Mismatched or forged public rows.
+-- A public row on an internal note.
+select pg_temp.attach('c001', 'f1', 'e2', pg_temp.store(pg_temp.path('c001', 'f1', 'e2', 'on-note.png')));
+-- An internal note's file claimed as the Ticket's own, or as a public reply's.
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c001', 'f1', 'e2', 'as-root.png')));
+select pg_temp.attach('c001', 'f1', 'e1', pg_temp.store(pg_temp.path('c001', 'f1', 'e2', 'as-reply.png')));
+-- A row in one organization naming another organization's file.
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c002', 'f3', null, 'cross-org.png')));
+-- A row naming another organization's Ticket.
+select pg_temp.attach('c001', 'f3', null, pg_temp.store(pg_temp.path('c001', 'f3', null, 'foreign-ticket.png')));
+select pg_temp.attach('c001', 'f3', null, pg_temp.store(pg_temp.path('c002', 'f3', null, 'foreign-ticket-2.png')));
+-- A row naming another Ticket's folder in the same organization.
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c001', 'f2', null, 'other-ticket.png')));
+-- A row naming a message of another Ticket.
+select pg_temp.attach('c001', 'f1', 'e3', pg_temp.store(pg_temp.path('c001', 'f1', 'e3', 'other-message.png')));
+select pg_temp.attach('c001', 'f1', 'e4', pg_temp.store(pg_temp.path('c001', 'f1', 'e4', 'foreign-message.png')));
+-- A message whose own organization differs from its Ticket's.
+insert into public.ticket_messages (id, ticket_id, organization_id, author_id, visibility, body)
+values (pg_temp.fid('e5'), pg_temp.fid('f1'), pg_temp.fid('c002'), pg_temp.fid('a1'), 'public', 'Mismatched');
+select pg_temp.attach('c001', 'f1', 'e5', pg_temp.store(pg_temp.path('c001', 'f1', 'e5', 'message-org.png')));
+-- Paths outside the layout.
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c001', 'f1', null, 'nested/deep.png')));
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c001', 'f1', null, '..')));
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c001', 'f1', null, '%2e%2e%2fx.png')));
+-- A row for another bucket, and a file still marked internal in its metadata.
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c001', 'f1', null, 'other-bucket.png')));
+update public.ticket_attachments set bucket_id = 'elsewhere' where storage_path like '%/other-bucket.png';
+select pg_temp.attach('c001', 'f1', null, pg_temp.store(pg_temp.path('c001', 'f1', null, 'marked.png')));
+update storage.objects set metadata = '{"visibility": "internal"}' where name like '%/marked.png';
+-- The same path in another bucket stays closed.
+insert into storage.buckets (id, name) values ('privacy-other', 'privacy-other');
+select pg_temp.store(pg_temp.path('c001', 'f1', null, 'root.png'), 'privacy-other');
+
+select pg_temp.act_as('b1');
+do $$
+begin
+  assert not ('note.png' = any (pg_temp.files())), 'member cannot read a file on an internal note';
+  assert not ('internal-root.png' = any (pg_temp.files())), 'member cannot read an internal file';
+  assert not ('orphan.png' = any (pg_temp.files())), 'member cannot read a file without a row';
+  assert pg_temp.files() = array[
+    'reply.png', 'root.png', '0b9e7c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b-Scan_v1..final-2.PDF'],
+    'member reads exactly the consistent public files, got ' || pg_temp.files()::text;
+  assert not exists (select 1 from storage.objects where bucket_id <> 'ticket-attachments'),
+    'member reads no other bucket';
+end $$;
+
+select pg_temp.act_as('b2');
+do $$
+begin
+  assert pg_temp.files() = array['theirs.png'],
+    'other member reads only their own file, got ' || pg_temp.files()::text;
+end $$;
+
+select pg_temp.act_as('b3');
+do $$
+begin
+  assert pg_temp.files() = '{}', 'a non-member reads no files';
+end $$;
+
+-- A member of both organizations still can't use a mismatched row.
+select pg_temp.act_as(null);
+insert into public.organization_members (organization_id, user_id)
+values (pg_temp.fid('c001'), pg_temp.fid('b3')), (pg_temp.fid('c002'), pg_temp.fid('b3'));
+select pg_temp.act_as('b3');
+do $$
+begin
+  assert pg_temp.files() = array[
+    'reply.png', 'root.png', '0b9e7c1a-2f3d-4e5f-8a9b-0c1d2e3f4a5b-Scan_v1..final-2.PDF', 'theirs.png'],
+    'a member of both reads only consistent files, got ' || pg_temp.files()::text;
+end $$;
+
+-- A path with no organization folder is hidden without an error.
+select pg_temp.act_as(null);
+select pg_temp.attach('c001', 'f1', null, pg_temp.store('loose.png'));
+select pg_temp.act_as('b1');
+do $$
+begin
+  assert cardinality(pg_temp.files()) = 3, 'a path outside any folder is hidden';
+end $$;
+
+-- Admins read every file in the bucket.
+select pg_temp.act_as('a1');
+do $$
+begin
+  assert cardinality(pg_temp.files()) = 23, 'admin reads every file, got ' || cardinality(pg_temp.files());
+  assert 'note.png' = any (pg_temp.files()) and 'orphan.png' = any (pg_temp.files()),
+    'admin reads internal and unmatched files';
+  assert not exists (select 1 from storage.objects where bucket_id = 'privacy-other'),
+    'the policy opens no other bucket';
+end $$;
+select pg_temp.act_as(null);
+
+set local role anon;
+do $$
+begin
+  assert pg_temp.files() = '{}', 'anon reads no files';
 end $$;
 reset role;
 

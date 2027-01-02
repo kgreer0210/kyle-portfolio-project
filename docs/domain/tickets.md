@@ -51,6 +51,14 @@ signed-in connection, an admin's included, can only read them: it has no
 write grants or write policies, so a client can't write around the desk
 through the Supabase API (`supabase/tests/ticket_privacy.test.sql`).
 
+A client can read a file in that bucket only when a public
+`ticket_attachments` row names its path and that row, its Ticket and its
+message (which must be public too) all belong together in the client's
+organization. The path must be
+`<organization_id>/<ticket_id>/<message_id or "root">/<file name>`, the
+only layout the app has used, so any new upload path has to keep it.
+Admins can read every file.
+
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
 `text`, or `logged`). Only the desk picks it: should a client connection
 (`anon` or `authenticated`) ever insert again, a BEFORE INSERT trigger
