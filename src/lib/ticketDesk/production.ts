@@ -322,7 +322,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("receive client text", null);
     },
 
-    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
+    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, seen, fromNumber, at }) {
       const { data, error } = await supabase.rpc("desk_start_conversation_reply", {
         p_organization_id: organizationId,
         p_request_id: requestId,
@@ -331,6 +331,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_at: at,
         p_expected_to: expectedTo,
         p_from_number: fromNumber,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("start conversation reply", error);
       const row = (
@@ -362,7 +364,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           break;
         }
         case "conflict":
-          return { status: "conflict" };
+        case "stale_view":
+          return { status: row.out_status };
         case "number_changed":
           if (row.out_to_number) return { status: "number_changed", to: row.out_to_number };
           break;
@@ -503,13 +506,15 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("confirm conversation text", null);
     },
 
-    async archivePendingGroup({ organizationId, pendingGroupId }) {
+    async archivePendingGroup({ organizationId, pendingGroupId, seen }) {
       const { data, error } = await supabase.rpc("desk_archive_pending_group", {
         p_organization_id: organizationId,
         p_pending_group_id: pendingGroupId,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("archive pending group", error);
-      if (data === "archived" || data === "already_handled" || data === "not_found") return data;
+      if (data === "archived" || data === "already_handled" || data === "not_found" || data === "stale_view") return data;
       throw safeOperationError("archive pending group", null);
     },
 
@@ -526,12 +531,14 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data ?? []).map((row) => toConversationMessage(row as Record<string, unknown>));
     },
 
-    async convertPendingGroup({ organizationId, pendingGroupId, title, at }) {
+    async convertPendingGroup({ organizationId, pendingGroupId, title, seen, at }) {
       const { data, error } = await supabase.rpc("desk_convert_pending_texts", {
         p_organization_id: organizationId,
         p_pending_group_id: pendingGroupId,
         p_title: title,
         p_at: at,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("convert pending texts", error);
       const row = (
@@ -550,17 +557,20 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           if (row.out_ticket_id) return { status: "already_in_ticket", ticketId: row.out_ticket_id };
           break;
         case "not_found":
-          return { status: "not_found" };
+        case "stale_view":
+          return { status: row.out_status };
       }
       throw safeOperationError("convert pending texts", null);
     },
 
-    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
+    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, seen, at }) {
       const { data, error } = await supabase.rpc("desk_attach_pending_texts", {
         p_organization_id: organizationId,
         p_pending_group_id: pendingGroupId,
         p_ticket_id: ticketId,
         p_at: at,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("attach pending texts", error);
       const row = (
@@ -587,7 +597,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         case "not_found":
           return { status: "not_found" };
         case "ticket_not_found":
-          return { status: "ticket_not_found" };
+        case "stale_view":
+          return { status: row.out_status };
       }
       throw safeOperationError("attach pending texts", null);
     },

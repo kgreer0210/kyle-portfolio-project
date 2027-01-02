@@ -646,6 +646,8 @@ export interface TicketStore {
      * since, nothing is claimed (`number_changed`). Null skips the check.
      */
     expectedTo: string | null;
+    /** What the page showed: only Pending texts up to it are answered. Missing or null is refused (`stale_view`). */
+    seen?: SeenTexts | null;
     /** The Business number it goes out from. */
     fromNumber: string;
     at: string;
@@ -672,7 +674,9 @@ export interface TicketStore {
   archivePendingGroup(input: {
     organizationId: string;
     pendingGroupId: string;
-  }): Promise<"archived" | "already_handled" | "not_found">;
+    /** What the page showed. Missing or null is refused (`stale_view`). */
+    seen?: SeenTexts | null;
+  }): Promise<"archived" | "already_handled" | "not_found" | "stale_view">;
 
   // Convert to Ticket and Add to Ticket (#188). Admin-only data.
 
@@ -701,6 +705,8 @@ export interface TicketStore {
     organizationId: string;
     pendingGroupId: string;
     title: string;
+    /** What the page showed. Missing or null is refused (`stale_view`). */
+    seen?: SeenTexts | null;
     at: string;
   }): Promise<PendingGroupConversion>;
   /**
@@ -716,8 +722,25 @@ export interface TicketStore {
     organizationId: string;
     pendingGroupId: string;
     ticketId: string;
+    /** What the page showed. Missing or null is refused (`stale_view`). */
+    seen?: SeenTexts | null;
     at: string;
   }): Promise<PendingGroupAttachment>;
+}
+
+/**
+ * The client texts an Inbox page showed. Actions check it under the
+ * client's intake lock (`desk_check_seen_texts`), in `(created_at, id)`
+ * order.
+ */
+export interface SeenTexts {
+  /** The newest inbound text shown; it must be this client's. */
+  throughId: string;
+  /**
+   * How many inbound texts the conversation had up to and including it. A
+   * text assigned from Unmatched later can sort before it and changes this.
+   */
+  textCount: number;
 }
 
 /** `TicketStore.convertPendingGroup`'s outcome. */
@@ -725,7 +748,9 @@ export type PendingGroupConversion =
   | { status: "converted"; ticket: DeskTicket }
   /** Every text in the group is in a Ticket already (the latest one's). */
   | { status: "already_in_ticket"; ticketId: string }
-  | { status: "not_found" };
+  | { status: "not_found" }
+  /** The group has texts the page didn't show, or `seen` is missing or invalid. Nothing moved. */
+  | { status: "stale_view" };
 
 /** `TicketStore.attachPendingGroup`'s outcome. */
 export type PendingGroupAttachment =
@@ -738,7 +763,9 @@ export type PendingGroupAttachment =
   | { status: "already_in_ticket"; ticketId: string }
   | { status: "not_found" }
   /** No such Ticket, or it is another client's. */
-  | { status: "ticket_not_found" };
+  | { status: "ticket_not_found" }
+  /** The group has texts the page didn't show, or `seen` is missing or invalid. Nothing moved. */
+  | { status: "stale_view" };
 
 /**
  * What became of an earlier claim of the same request: `sent` (it has
@@ -763,6 +790,8 @@ export type ConversationReplyClaim =
   | { status: "conflict" }
   /** Another number texted since the reply box showed `expectedTo`; `to` is where it would go now. */
   | { status: "number_changed"; to: string }
+  /** `seen` is missing, invalid or out of date. Nothing was claimed. */
+  | { status: "stale_view" }
   /** No client text yet, or the number that last texted isn't saved to the client now. */
   | { status: "no_number" }
   | { status: "opted_out"; to: string }

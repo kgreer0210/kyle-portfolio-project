@@ -41,6 +41,7 @@ export default async function ConversationPage({ params }: ConversationPageProps
         tickets={tickets}
         sendLabel={conversation.replyNumber ? textDestinationLabel(conversation.replyNumber) : "Text client"}
         replyNumber={conversation.replyNumber}
+        seen={conversation.seen}
         disabledReason={
           conversation.replyNumber
             ? null

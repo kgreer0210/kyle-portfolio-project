@@ -48,6 +48,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       case "unknown":
       case "conflict":
       case "number_changed":
+      case "stale_view":
         // A repeat whose retry is still going out or unknown: nothing new was sent.
         return NextResponse.json(
           { error: conversationReplyHeldMessages[result.status], reason: result.status },

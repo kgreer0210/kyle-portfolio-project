@@ -32,6 +32,7 @@ import type {
   TriageEmailSummary,
   UnmatchedText,
   UnmatchedTextOutcome,
+  SeenTexts,
 } from "@/lib/ticketDesk/ports";
 import {
   adminConversationUrl,
@@ -361,6 +362,8 @@ export interface ConversationReplyInput {
    * Kyle didn't see. Omitted or null skips the check.
    */
   expectedTo?: string | null;
+  /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+  seen?: SeenTexts | null;
 }
 
 /** Why a quick reply wasn't sent. There is no email fallback. */
@@ -388,6 +391,8 @@ export type ConversationReplyResult =
   | { status: "conflict" }
   /** Another number texted after the page showed the reply's number. Nothing was sent. */
   | { status: "number_changed"; to: string }
+  /** The page's view of the conversation is missing or out of date. Nothing was sent. */
+  | { status: "stale_view" }
   | { status: "not_sent"; reason: ConversationReplyNotSentReason };
 
 /** What Kyle reads when a quick reply couldn't go out (first person: Kyle). */
@@ -406,7 +411,7 @@ export const conversationReplyNotSentReasons: Record<ConversationReplyNotSentRea
  * (first person: Kyle). Nothing new was sent in any of these.
  */
 export const conversationReplyHeldMessages: Record<
-  "in_flight" | "unknown" | "conflict" | "number_changed",
+  "in_flight" | "unknown" | "conflict" | "number_changed" | "stale_view",
   string
 > = {
   in_flight: "Still sending this text. Refresh in a moment to see how it went.",
@@ -414,7 +419,12 @@ export const conversationReplyHeldMessages: Record<
     "Status unknown: I can't tell whether this text went out. Refresh to check the conversation before sending it again.",
   conflict: "Not sent: this draft was already used for a different text. Refresh the page and send it again.",
   number_changed: "Not sent: a new text arrived from another number. Refresh, check the number and send again.",
+  stale_view: "Not sent: this conversation is out of date. Check the latest texts (reload the page if needed) and send again.",
 };
+
+/** What Kyle reads when No reply needed, Convert or Add to Ticket was refused as `stale_view`. */
+export const staleTextsMessage =
+  "Nothing changed: this conversation is out of date. Check the latest texts (reload the page if needed) and try again.";
 
 export interface TextRetryInput {
   organizationId: string;
@@ -479,7 +489,8 @@ export type DismissPendingTextsResult =
   | { status: "archived" }
   /** Nothing left pending in the group: already archived, answered or converted. */
   | { status: "already_handled" }
-  | { status: "not_found" };
+  | { status: "not_found" }
+  | { status: "stale_view" };
 
 export interface ConvertPendingTextsInput {
   organizationId: string;
@@ -488,6 +499,8 @@ export interface ConvertPendingTextsInput {
   title: string | null;
   /** Kyle, who converted it (not the Ticket's author: a Text Ticket has none). */
   actor: DeskAuthor;
+  /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+  seen?: SeenTexts | null;
 }
 
 export type ConvertPendingTextsResult =
@@ -507,13 +520,17 @@ export type ConvertPendingTextsResult =
       ticketId: string;
       followUp?: () => Promise<void>;
     }
-  | { status: "not_found" };
+  | { status: "not_found" }
+  /** The group has texts the page didn't show. Nothing moved. */
+  | { status: "stale_view" };
 
 export interface AttachPendingTextsInput {
   organizationId: string;
   pendingGroupId: string;
   /** The client's Ticket to add the texts to. */
   ticketId: string;
+  /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+  seen?: SeenTexts | null;
 }
 
 export type AttachPendingTextsResult =
@@ -522,7 +539,9 @@ export type AttachPendingTextsResult =
   | { status: "already_in_ticket"; ticketId: string }
   | { status: "not_found" }
   /** No such Ticket, or it is another client's. */
-  | { status: "ticket_not_found" };
+  | { status: "ticket_not_found" }
+  /** The group has texts the page didn't show. Nothing moved. */
+  | { status: "stale_view" };
 
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
@@ -2107,7 +2126,7 @@ export function createTicketDesk(ports: DeskPorts) {
      * Ticket. It must still be saved to the client with texting on and not
      * opted out; there is no email fallback, so anything else is `not_sent`
      * with its reason. A sent reply is saved with its MessageSid and marks
-     * the client's Pending texts answered. A repeated `requestId` (a
+     * the client's Pending texts up to the newest one shown answered. A repeated `requestId` (a
      * double-submit) sends nothing new.
      */
     async replyInConversation(input: ConversationReplyInput): Promise<ConversationReplyResult> {
@@ -2118,6 +2137,7 @@ export function createTicketDesk(ports: DeskPorts) {
         body: input.body,
         authorId: input.author.id,
         expectedTo: input.expectedTo ?? null,
+        seen: input.seen ?? null,
         fromNumber: config.businessNumber,
         at,
       });
@@ -2125,7 +2145,8 @@ export function createTicketDesk(ports: DeskPorts) {
         case "duplicate":
           return repeatedClaim(claim);
         case "conflict":
-          return { status: "conflict" };
+        case "stale_view":
+          return { status: claim.status };
         case "number_changed":
           return { status: "number_changed", to: claim.to };
         case "no_number":
@@ -2194,8 +2215,10 @@ export function createTicketDesk(ports: DeskPorts) {
     async dismissPendingTexts(input: {
       organizationId: string;
       pendingGroupId: string;
+      /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+      seen?: SeenTexts | null;
     }): Promise<DismissPendingTextsResult> {
-      return { status: await store.archivePendingGroup(input) };
+      return { status: await store.archivePendingGroup({ ...input, seen: input.seen ?? null }) };
     },
 
     /**
@@ -2216,9 +2239,10 @@ export function createTicketDesk(ports: DeskPorts) {
         organizationId: input.organizationId,
         pendingGroupId: input.pendingGroupId,
         title,
+        seen: input.seen ?? null,
         at: nowIso(),
       });
-      if (converted.status === "not_found") return converted;
+      if (converted.status === "not_found" || converted.status === "stale_view") return converted;
       if (converted.status === "already_in_ticket") {
         // The texts are in a Ticket either way: a failed resume is left for
         // the daily sweep, never turned into an error.
@@ -2255,7 +2279,7 @@ export function createTicketDesk(ports: DeskPorts) {
      * as a client message does. No alert or client message. Safe to repeat.
      */
     async attachPendingTexts(input: AttachPendingTextsInput): Promise<AttachPendingTextsResult> {
-      const attached = await store.attachPendingGroup({ ...input, at: nowIso() });
+      const attached = await store.attachPendingGroup({ ...input, seen: input.seen ?? null, at: nowIso() });
       if (attached.status !== "attached") return attached;
       if (attached.previousStatus === "done") await reopenNotionTask(attached.ticket.id);
       return {

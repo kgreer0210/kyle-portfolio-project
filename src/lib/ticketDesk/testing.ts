@@ -15,6 +15,7 @@ import type {
   Clock,
   ClaimSendState,
   ConversationMessage,
+  SeenTexts,
   TextDeliveryStatus,
   DeliveryStatus,
   DeskConfig,
@@ -390,6 +391,23 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       entry.ticketId === null &&
       (entry.pendingState === "pending" || entry.pendingState === "answered" || entry.pendingState === "archived")
     );
+  }
+
+  /** Like desk_check_seen_texts; the array's order stands in for `(created_at, id)`. */
+  function checkSeen(organizationId: string, seen: SeenTexts | null | undefined) {
+    const inbound = conversationMessages.filter(
+      (entry) => entry.organizationId === organizationId && entry.direction === "in",
+    );
+    const index = seen ? inbound.findIndex((entry) => entry.id === seen.throughId) : -1;
+    const upTo = new Set(inbound.slice(0, index + 1).map((entry) => entry.id));
+    const check = index < 0 ? "invalid" : upTo.size === seen?.textCount ? "current" : "changed";
+    return { check, saw: (entry: ConversationMessage) => upTo.has(entry.id) };
+  }
+
+  /** Whether Convert or Add to Ticket refuses a group for what the page showed. */
+  function groupIsStale(organizationId: string, texts: ConversationMessage[], seen: SeenTexts | null | undefined) {
+    const { check, saw } = checkSeen(organizationId, seen);
+    return check === "invalid" || texts.some((entry) => check === "changed" || !saw(entry));
   }
 
   /** The Ticket a fully handled group's latest text went to. */
@@ -912,7 +930,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) entry.triage = { ...triage, flags: [...triage.flags] };
     },
 
-    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
+    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, seen, fromNumber, at }) {
       // One transaction, like desk_start_conversation_reply.
       const claimedId = replyRequests.get(requestId);
       const claimed = conversationMessages.find((entry) => entry.id === claimedId);
@@ -931,6 +949,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         .at(-1);
       const to = latest?.fromNumber;
       if (latest && to && expectedTo && to !== expectedTo) return { status: "number_changed" as const, to };
+      const view = checkSeen(organizationId, seen);
+      if (latest && to && view.check !== "current") return { status: "stale_view" as const };
       if (!latest || !to || !numberSavedTo(to, organizationId)) return { status: "no_number" as const };
       if (optedOutNow(to)) return { status: "opted_out" as const, to };
       if (contactPhones.some((entry) => entry.phoneE164 === to && entry.textingEnabled === false)) {
@@ -946,7 +966,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         createdAt: at,
       });
       replyRequests.set(requestId, saved.id);
-      replyAnswers.set(saved.id, pendingNow(organizationId));
+      const answers = pendingNow(organizationId);
+      replyAnswers.set(
+        saved.id,
+        conversationMessages.filter((entry) => answers.includes(entry.id) && view.saw(entry)).map((entry) => entry.id),
+      );
       return { status: "claimed" as const, conversationMessageId: saved.id, to };
     },
 
@@ -1080,12 +1104,15 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return removed;
     },
 
-    async archivePendingGroup({ organizationId, pendingGroupId }) {
+    async archivePendingGroup({ organizationId, pendingGroupId, seen }) {
       const group = conversationMessages.filter(
         (entry) => entry.organizationId === organizationId && entry.pendingGroupId === pendingGroupId,
       );
       if (group.length === 0) return "not_found" as const;
-      const pending = group.filter((entry) => entry.pendingState === "pending");
+      const view = checkSeen(organizationId, seen);
+      if (view.check === "invalid") return "stale_view" as const;
+      const pending = group.filter((entry) => entry.pendingState === "pending" && view.saw(entry));
+      if (view.check === "changed" && pending.length > 0) return "stale_view" as const;
       for (const entry of pending) entry.pendingState = "archived";
       return pending.length > 0 ? ("archived" as const) : ("already_handled" as const);
     },
@@ -1094,11 +1121,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return groupTexts(organizationId, pendingGroupId).map((entry) => ({ ...entry }));
     },
 
-    async convertPendingGroup({ organizationId, pendingGroupId, title, at }) {
+    async convertPendingGroup({ organizationId, pendingGroupId, title, seen, at }) {
       // One transaction under the client's intake lock, like desk_convert_pending_texts.
       const group = groupTexts(organizationId, pendingGroupId);
       if (group.length === 0) return { status: "not_found" as const };
       const texts = group.filter(inNoTicket);
+      if (groupIsStale(organizationId, texts, seen)) return { status: "stale_view" as const };
       if (texts.length === 0) return { status: "already_in_ticket" as const, ticketId: latestTicketOf(group) };
       const first = texts[0];
       const ticket = insertTicket({
@@ -1126,11 +1154,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return { status: "converted" as const, ticket: { ...tickets.get(ticket.id)! } };
     },
 
-    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
+    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, seen, at }) {
       // One transaction under the client's intake lock, like desk_attach_pending_texts.
       const group = groupTexts(organizationId, pendingGroupId);
       if (group.length === 0) return { status: "not_found" as const };
       const texts = group.filter(inNoTicket);
+      if (groupIsStale(organizationId, texts, seen)) return { status: "stale_view" as const };
       if (texts.length === 0) return { status: "already_in_ticket" as const, ticketId: latestTicketOf(group) };
       const ticket = tickets.get(ticketId);
       if (!ticket || ticket.organizationId !== organizationId) return { status: "ticket_not_found" as const };
@@ -1764,5 +1793,23 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
       ...config,
     },
   };
-  return { ...ports, desk: createTicketDesk(ports) };
+  const desk = createTicketDesk(ports);
+  // An Inbox action that names no `seen` acts from an up-to-date page.
+  // Pass `seen` (null included) to test what the desk does with it.
+  function upToDate<T extends { organizationId: string; seen?: SeenTexts | null }>(input: T): T {
+    if ("seen" in input) return input;
+    const inbound = ports.store.conversationFor(input.organizationId).filter((entry) => entry.direction === "in");
+    const newest = inbound.at(-1);
+    return { ...input, seen: newest ? { throughId: newest.id, textCount: inbound.length } : null };
+  }
+  return {
+    ...ports,
+    desk: {
+      ...desk,
+      replyInConversation: (input) => desk.replyInConversation(upToDate(input)),
+      dismissPendingTexts: (input) => desk.dismissPendingTexts(upToDate(input)),
+      convertPendingTexts: (input) => desk.convertPendingTexts(upToDate(input)),
+      attachPendingTexts: (input) => desk.attachPendingTexts(upToDate(input)),
+    } satisfies typeof desk,
+  };
 }

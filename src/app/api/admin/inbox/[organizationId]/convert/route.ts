@@ -1,9 +1,10 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { isRowId, parseJsonBody, rowId } from "@/lib/adminRouteInput";
+import { isRowId, parseJsonBody, rowId, seenTexts } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { TICKET_TITLE_MAX_LENGTH } from "@/components/crm/chat/types";
+import { staleTextsMessage } from "@/lib/ticketDesk/desk";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import { errorSummary } from "@/lib/safeError";
 
@@ -16,6 +17,7 @@ interface RouteParams {
 
 const bodySchema = z.object({
   pendingGroupId: rowId,
+  seen: seenTexts,
   /** Kyle's edited title; blank uses the first text's first line. */
   title: z.string().trim().max(TICKET_TITLE_MAX_LENGTH).nullish(),
 });
@@ -42,6 +44,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     const result = await createProductionTicketDesk().convertPendingTexts({
       organizationId,
       pendingGroupId: input.pendingGroupId,
+      seen: input.seen ?? null,
       title: input.title || null,
       actor: { id: context.user.id, email: context.profile.email ?? "" },
     });
@@ -56,6 +59,8 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         // A double-submit, or an earlier convert whose follow-up didn't finish: resume it.
         if (result.followUp) after(result.followUp);
         return NextResponse.json({ ticketId: result.ticketId });
+      case "stale_view":
+        return NextResponse.json({ error: staleTextsMessage, reason: result.status }, { status: 409 });
       case "not_found":
         return jsonError("Those texts no longer exist.", 404);
     }

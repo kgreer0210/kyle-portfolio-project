@@ -101,8 +101,10 @@ _Avoid_: New ticket, unread text
 
 **Pending group**:
 A client's Pending texts that arrived together, from the first one until
-Kyle acts on them. A reply, No reply needed, **Convert** or Add to Ticket
-handles the whole group, and the client's next text starts a new one.
+Kyle acts on them. **Convert** or Add to Ticket handles the whole group. A
+reply or No reply needed handles the texts Kyle's page showed; any that
+arrived after it loaded stay pending in the same group. Once none is
+pending, the client's next text starts a new group.
 _Avoid_: Thread, batch
 
 **Convert**:

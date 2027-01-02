@@ -3,7 +3,8 @@
 # Supabase Postgres container, then runs the database tests:
 # sms_consents.test.sql, ticket_desk.test.sql, bank_documents.test.sql,
 # inbound_email_alerts.test.sql, ticket_deliveries.test.sql and
-# text_intake_skips_logged.test.sql, then sms_consent_status.test.sql. Needs
+# text_intake_skips_logged.test.sql, sms_consent_status.test.sql, then
+# inbox_seen_texts.test.sql. Needs
 # Docker; never touches a real project. Usage: supabase/tests/run-ticket-desk-tests.sh
 # (If your docker group membership isn't active in this shell, use
 #  sg docker -c 'supabase/tests/run-ticket-desk-tests.sh'.)
@@ -86,4 +87,6 @@ echo "test text_intake_skips_logged.test.sql"
 psql_run < "$ROOT/supabase/tests/text_intake_skips_logged.test.sql"
 echo "test sms_consent_status.test.sql"
 psql_run < "$ROOT/supabase/tests/sms_consent_status.test.sql"
+echo "test inbox_seen_texts.test.sql"
+psql_run < "$ROOT/supabase/tests/inbox_seen_texts.test.sql"
 echo "All database tests passed."

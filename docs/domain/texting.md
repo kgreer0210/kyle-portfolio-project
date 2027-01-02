@@ -41,7 +41,9 @@ retries" below assumes this override. It then calls the desk's
   - `pending`: otherwise it is a Pending text in the client's current
     Pending group (`pending_group_id`: the group of the client's latest
     still-pending text, or a new one), for Kyle to handle in the Inbox
-    (see "Inbox" below). No Ticket, triage or Notion task.
+    (see "Inbox" below). No Ticket, triage or Notion task. A text left
+    pending because it arrived after Kyle's page loaded keeps that group
+    open, so the next text joins it.
   - `duplicate`: the `MessageSid` was already claimed; a retried webhook
     writes nothing.
   - `rerouted`: the number left that client after the desk's lookup (an
@@ -137,14 +139,16 @@ are no live updates. Every action is a route under
   out between the claim and the send is "Not sent" with its reason. A
   sent reply (or one whose send timed out and may have gone out) marks
   the client's Pending texts answered: those pending when it was claimed
-  (`answers_pending_ids`), so a text assigned from Unmatched while it
-  sends stays pending. A send stopped before Twilio (a failed re-check) is
+  and no newer than the newest text the page showed
+  (`answers_pending_ids`), so a text that arrived after the page loaded,
+  or one assigned from Unmatched while it sends, stays pending. A send stopped before Twilio (a failed re-check) is
   "Not sent". A text Twilio took is reported sent even if recording it
   fails (the record is tried twice); the row then has no MessageSid and
   reads "Status unknown". Outbound texts record the configured Business
   number as `from_number`.
-- `dismiss` → `dismissPendingTexts`: No reply needed archives the client's
-  current Pending group silently. Safe to repeat.
+- `dismiss` → `dismissPendingTexts`: No reply needed silently archives the
+  client's current Pending group, up to the newest text the page showed.
+  Safe to repeat.
 - `convert` → `convertPendingTexts`: Convert to Ticket opens a Text Ticket
   (editable title, `textTicketTitle` by default) from the group's texts
   that are in no Ticket (pending, answered or archived), in one
@@ -169,6 +173,25 @@ are no live updates. Every action is a route under
   the retry's claim is deleted and nothing is sent (`not_retryable`). A retried quick reply answers what the original
   answered (its `answers_pending_ids`), not texts that came in since; a
   retried Ticket reply doesn't mark Pending texts answered.
+
+Reply, No reply needed, Convert and Add to Ticket each carry what the page
+showed (`seen`): the ID of its newest client text and how many client texts
+the conversation had up to it. The database checks this under the client's
+intake lock, in `(created_at, id)` order (`desk_check_seen_texts`). A reply
+and No reply needed act only up to that text, so a newer one is still
+pending when the page refreshes. Convert and Add to Ticket always move the
+whole group, so they refuse while the group has a newer text. A text
+assigned from Unmatched keeps its received time and can land before that
+ID; the count then differs, and any action that would touch texts up to
+the ID is refused (a reply is refused either way). A missing ID, as from a
+tab opened before this shipped, or one that isn't a client text in that
+conversation is refused too. Each refusal changes and sends nothing and
+answers 409 `stale_view`; the page refreshes and keeps Kyle's draft or
+title. A repeated `requestId`, a changed reply number, and a Convert or
+Add to Ticket of a group already in a Ticket keep their earlier answers.
+`20270102194070_inbox_seen_texts.sql` adds these overloads and must be
+applied before this code is deployed; the older overloads stay for the
+code deployed before it.
 
 The action bar (Convert to Ticket, Add to Ticket, and while pending No
 reply needed) acts on the client's current Pending group (the group of

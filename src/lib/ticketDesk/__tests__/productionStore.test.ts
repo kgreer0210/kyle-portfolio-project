@@ -337,6 +337,8 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
       p_at: start.at,
       p_expected_to: start.expectedTo,
       p_from_number: start.fromNumber,
+      p_seen_through_id: null,
+      p_seen_count: null,
     });
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
@@ -394,6 +396,8 @@ describe("Supabase ticket store: Inbox quick replies and No reply needed", () =>
     expect(rpc).toHaveBeenCalledWith("desk_archive_pending_group", {
       p_organization_id: "o",
       p_pending_group_id: "g",
+      p_seen_through_id: null,
+      p_seen_count: null,
     });
     expect(rpc).toHaveBeenCalledTimes(1);
   });
@@ -496,6 +500,8 @@ describe("Supabase ticket store: Convert to Ticket and Add to Ticket", () => {
       p_pending_group_id: "g",
       p_title: "Form",
       p_at: claim.receivedAt,
+      p_seen_through_id: null,
+      p_seen_count: null,
     });
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(from).not.toHaveBeenCalled();
@@ -530,6 +536,8 @@ describe("Supabase ticket store: Convert to Ticket and Add to Ticket", () => {
       p_pending_group_id: "g",
       p_ticket_id: ticketRow.id,
       p_at: claim.receivedAt,
+      p_seen_through_id: null,
+      p_seen_count: null,
     });
     expect(rpc).toHaveBeenCalledTimes(1);
   });

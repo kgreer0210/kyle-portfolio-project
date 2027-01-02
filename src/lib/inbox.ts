@@ -8,7 +8,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ticketStatusLabels } from "@/lib/crm";
 import { safeOperationError } from "@/lib/safeError";
-import type { ConversationDeliveryStatus, PendingTextState } from "@/lib/ticketDesk/ports";
+import type { ConversationDeliveryStatus, PendingTextState, SeenTexts } from "@/lib/ticketDesk/ports";
 import { textTicketTitle } from "@/lib/ticketDesk/rules";
 import type { TicketStatus } from "@/types/crm";
 
@@ -79,6 +79,12 @@ export interface InboxConversation {
    * when it sends.
    */
   replyNumber: string | null;
+  /**
+   * The newest client text shown and how many came up to it. Every action
+   * carries it, so none touches a text that arrived after the page loaded.
+   * Null when the client has no text.
+   */
+  seen: SeenTexts | null;
   /** The client's current pending group (No reply needed archives it), if any. */
   pendingGroupId: string | null;
   /**
@@ -220,6 +226,39 @@ export async function listClientTicketOptions(
 
 /** The most texts a conversation page shows (the latest ones). */
 export const CONVERSATION_TEXT_LIMIT = 200;
+
+/**
+ * What the page showed, from the window's rows (newest first, in the
+ * database's order). Client texts only: an unfinished reply can vanish.
+ */
+async function seenTextsOf(
+  supabase: AdminReader,
+  organizationId: string,
+  rows: Array<{ id: string; direction: "in" | "out" }>,
+): Promise<SeenTexts | null> {
+  const shown = rows.filter((row) => row.direction === "in");
+  if (rows.length < CONVERSATION_TEXT_LIMIT) {
+    return shown[0] ? { throughId: shown[0].id, textCount: shown.length } : null;
+  }
+  // The window was cut: count the older client texts too.
+  const all = await readAll<{ id: string }>((from, to) =>
+    supabase
+      .from("text_conversation_messages")
+      .select("id")
+      .eq("organization_id", organizationId)
+      .eq("direction", "in")
+      .order("created_at")
+      .order("id")
+      .range(from, to),
+  );
+  if (shown.length === 0) {
+    const newest = all.at(-1);
+    return newest ? { throughId: newest.id, textCount: all.length } : null;
+  }
+  const oldestShown = shown[shown.length - 1].id;
+  const older = Math.max(all.findIndex((row) => row.id === oldestShown), 0);
+  return { throughId: shown[0].id, textCount: older + shown.length };
+}
 
 function one<T>(value: T | T[] | null | undefined): T | null {
   if (Array.isArray(value)) return value[0] ?? null;
@@ -374,6 +413,7 @@ export async function loadInboxConversation(
     organizationName: (organization.data as { name: string }).name,
     texts: oldestFirst,
     replyNumber,
+    seen: await seenTextsOf(supabase, organizationId, rows),
     pendingGroupId,
     ...textGroupsOf(
       openTexts,
