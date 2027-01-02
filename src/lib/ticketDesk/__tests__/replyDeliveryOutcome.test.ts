@@ -287,6 +287,7 @@ describe("ticket desk: retrying failed Done notices", () => {
     await markDone(world, ticket.id);
     await world.desk.recordClientReply({ ticketId: ticket.id, author: jane, body: "One more thing", channel: "portal" });
     world.mailer.refusing = [];
+    nextDay(world);
     await markDone(world, ticket.id);
 
     await sweep(world);

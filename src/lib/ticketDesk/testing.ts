@@ -1248,11 +1248,14 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       };
       if (row.kind === "done") {
         const earlier = deliveries.filter((entry) => entry.ticketId === row.ticketId && entry.kind === "done");
+        if (earlier.some((entry) => Date.parse(entry.doneAt!) === Date.parse(row.doneAt!))) return;
         if (earlier.some((entry) => Date.parse(entry.doneAt!) > Date.parse(row.doneAt!))) {
           if (row.status === "failed") row.status = "cancelled";
         } else {
           for (const entry of earlier) {
-            if (entry.status === "failed") Object.assign(entry, { status: "cancelled", updatedAt: at });
+            if (entry.status === "failed" && Date.parse(entry.doneAt!) < Date.parse(row.doneAt!)) {
+              Object.assign(entry, { status: "cancelled", updatedAt: at });
+            }
           }
         }
       }

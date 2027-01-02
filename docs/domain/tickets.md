@@ -145,8 +145,10 @@ recorded as a failure, as is a refused email to either audience. The reply
 stays saved and the route still answers `201`. A client with nobody to
 reach is recorded as `no_recipients`. Logged tickets, internal notes and
 copies of a client's own reply get no record, and messages from before this
-table have none. If the outcome itself can't be saved after two tries, that
-is only logged.
+table have none. Saving an outcome is tried twice and is idempotent: a
+repeat for the same reply, or for the same Done of a Ticket, changes
+nothing, so a lost response never cancels or duplicates a Done notice. If
+the outcome still can't be saved after two tries, that is only logged.
 
 The admin Ticket chat shows a failed reply as Not delivered with Try again.
 When the provider may have taken it (`providerOutcomeUncertain`), it shows
@@ -164,8 +166,11 @@ notice is retried only while the Ticket is still in that same Done, and is
 cancelled otherwise. The claim makes sure two runs never send it twice. A
 notice whose text or email may have gone out is never retried
 automatically, a retry whose text may have gone out stops without emailing,
-and a retry whose request died is never taken over. Apply
-`20270102194030_ticket_deliveries.sql` before deploying this code.
+and a retry whose request died is never taken over. Recording a Done
+notice cancels failed notices for earlier Dones of that Ticket, and one
+recorded after a newer Done's notice is cancelled itself. Apply
+`20270102194030_ticket_deliveries.sql` and
+`20270102194080_done_notice_record_once.sql` before deploying this code.
 
 ## Logged tickets
 

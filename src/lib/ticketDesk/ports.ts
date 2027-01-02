@@ -447,8 +447,9 @@ export interface TicketStore {
 
   /**
    * Record the first attempt's outcome for a reply or a Done notice
-   * (`ticket_deliveries`, admin-only). A repeat for the same message writes
-   * nothing. A new Done notice cancels the Ticket's earlier failed ones.
+   * (`ticket_deliveries`, admin-only). A repeat for the same message, or
+   * for the same Done, writes nothing. A new Done notice cancels the
+   * Ticket's earlier failed ones.
    */
   recordDelivery(input: NewDelivery): Promise<void>;
   /**
