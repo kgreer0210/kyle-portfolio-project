@@ -25,10 +25,11 @@ const MAX_BODY_BYTES = 4 * 1024;
 
 // Opening, starting and finishing one upload is a handful of calls; this
 // leaves room for retries and a shared office address while stopping a
-// script guessing secrets (which are 256-bit anyway).
+// script guessing secrets (which are 256-bit anyway). Each window has its
+// own bucket, as in the chat: a shared key would merge their counters.
 const RATE_LIMITS = [
-  { limit: 20, windowSeconds: 60 },
-  { limit: 60, windowSeconds: 60 * 60 },
+  { bucket: "bank-upload-ip-m", limit: 20, windowSeconds: 60 },
+  { bucket: "bank-upload-ip-h", limit: 60, windowSeconds: 60 * 60 },
 ];
 
 const memoryLimiter = createMemoryRateLimiter();
@@ -66,7 +67,7 @@ export async function bankUploadRateLimit(request: NextRequest): Promise<number 
   const ip = getClientIp(request.headers);
   const ipHash = hashForBucket(hashSecret, "bank-upload-ip", ip ? ipBucketKey(ip) : "unknown");
   return longestDenial(
-    await limiter.hit(RATE_LIMITS.map((limit) => ({ key: `bank-upload-ip:${ipHash}`, ...limit }))),
+    await limiter.hit(RATE_LIMITS.map(({ bucket, ...limit }) => ({ key: `${bucket}:${ipHash}`, ...limit }))),
   );
 }
 
