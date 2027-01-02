@@ -191,7 +191,9 @@ longer make one, so only assignments from before the Inbox have
 resumed. Follow-ups are claimed with `desk_claim_ticket_follow_up` (a
 10-minute lease). Triage's result is saved on the follow-up
 (`ticket_follow_ups.triage`) before the Ticket is marked triaged, so a
-resume after triage still has the Notion summary. The triage port tells
+resume after triage still has the Notion summary. A resume keeps any
+priority or category Kyle set on the Ticket meanwhile (see the triage rules
+in `docs/domain/tickets.md`). The triage port tells
 triage that is off from triage that failed: `null` means off
 (`OPENROUTER_API_KEY` is unset), and `"failed"` or a throw means the model
 call failed or returned unusable output. The follow-up is marked

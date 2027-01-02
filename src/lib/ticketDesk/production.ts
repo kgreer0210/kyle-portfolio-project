@@ -215,6 +215,11 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (options?.expectedRevision) {
         query = query.eq("updated_at", options.expectedRevision);
       }
+      if (options?.expectedTriageFields) {
+        const { priority, category } = options.expectedTriageFields;
+        query = query.eq("priority", priority);
+        query = category === null ? query.is("category", null) : query.eq("category", category);
+      }
       const { data, error } = await query.select("id").maybeSingle();
       if (error) throw safeOperationError("updateTicket", error);
       return Boolean(data);

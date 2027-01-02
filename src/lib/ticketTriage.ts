@@ -149,19 +149,15 @@ export function resolveTriagedPriority(
 }
 
 /**
- * Fill the category when the client left it blank ("General"); override an
- * explicit client choice only when the model is highly confident.
+ * Fill a blank category. Every Ticket opens without one, so a category
+ * already there before triage was set by Kyle and is kept, however
+ * confident the model is.
  */
 export function resolveTriagedCategory(
-  clientCategory: TicketCategory | null,
+  currentCategory: TicketCategory | null,
   suggested: TicketCategory,
-  confidence: TicketTriage["category_confidence"],
-): TicketCategory | null {
-  if (!clientCategory) {
-    return suggested;
-  }
-
-  return confidence === "high" ? suggested : clientCategory;
+): TicketCategory {
+  return currentCategory ?? suggested;
 }
 
 /**

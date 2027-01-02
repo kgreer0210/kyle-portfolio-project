@@ -646,6 +646,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (options?.expectedRevision && ticket.revision !== options.expectedRevision) {
         return false;
       }
+      const expected = options?.expectedTriageFields;
+      if (expected && (ticket.priority !== expected.priority || ticket.category !== expected.category)) {
+        return false;
+      }
       patchTicket(ticketId, patch);
       return true;
     },

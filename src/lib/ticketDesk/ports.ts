@@ -235,12 +235,18 @@ export interface TicketStore {
    * Apply a patch. With `expectedStatus`, only applies if the Ticket is still
    * in that state (so a race can't apply a change twice); with
    * `expectedRevision`, only if the Ticket hasn't changed at all since it
-   * was read. Returns whether the patch was applied.
+   * was read; with `expectedTriageFields`, only if its priority and
+   * category still hold those values (checked in the same statement as
+   * the write). Returns whether the patch was applied.
    */
   updateTicket(
     ticketId: string,
     patch: TicketPatch,
-    options?: { expectedStatus?: TicketStatus; expectedRevision?: string },
+    options?: {
+      expectedStatus?: TicketStatus;
+      expectedRevision?: string;
+      expectedTriageFields?: Pick<DeskTicket, "priority" | "category">;
+    },
   ): Promise<boolean>;
   /**
    * Who client emails go to: the organization's portal members plus its

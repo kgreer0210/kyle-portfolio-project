@@ -91,7 +91,15 @@ ticket creation. The triage port reports a failure (`"failed"`, or a throw)
 apart from triage being off (`null`), so a durable follow-up retries only
 the failure (see "Inbox" in `docs/domain/texting.md`). For a Ticket opened
 by Convert, triage reads every text of the Pending group that moved into
-it, so the Notion summary covers more than the first text. Never return internal notes to a client. The editable rubric
+it, so the Notion summary covers more than the first text. Every Ticket
+opens with normal priority and no category, so any other value before
+triage is Kyle's and is kept, on the first run and on a resume: triage
+raises only an untouched priority and fills only a blank category, however
+confident the model is. It reads both fields again after the model answers
+and writes only if they still hold what it read (`expectedTriageFields` on
+`updateTicket`, checked in the same statement), deciding again up to three
+times when Kyle edits in between. The note and the Relay alert flags show
+what was saved. Never return internal notes to a client. The editable rubric
 is `src/data/knowledge/ticket-triage.md`.
 
 ### Notion sync

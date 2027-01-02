@@ -167,6 +167,15 @@ export type SetTicketStateResult =
  */
 const MAX_ROUTING_ATTEMPTS = 3;
 
+/**
+ * The priority every Ticket opens with, here and in
+ * `desk_convert_pending_texts`. Clients choose neither priority nor
+ * category, so any other value before triage was set by Kyle.
+ */
+const NEW_TICKET_PRIORITY = "normal";
+/** How many times triage's result is decided again when Kyle edits the Ticket just before the write. */
+const MAX_TRIAGE_SAVE_ATTEMPTS = 3;
+
 /** Resets one claim holder runs when client reopens keep asking for another. */
 const MAX_NOTION_RESET_ROUNDS = 3;
 /**
@@ -678,32 +687,47 @@ export function createTicketDesk(ports: DeskPorts) {
       if (!analysis) return { summary: null, complete: true };
       const result = analysis.triage;
 
-      const appliedPriority = resolveTriagedPriority(ticket.priority, result.suggested_priority);
-      const appliedCategory = resolveTriagedCategory(
-        ticket.category,
-        result.suggested_category,
-        result.category_confidence,
-      );
+      // Kyle may have set either field since the Ticket opened, even before
+      // a resume read it, so both are read again now. The write applies only
+      // if they still hold what was read; otherwise they are decided again.
+      let summary: TriageEmailSummary | null = null;
+      for (let attempt = 0; !summary && attempt < MAX_TRIAGE_SAVE_ATTEMPTS; attempt += 1) {
+        const current = await store.getTicket(ticket.id);
+        if (!current) break;
 
-      const summary: TriageEmailSummary = {
-        summary: result.summary,
-        appliedPriority,
-        appliedCategory,
-        missingInfo: result.missing_info,
-        clarifyingQuestions: result.clarifying_questions,
-        workScope: result.work_scope,
-        billingAssessment: assessBillability(billingType, result.work_scope),
-        likelyOutOfScope: analysis.hasScope ? result.likely_out_of_scope : null,
-      };
-      if (persist) await persist(summary);
+        const priorityUntouched =
+          ticket.priority === NEW_TICKET_PRIORITY && current.priority === NEW_TICKET_PRIORITY;
+        const candidate: TriageEmailSummary = {
+          summary: result.summary,
+          appliedPriority: priorityUntouched
+            ? resolveTriagedPriority(current.priority, result.suggested_priority)
+            : current.priority,
+          appliedCategory:
+            ticket.category === null
+              ? resolveTriagedCategory(current.category, result.suggested_category)
+              : current.category,
+          missingInfo: result.missing_info,
+          clarifyingQuestions: result.clarifying_questions,
+          workScope: result.work_scope,
+          billingAssessment: assessBillability(billingType, result.work_scope),
+          likelyOutOfScope: analysis.hasScope ? result.likely_out_of_scope : null,
+        };
+        if (persist) await persist(candidate);
 
+        const saved = await store.updateTicket(
+          ticket.id,
+          {
+            ...(candidate.appliedPriority === current.priority ? {} : { priority: candidate.appliedPriority }),
+            ...(candidate.appliedCategory === current.category ? {} : { category: candidate.appliedCategory }),
+            aiTriagedAt: nowIso(),
+          },
+          { expectedTriageFields: { priority: current.priority, category: current.category } },
+        );
+        if (saved) summary = candidate;
+      }
       // The note and alert must not claim a priority that was never saved.
-      const saved = await store.updateTicket(ticket.id, {
-        priority: appliedPriority,
-        category: appliedCategory,
-        aiTriagedAt: nowIso(),
-      });
-      if (!saved) return { summary: null, complete: false };
+      if (!summary) return { summary: null, complete: false };
+      const { appliedPriority, appliedCategory } = summary;
 
       // Internal note; last activity is intentionally not bumped.
       await store
@@ -1645,7 +1669,7 @@ export function createTicketDesk(ports: DeskPorts) {
         type: "request",
         channel: "portal",
         // Clients describe what they need; triage (and Kyle) set the rest.
-        priority: "normal",
+        priority: NEW_TICKET_PRIORITY,
         category: null,
         title: input.title,
         description: input.description,
@@ -1736,7 +1760,7 @@ export function createTicketDesk(ports: DeskPorts) {
         createdBy: null,
         type: "request",
         channel: "logged",
-        priority: "normal",
+        priority: NEW_TICKET_PRIORITY,
         category: null,
         title: input.title,
         description: input.sharedText,
