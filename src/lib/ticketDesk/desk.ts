@@ -873,7 +873,7 @@ export function createTicketDesk(ports: DeskPorts) {
    * - a claim whose request died (past the lease, no task ID): unknown, so
    *   Kyle is told once.
    * A Notion failure never undoes the Ticket. Returns false only when the
-   * task is still owed (a follow-up then stays open); true when it exists,
+   * task or that notice is still owed (a follow-up then stays open); true when it exists,
    * was made, sync is off, or Kyle was told to check.
    */
   /**
@@ -999,17 +999,17 @@ export function createTicketDesk(ports: DeskPorts) {
   async function startNotionTask(ticket: DeskTicket, triageSummary: string | null): Promise<boolean> {
     try {
       if (await store.getTicketNotionTask(ticket.id)) return true;
+      // Read before claiming: a failed read must not leave a claim behind.
+      const clientPageId = await store.getOrganizationNotionClient(ticket.organizationId);
       const claim = await store.startNotionTaskCreate(ticket.id, nowIso());
       if (claim.status === "attempted") return settleEarlierNotionCreate(ticket, claim);
-      const clientPageId = await store.getOrganizationNotionClient(ticket.organizationId);
       let created: { taskId: string } | null;
       try {
         created = await notion.createTask({ ticket, triageSummary, clientPageId });
       } catch (error) {
         if (providerOutcomeUncertain(error)) {
           logNotionFailure("task create (outcome unknown)")(error);
-          await tellKyleNotionCreateUncertain(ticket);
-          return true;
+          return await tellKyleNotionCreateUncertain(ticket);
         }
         await store.releaseNotionTaskCreate(ticket.id).catch(logNotionFailure("task create release"));
         throw error;
@@ -1053,14 +1053,19 @@ export function createTicketDesk(ports: DeskPorts) {
     if (claim.uncertainNoticed) return true;
     // Another request may still be waiting on Notion: leave it to finish.
     if (clock.now().getTime() - Date.parse(claim.attemptedAt) < NOTION_CREATE_LEASE_MS) return false;
-    await tellKyleNotionCreateUncertain(ticket);
-    return true;
+    return tellKyleNotionCreateUncertain(ticket);
   }
 
-  async function tellKyleNotionCreateUncertain(ticket: DeskTicket) {
-    if (await store.markNotionTaskCreateUncertain(ticket.id, nowIso())) {
-      await noticeToKyle(notionTaskUncertainNotice(ticket.number));
-    }
+  /**
+   * Tell Kyle to check Notion, and mark the claim only after that. Returns
+   * false, leaving the claim unmarked, when the notice didn't go out, so a
+   * later run sends it. A notice that may have gone out, or that can't be
+   * sent at all, settles the claim like a sent one.
+   */
+  async function tellKyleNotionCreateUncertain(ticket: DeskTicket): Promise<boolean> {
+    if ((await noticeToKyle(notionTaskUncertainNotice(ticket.number))) === "failed") return false;
+    await store.markNotionTaskCreateUncertain(ticket.id, nowIso());
+    return true;
   }
 
   /**
@@ -1208,11 +1213,24 @@ export function createTicketDesk(ports: DeskPorts) {
     return "sent";
   }
 
-  /** Text Kyle a notice (not an alert: it is never logged). */
-  async function noticeToKyle(body: string) {
+  /**
+   * Text Kyle a notice (not an alert: it is never logged). Returns the same
+   * outcomes as `sendRelayAlert`. Never throws.
+   */
+  async function noticeToKyle(body: string): Promise<RelayAlertOutcome> {
     const to = config.kylePersonalPhone;
-    if (!to) return;
-    await sms.send({ to, body }).catch(logFailure("Relay notice failed"));
+    if (!to) return "not_due";
+    try {
+      const sent = await sms.send({ to, body });
+      return sent.optedOut || sent.textingOff ? "not_due" : "sent";
+    } catch (error) {
+      if (sendMayHaveGoneOut(error)) {
+        logFailure("Relay notice outcome unknown")(error);
+        return "uncertain";
+      }
+      logFailure("Relay notice failed")(error);
+      return "failed";
+    }
   }
 
   /**

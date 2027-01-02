@@ -451,7 +451,7 @@ export interface TicketStore {
   recordNotionTaskCreated(ticketId: string, taskId: string): Promise<void>;
   /**
    * The create's outcome is unknown (a timeout, or a claim whose request
-   * died): mark it so Kyle is told once. Returns false when it was already
+   * died): mark it, after telling Kyle, so he is told once. Returns false when it was already
    * marked or the task's ID is known.
    */
   markNotionTaskCreateUncertain(ticketId: string, at: string): Promise<boolean>;

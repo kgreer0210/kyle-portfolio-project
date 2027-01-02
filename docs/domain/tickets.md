@@ -112,11 +112,20 @@ creates it in `announceNewTicket`, the shared follow-up every new Ticket runs
 (Portal and Text); any new Ticket entry point must use it too. A Ticket
 gets at most one task, even when Notion's answer is lost: the create is
 claimed in `ticket_notion_task_creates` right before the call, and the claim
-is given back only when Notion refused it. A task made whose link
+is given back only when Notion refused it. The client's Notion link is read
+before the claim is taken, so a failed read leaves no claim and a later run
+can still create the task. A task made whose link
 (`ticket_notion_tasks`) failed to save keeps its ID on the claim and is
 linked by a later run, never created again. A timeout, or a claim past the
 10-minute lease with no task ID, is unknown: the desk never creates again
-and texts Kyle once to check Notion. A client
+and texts Kyle once to check Notion. The claim is marked as noticed
+(`uncertain_at`) only after that text is sent. If the text definitely
+didn't go out (Twilio refused it, or the opt-out check failed), the claim
+stays unmarked and the follow-up stays open, so a later run sends it. A
+text that may have gone out (a timeout) counts as sent, as does one the
+disabled gateway only logs, and the claim is also settled when Kyle's
+phone is unset, opted out or has texting off. If marking fails after the
+send, a later run may text him again. A client
 message on a Done Ticket (a portal or email reply, or a text that reopens it)
 sets the task back to To do. Nothing else syncs.
 
