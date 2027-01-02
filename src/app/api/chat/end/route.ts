@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ChatStorageError, getConversationTranscript } from "@/lib/chatStorage";
 import { extractEmails } from "@/lib/chatContact";
-import { finalizeChatConversation } from "@/lib/chatDigestDelivery";
+import { addLateChatEmail, finalizeChatConversation } from "@/lib/chatDigestDelivery";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -57,16 +57,26 @@ export async function POST(req: NextRequest) {
         { status: 404 },
       );
     }
-    if (conversation.status !== "active" || conversation.endedAt !== null) {
+    // Only fills a gap: an email captured during the chat wins.
+    const visitorEmail = extractEmails(text(body.visitorEmail))[0] || null;
+    // The sweep may have ended the chat while the visitor's tab stayed open.
+    // The answer is the same either way, so it reveals nothing stored.
+    const alreadyEnded = async () => {
+      if (visitorEmail && !conversation.visitorEmail) {
+        await addLateChatEmail(conversationId, visitorEmail);
+      }
       return NextResponse.json({ ok: true, alreadyEnded: true });
+    };
+
+    if (conversation.status !== "active" || conversation.endedAt !== null) {
+      return await alreadyEnded();
     }
 
     const result = await finalizeChatConversation({
       conversationId,
       status: body.status === "abandoned" ? "abandoned" : "completed",
       visitorName: text(body.visitorName).trim().slice(0, 100) || null,
-      // Only fills a gap: an email captured during the chat wins.
-      visitorEmail: extractEmails(text(body.visitorEmail))[0] || null,
+      visitorEmail,
     });
 
     switch (result.outcome) {
@@ -76,7 +86,7 @@ export async function POST(req: NextRequest) {
           { status: 404 },
         );
       case "already_ended":
-        return NextResponse.json({ ok: true, alreadyEnded: true });
+        return await alreadyEnded();
       case "empty":
         return NextResponse.json({ ok: true, scored: false });
       case "claimed":

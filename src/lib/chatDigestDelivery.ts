@@ -32,6 +32,8 @@ const DB_TIMEOUT_MS = 5_000;
 const LOAD_TIMEOUT_MS = 10_000;
 /** Earlier conversations whose messages give a continuation its context. */
 const MAX_EARLIER_CONVERSATIONS = 5;
+/** How long after the end a visitor's open tab may still add an email. */
+const LATE_EMAIL_WINDOW_SECONDS = 7 * 24 * 60 * 60;
 
 type DigestStatus = "pending" | "sent" | "not_configured" | "exhausted";
 
@@ -40,6 +42,8 @@ interface Claim {
   attempts: number;
   scoring_done: boolean;
   scoring: ChatLeadScoring | null;
+  /** Set when this digest is sent again to carry an email left late. */
+  late_email_base?: number | null;
   last_error: string | null;
 }
 
@@ -53,7 +57,8 @@ async function rpc(db: SupabaseClient, name: string, args: Record<string, unknow
 
 /**
  * Read only after the conversation ended, when its messages and contact
- * details can no longer change, so every retry builds the same digest.
+ * details can no longer change, so every retry builds the same digest. The
+ * one exception, a late email, takes over the claim and uses its own key.
  */
 async function loadDigestSource(id: string): Promise<{
   conversation: ChatConversationRecord;
@@ -114,7 +119,7 @@ async function sendClaimed(db: SupabaseClient, claim: Claim) {
       transcript: messages.map((m) => ({ role: m.role, content: m.content })),
       scoring,
     },
-    { idempotencyKey: `chat-digest/${id}` },
+    { idempotencyKey: claim.late_email_base != null ? `chat-digest/${id}/late-email` : `chat-digest/${id}` },
   );
   // An earlier attempt failed, so losing the configuration must not quietly
   // close the delivery.
@@ -192,23 +197,54 @@ export async function finalizeChatConversation(input: {
     throw new ChatStorageError("write", "BAD_RESULT");
   }
 
-  try {
-    const { status, scored } = await runClaimed(db, {
+  return {
+    outcome,
+    ...(await runFirstAttempt(db, {
       conversation_id: input.conversationId,
       attempts: claim.attempt,
       scoring_done: false,
       scoring: null,
       last_error: null,
-    });
-    return { outcome, scored, digest: status };
+    })),
+  };
+}
+
+async function runFirstAttempt(db: SupabaseClient, claim: Claim) {
+  try {
+    const { status, scored } = await runClaimed(db, claim);
+    return { scored, digest: status };
   } catch (error) {
     // The claim runs out with its lease.
     console.error("[chat-digest] could not finish attempt", {
-      conversationId: input.conversationId,
+      conversationId: claim.conversation_id,
       ...errorSummary(error),
     });
-    return { outcome, scored: false, digest: "pending" };
+    return { scored: false, digest: "pending" as const };
   }
+}
+
+/**
+ * Records an email left after the conversation ended and sends the digest
+ * again with it. The database allows this once per conversation and never
+ * replaces a captured email. Throws ChatStorageError when it could not be
+ * recorded.
+ */
+export async function addLateChatEmail(conversationId: string, visitorEmail: string): Promise<void> {
+  const db = createAdminSupabaseClient();
+  let rows: Claim[] | null;
+  try {
+    rows = (await rpc(db, "add_late_chat_email", {
+      p_conversation_id: conversationId,
+      p_visitor_email: visitorEmail,
+      p_window_seconds: LATE_EMAIL_WINDOW_SECONDS,
+      p_lease_seconds: LEASE_SECONDS,
+    })) as Claim[] | null;
+  } catch (error) {
+    const summary = errorSummary(error);
+    console.error("[chat-digest] late email failed", summary);
+    throw new ChatStorageError("write", summary.code);
+  }
+  if (rows?.[0]) await runFirstAttempt(db, rows[0]);
 }
 
 export interface ChatDigestSweepResult {

@@ -249,7 +249,9 @@ hour and retries digests that failed, up to five attempts. Because that cron
 is daily, such a digest can arrive up to a day late. Apply
 `20270102195100_chat_digest_deliveries.sql` before deploying; without it
 `/api/chat/end` answers 503 and the sweep fails. Conversations created before
-that migration are never swept.
+that migration are never swept. An email left in the widget's form after
+the conversation ended is saved once, if none was captured, and the digest
+is sent again with it.
 
 ### Contact form delivery
 

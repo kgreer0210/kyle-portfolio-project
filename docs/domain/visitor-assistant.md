@@ -72,6 +72,13 @@ send, so retries repeat the same email under `chat-digest/<id>`. The
 five attempts and ends conversations idle for an hour. It skips conversations
 created before `20270102195100_chat_digest_deliveries.sql`.
 
+A visitor may leave an email in the widget's form after the sweep ended the
+conversation. When `/api/chat/end` then receives it, `add_late_chat_email`
+saves it and the digest goes out again under
+`chat-digest/<id>/late-email`. That happens at most once per conversation,
+within seven days of its end, and only when the conversation had a tracked
+digest and no email. The answer is the same whether or not it was saved.
+
 The three streaming AI routes (`/api/chat`, the ticket assistant and the
 reply draft) answer through `modelTextStreamResponse` in
 `src/lib/modelTextStream.ts`. It waits for the model's first text before it

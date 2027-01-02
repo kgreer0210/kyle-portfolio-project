@@ -30,6 +30,7 @@ export interface FakeDigest extends Row {
   lease_expires_at: string | null;
   scoring_done: boolean;
   scoring: Row | null;
+  late_email_base: number | null;
   last_error: string | null;
 }
 
@@ -58,6 +59,7 @@ export function createFakeChatDb() {
       lease_expires_at: null,
       scoring_done: false,
       scoring: null,
+      late_email_base: null,
       last_error: null,
     };
     digests.push(row);
@@ -113,7 +115,28 @@ export function createFakeChatDb() {
         d.lease_expires_at !== null,
     );
 
+  const used = (d: FakeDigest) => d.attempts - (d.late_email_base ?? 0);
+
   const rpc: Record<string, (args: Row) => unknown> = {
+    add_late_chat_email(args) {
+      const now = Date.parse(String(args.p_now));
+      const c = find(args.p_conversation_id);
+      const d = digestOf(args.p_conversation_id);
+      if (!args.p_visitor_email || !c || !d) return [];
+      if (d.status === "open" || d.status === "skipped" || d.late_email_base !== null) return [];
+      if (c.visitor_email || !c.ended_at) return [];
+      if (Date.parse(c.ended_at) <= now - Number(args.p_window_seconds) * 1000) return [];
+      c.visitor_email = String(args.p_visitor_email);
+      Object.assign(d, {
+        late_email_base: d.attempts,
+        attempts: d.attempts + 1,
+        status: "pending",
+        last_error: null,
+        next_attempt_at: iso(now),
+        lease_expires_at: iso(now + Number(args.p_lease_seconds) * 1000),
+      });
+      return [d];
+    },
     finalize_chat_conversation(args) {
       const c = find(args.p_conversation_id);
       if (!c) return { outcome: "not_found" };
@@ -130,7 +153,7 @@ export function createFakeChatDb() {
       const free = (d: FakeDigest) =>
         d.status === "pending" && (d.lease_expires_at === null || Date.parse(d.lease_expires_at) <= now);
       for (const d of digests) {
-        if (free(d) && d.attempts >= max) Object.assign(d, { status: "exhausted", lease_expires_at: null });
+        if (free(d) && used(d) >= max) Object.assign(d, { status: "exhausted", lease_expires_at: null });
       }
       const due = digests.find((d) => free(d) && Date.parse(d.next_attempt_at) <= now);
       if (due) {
@@ -167,7 +190,7 @@ export function createFakeChatDb() {
         d.status = result;
         d.last_error = null;
       } else {
-        d.status = d.attempts >= Number(args.p_max_attempts) ? "exhausted" : "pending";
+        d.status = used(d) >= Number(args.p_max_attempts) ? "exhausted" : "pending";
         d.last_error = String(args.p_error);
       }
       d.lease_expires_at = null;

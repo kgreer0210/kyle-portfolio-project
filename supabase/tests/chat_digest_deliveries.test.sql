@@ -24,7 +24,8 @@ begin
       select oid::regprocedure::text from pg_proc
       where pronamespace = 'public'::regnamespace
         and proname in ('chat_messages_require_active', 'chat_conversations_track_digest',
-          'finalize_chat_conversation', 'claim_chat_digest', 'save_chat_digest_scoring', 'finish_chat_digest')
+          'finalize_chat_conversation', 'claim_chat_digest', 'save_chat_digest_scoring', 'finish_chat_digest',
+          'add_late_chat_email')
     loop
       assert not has_function_privilege(v_role, v_fn, 'execute'), 'access: ' || v_fn;
     end loop;
@@ -48,6 +49,7 @@ declare
   v_other uuid;
   v_row public.chat_digest_deliveries;
   v_out jsonb;
+  v_late uuid;
   v_scoring constant jsonb := '{"summary":"s","intent":"exploring","overall_score":60,"score_tier":"medium"}';
 begin
   -- 2. The sweep leaves older conversations alone.
@@ -123,6 +125,39 @@ begin
   insert into public.chat_messages (conversation_id, role, content, created_at) values (v_id, 'user', 'hi', t0);
   update public.chat_conversations set status = 'completed', ended_at = t0 where id = v_id;
   assert (select status from public.chat_digest_deliveries where conversation_id = v_id) = 'skipped', 'legacy: skipped';
+
+  -- 10a. An email left after the end fills the gap once and requeues the digest.
+  insert into public.chat_conversations (started_at, visitor_name) values (t0, 'Jane') returning id into v_late;
+  insert into public.chat_messages (conversation_id, role, content, created_at) values (v_late, 'user', 'hi', t0);
+  assert not exists (select 1 from public.add_late_chat_email(v_late, 'l@example.com', 86400, 600, t0)), 'late: still open';
+  perform public.finalize_chat_conversation(v_late, 'completed', null, null, 600, t0);
+  assert public.save_chat_digest_scoring(v_late, 1, v_scoring, t0), 'late: scored';
+  assert not exists (select 1 from public.add_late_chat_email(v_late, 'l@example.com', 86400, 600, t0 + interval '2 days')),
+    'late: too late';
+  assert not exists (select 1 from public.add_late_chat_email(v_late, '', 86400, 600, t0)), 'late: blank';
+  select * into v_row from public.add_late_chat_email(v_late, 'l@example.com', 86400, 600, t0 + interval '1 minute');
+  assert v_row.status = 'pending' and v_row.attempts = 2 and v_row.late_email_base = 1 and v_row.scoring = v_scoring,
+    'late: claimed';
+  assert (select visitor_email = 'l@example.com' and visitor_name = 'Jane' and ended_at = t0
+          from public.chat_conversations where id = v_late), 'late: recorded';
+  assert public.finish_chat_digest(v_late, 1, 'sent', null, 2, 600, t0) is null, 'late: earlier attempt fenced';
+  assert not exists (select 1 from public.add_late_chat_email(v_late, 'm@example.com', 86400, 600, t0)), 'late: once';
+  assert public.finish_chat_digest(v_late, 2, 'failed', 'timeout', 2, 600, t0) = 'pending', 'late: fresh attempts';
+  select * into v_row from public.claim_chat_digest(2, 600, 3600, t0 + interval '1 hour');
+  assert v_row.conversation_id = v_late and v_row.attempts = 3, 'late: retried';
+  assert public.finish_chat_digest(v_late, 3, 'failed', 'timeout', 2, 600, t0) = 'exhausted', 'late: capped';
+  update public.chat_conversations set visitor_email = null where id = v_late;
+  assert not exists (select 1 from public.add_late_chat_email(v_late, 'm@example.com', 86400, 600, t0)),
+    'late: once even if cleared';
+
+  assert not exists (select 1 from public.add_late_chat_email(v_id, 'l@example.com', 86400, 600, t0)), 'late: skipped';
+  insert into public.chat_conversations (started_at, visitor_email) values (t0, 'a@example.com') returning id into v_late;
+  insert into public.chat_messages (conversation_id, role, content, created_at) values (v_late, 'user', 'hi', t0);
+  perform public.finalize_chat_conversation(v_late, 'completed', null, null, 600, t0);
+  assert not exists (select 1 from public.add_late_chat_email(v_late, 'l@example.com', 86400, 600, t0)), 'late: captured';
+  assert (select visitor_email from public.chat_conversations where id = v_late) = 'a@example.com', 'late: kept';
+  assert public.finish_chat_digest(v_late, 1, 'sent', null, 3, 600, t0) = 'sent', 'late: untouched';
+  assert not exists (select 1 from public.add_late_chat_email(v_old, 'l@example.com', 86400, 600, t0)), 'late: untracked';
 
   -- 10. An older conversation can still be ended explicitly.
   assert public.finalize_chat_conversation(v_old, 'completed', null, null, 600, t0) ->> 'outcome' = 'claimed',

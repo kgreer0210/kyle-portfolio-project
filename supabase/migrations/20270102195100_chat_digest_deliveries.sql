@@ -30,6 +30,10 @@ create table public.chat_digest_deliveries (
   -- under the same Resend idempotency key.
   scoring_done boolean not null default false,
   scoring jsonb,
+  -- Set once, when an email arrives after the end and the digest is queued
+  -- again: the attempts used before that. `attempts` keeps counting up, so
+  -- an earlier claim stays fenced, and the cap counts from here.
+  late_email_base integer check (late_email_base >= 0),
   last_error text check (char_length(last_error) <= 64),
   sent_at timestamptz,
   created_at timestamptz not null default now(),
@@ -200,14 +204,14 @@ begin
   where d.conversation_id in (
     select e.conversation_id from public.chat_digest_deliveries e
     where e.status = 'pending'
-      and e.attempts >= p_max_attempts
+      and e.attempts - coalesce(e.late_email_base, 0) >= p_max_attempts
       and (e.lease_expires_at is null or e.lease_expires_at <= p_now)
     for update skip locked
   );
 
   select e.conversation_id into v_id from public.chat_digest_deliveries e
   where e.status = 'pending'
-    and e.attempts < p_max_attempts
+    and e.attempts - coalesce(e.late_email_base, 0) < p_max_attempts
     and e.next_attempt_at <= p_now
     and (e.lease_expires_at is null or e.lease_expires_at <= p_now)
   order by e.next_attempt_at, e.conversation_id
@@ -321,7 +325,7 @@ begin
   update public.chat_digest_deliveries d
   set status = case
         when p_result <> 'failed' then p_result
-        when d.attempts >= p_max_attempts then 'exhausted'
+        when d.attempts - coalesce(d.late_email_base, 0) >= p_max_attempts then 'exhausted'
         else 'pending'
       end,
       last_error = case when p_result = 'failed' then left(p_error, 64) end,
@@ -338,6 +342,67 @@ begin
 end;
 $$;
 
+-- Records an email the visitor left after the conversation ended (the sweep
+-- ended it while the tab stayed open) and claims a first attempt at sending
+-- the digest again. Once per conversation, only when no email was captured,
+-- only for a tracked digest, and only within p_window_seconds of the end.
+-- Returns no row otherwise. An attempt still in flight loses its claim.
+create function public.add_late_chat_email(
+  p_conversation_id uuid,
+  p_visitor_email text,
+  p_window_seconds integer,
+  p_lease_seconds integer,
+  p_now timestamptz
+)
+returns setof public.chat_digest_deliveries
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_digest public.chat_digest_deliveries;
+begin
+  if p_window_seconds is null or p_window_seconds < 1
+     or p_lease_seconds is null or p_lease_seconds < 1 or p_now is null then
+    raise exception 'invalid late email arguments' using errcode = '22023';
+  end if;
+  if nullif(p_visitor_email, '') is null then
+    return;
+  end if;
+
+  -- The delivery before the conversation, the order save_chat_digest_scoring
+  -- locks them in.
+  select * into v_digest from public.chat_digest_deliveries d
+  where d.conversation_id = p_conversation_id for update;
+  if not found or v_digest.status in ('open', 'skipped')
+     or v_digest.late_email_base is not null then
+    return;
+  end if;
+
+  update public.chat_conversations c
+  set visitor_email = p_visitor_email
+  where c.id = p_conversation_id
+    and nullif(c.visitor_email, '') is null
+    and c.ended_at > p_now - make_interval(secs => p_window_seconds);
+  if not found then
+    return;
+  end if;
+
+  return query
+  update public.chat_digest_deliveries d
+  set late_email_base = d.attempts,
+      attempts = d.attempts + 1,
+      status = 'pending',
+      last_error = null,
+      sent_at = null,
+      next_attempt_at = p_now,
+      lease_expires_at = p_now + make_interval(secs => p_lease_seconds),
+      updated_at = p_now
+  where d.conversation_id = p_conversation_id
+  returning d.*;
+end;
+$$;
+
 revoke all on function public.chat_messages_require_active() from public, anon, authenticated;
 revoke all on function public.chat_conversations_track_digest() from public, anon, authenticated;
 revoke all on function public.finalize_chat_conversation(uuid, text, text, text, integer, timestamptz)
@@ -345,6 +410,8 @@ revoke all on function public.finalize_chat_conversation(uuid, text, text, text,
 revoke all on function public.claim_chat_digest(integer, integer, integer, timestamptz)
   from public, anon, authenticated;
 revoke all on function public.save_chat_digest_scoring(uuid, integer, jsonb, timestamptz)
+  from public, anon, authenticated;
+revoke all on function public.add_late_chat_email(uuid, text, integer, integer, timestamptz)
   from public, anon, authenticated;
 revoke all on function public.finish_chat_digest(uuid, integer, text, text, integer, integer, timestamptz)
   from public, anon, authenticated;
@@ -356,4 +423,6 @@ grant execute on function public.claim_chat_digest(integer, integer, integer, ti
 grant execute on function public.save_chat_digest_scoring(uuid, integer, jsonb, timestamptz)
   to service_role;
 grant execute on function public.finish_chat_digest(uuid, integer, text, text, integer, integer, timestamptz)
+  to service_role;
+grant execute on function public.add_late_chat_email(uuid, text, integer, integer, timestamptz)
   to service_role;
