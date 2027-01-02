@@ -5,7 +5,9 @@ import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
 import { dedupeEmails } from "@/lib/emailAddresses";
-import { errorSummary, SafeOperationError } from "@/lib/safeError";
+import { isProfileDisabled } from "@/lib/profileStatus";
+import { errorSummary, safeOperationError, SafeOperationError } from "@/lib/safeError";
+import type { ProfileStatus } from "@/types/crm";
 import type { ClientEmailRecipients, EmailAudience } from "@/lib/ticketDesk/ports";
 
 /**
@@ -141,8 +143,9 @@ async function sendEmail(args: {
 }
 
 /**
- * The organization's portal members' emails. A disabled profile can't
- * reply by email (inbound email refuses it), so it is listed apart.
+ * The organization's portal members' emails. Disabled members are listed
+ * apart so their addresses get nothing. A failed read throws: without it
+ * a disabled member's address could pass as a plain primary contact.
  */
 async function getOrganizationMemberEmails(organizationId: string) {
   const supabase = createAdminSupabaseClient();
@@ -153,15 +156,19 @@ async function getOrganizationMemberEmails(organizationId: string) {
 
   const active: string[] = [];
   const disabled: string[] = [];
-  if (error || !data) {
+  if (error) {
+    throw safeOperationError("listClientEmails", error);
+  }
+  if (!data) {
     return { active, disabled };
   }
 
   data.forEach((row) => {
-    const profile = (row as { profiles?: { email?: string | null; status?: string | null } | null })
-      .profiles;
+    const profile = (
+      row as { profiles?: { email?: string | null; status?: ProfileStatus | null } | null }
+    ).profiles;
     if (!profile?.email) return;
-    (profile.status === "disabled" ? disabled : active).push(profile.email);
+    (isProfileDisabled(profile) ? disabled : active).push(profile.email);
   });
 
   return { active, disabled };
@@ -261,9 +268,9 @@ export async function sendTicketReplyEmail(args: {
  * Everyone a client email goes to: the organization's portal members and
  * its primary contact email from Client setup (a client created without a
  * portal invite has only that). Deduplicated case-insensitively. Only
- * active portal members can reply by email, so everyone else (the primary
- * contact, unless a member uses that address, and disabled members) is a
- * direct contact.
+ * portal members can reply by email, so the primary contact is a direct
+ * contact unless a member uses that address. Disabled members get nothing,
+ * even when their address is also the primary contact's.
  */
 export async function listClientContactEmails(
   organizationId: string,
@@ -284,8 +291,10 @@ export async function listClientContactEmails(
     (organization as { primary_contact_email?: string | null } | null)?.primary_contact_email ?? "",
   ).trim();
   const portalMembers = dedupeEmails(members.active);
-  const memberKeys = new Set(portalMembers.map((email) => email.toLowerCase()));
-  const directContacts = dedupeEmails([...members.disabled, ...(primary ? [primary] : [])]).filter(
+  const memberKeys = new Set(
+    dedupeEmails([...members.active, ...members.disabled]).map((email) => email.toLowerCase()),
+  );
+  const directContacts = dedupeEmails(primary ? [primary] : []).filter(
     (email) => !memberKeys.has(email.toLowerCase()),
   );
   return { portalMembers, directContacts };
@@ -342,7 +351,9 @@ export async function sendTicketDoneEmail(args: {
 
 /**
  * Fallback delivery for portal access when Supabase's built-in invite email
- * can't be used (the address is already registered).
+ * can't be used (the address is already registered). Throws whenever the
+ * email wasn't sent, unconfigured email included: the admin asked for this
+ * one email and must not be told it went out.
  */
 export async function sendPortalAccessLinkEmail(args: {
   to: string;
@@ -352,8 +363,9 @@ export async function sendPortalAccessLinkEmail(args: {
 }) {
   const greeting = args.clientName ? `Hi ${escapeHtml(args.clientName)},` : "Hi,";
 
-  await sendEmail({
+  const sent = await sendEmail({
     operation: "portal_access_link",
+    throwOnFailure: true,
     to: [args.to],
     subject: `Your client portal access for ${args.organizationName}`,
     html: `
@@ -366,4 +378,7 @@ export async function sendPortalAccessLinkEmail(args: {
     `,
     text: `${args.clientName ? `Hi ${args.clientName},` : "Hi,"}\n\nHere's your sign-in link for the ${args.organizationName} client portal. Use it once to set up your access, then you can follow your support tickets and ask for help from there.\n\n${args.actionLink}\n\nThis link is single-use and expires. If it has expired, reply to this email and we'll send a new one.`,
   });
+  if (!sent) {
+    throw new SafeOperationError("portal_access_link");
+  }
 }

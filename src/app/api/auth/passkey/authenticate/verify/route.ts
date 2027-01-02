@@ -4,6 +4,8 @@ import type {
   AuthenticationResponseJSON,
   AuthenticatorTransport,
 } from "@simplewebauthn/server";
+import { DISABLED_PROFILE_MESSAGE, isProfileDisabled } from "@/lib/profileStatus";
+import { errorSummary } from "@/lib/safeError";
 import { createAdminSupabaseClient } from "@/lib/supabase/admin";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import { webAuthnConfig } from "@/lib/webauthn/config";
@@ -69,6 +71,24 @@ export async function POST(request: NextRequest) {
       })
       .eq("credential_id", body.id);
 
+    // Checked before any session exists. A failed read refuses too.
+    const { data: profile, error: profileError } = await admin
+      .from("profiles")
+      .select("role, status")
+      .eq("id", storedCred.user_id)
+      .maybeSingle();
+
+    if (profileError || isProfileDisabled(profile)) {
+      if (profileError) {
+        console.error("[passkey/authenticate/verify] profile read error:", errorSummary(profileError));
+      }
+      const refused = profileError
+        ? NextResponse.json({ error: "Failed to load user" }, { status: 500 })
+        : NextResponse.json({ error: DISABLED_PROFILE_MESSAGE }, { status: 403 });
+      clearChallengeCookie(refused);
+      return refused;
+    }
+
     // Fetch the user's email so we can generate a magic-link token
     const { data: userData, error: userError } =
       await admin.auth.admin.getUserById(storedCred.user_id);
@@ -105,12 +125,6 @@ export async function POST(request: NextRequest) {
     }
 
     // Determine redirect based on profile role
-    const { data: profile } = await serverClient
-      .from("profiles")
-      .select("role")
-      .eq("id", storedCred.user_id)
-      .single();
-
     const redirectTo = profile?.role === "admin" ? "/admin" : "/portal";
     return NextResponse.json({ verified: true, redirectTo });
   } catch (err) {

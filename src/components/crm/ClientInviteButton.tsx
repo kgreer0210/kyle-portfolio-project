@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { callAdmin, useAdminAction } from "./bankPanelShared";
 
 interface ClientInviteButtonProps {
   organizationId: string;
@@ -13,36 +13,20 @@ export default function ClientInviteButton({
   organizationId,
   hasMember,
 }: ClientInviteButtonProps) {
-  const router = useRouter();
-  const [isSending, setIsSending] = useState(false);
+  const { busy, error, run } = useAdminAction();
   const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
 
-  async function sendInvite() {
-    setIsSending(true);
+  function sendInvite() {
     setMessage("");
-    setError("");
-
-    try {
-      const response = await fetch(`/api/admin/clients/${organizationId}/invite`, {
-        method: "POST",
-      });
-      const payload = (await response.json()) as { error?: string };
-      if (!response.ok) {
-        throw new Error(payload.error || "Unable to send the portal invite.");
-      }
-
-      setMessage(hasMember ? "Portal invite resent." : "Portal invite sent.");
-      router.refresh();
-    } catch (sendError) {
-      setError(
-        sendError instanceof Error
-          ? sendError.message
-          : "Unable to send the portal invite.",
+    // The page refreshes after a failure too: the membership may be saved.
+    return run(async () => {
+      await callAdmin(
+        `/api/admin/clients/${organizationId}/invite`,
+        "POST",
+        "Unable to send the portal invite.",
       );
-    } finally {
-      setIsSending(false);
-    }
+      setMessage(hasMember ? "Portal invite resent." : "Portal invite sent.");
+    });
   }
 
   return (
@@ -50,17 +34,21 @@ export default function ClientInviteButton({
       <button
         type="button"
         onClick={sendInvite}
-        disabled={isSending}
+        disabled={busy}
         className="rounded-full border border-blue-ncs px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-ncs/20 disabled:cursor-not-allowed disabled:opacity-60"
       >
-        {isSending
+        {busy
           ? "Sending..."
           : hasMember
             ? "Resend portal invite"
             : "Send portal invite"}
       </button>
       {message ? <p className="text-sm text-emerald-300">{message}</p> : null}
-      {error ? <p className="text-sm text-red-300">{error}</p> : null}
+      {error ? (
+        <p role="alert" className="break-words text-sm text-red-300">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }

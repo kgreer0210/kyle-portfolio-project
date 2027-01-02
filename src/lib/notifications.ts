@@ -2,6 +2,7 @@ import { Resend } from "resend";
 import { BUSINESS_EMAIL } from "@/data/contact";
 import { formatUsPhone } from "./chatContact";
 import type { Qualification } from "./leadQualification";
+import { errorSummary } from "./safeError";
 
 /* ------------------------------------------------------------------ */
 /*  Contact form lead notifications                                    */
@@ -205,7 +206,7 @@ export async function sendContactLeadDiscord(
       body: JSON.stringify({ embeds: [embed] }),
     });
   } catch (error) {
-    console.error("Failed to send contact lead Discord notification:", error);
+    console.error("Failed to send contact lead Discord notification:", errorSummary(error));
   }
 }
 

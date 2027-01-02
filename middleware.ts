@@ -1,5 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient } from "@supabase/ssr";
+import { DISABLED_PROFILE_MESSAGE, isProfileDisabled } from "./src/lib/profileStatus";
+import type { CrmProfile } from "./src/types/crm";
 import { handleSmsPageRequest } from "./src/lib/smsFormNotice";
 
 const protectedPortalPrefixes = ["/portal"];
@@ -80,11 +82,26 @@ export async function middleware(request: NextRequest) {
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("role")
+    .select("role, status")
     .eq("id", user.id)
     .maybeSingle();
 
-  const role = (profile as { role?: "admin" | "client" } | null)?.role;
+  const signedIn = profile as Partial<Pick<CrmProfile, "role" | "status">> | null;
+
+  // The page auth helpers send a disabled user to /login, so /login must
+  // not send them back.
+  if (isProfileDisabled(signedIn)) {
+    if (!requiresPortalAuth && !requiresAdminAuth) {
+      return response;
+    }
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = "/login";
+    loginUrl.search = "";
+    loginUrl.searchParams.set("error", DISABLED_PROFILE_MESSAGE);
+    return NextResponse.redirect(loginUrl);
+  }
+
+  const role = signedIn?.role;
 
   if (isLoginRoute && role) {
     const destination = request.nextUrl.clone();

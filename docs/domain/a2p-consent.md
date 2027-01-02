@@ -124,6 +124,33 @@ use it for texting.
   `/api/sms-consent` route
   catches everything it throws and logs only the error name, so nothing
   reaches `onRequestError` with submitted data in its message.
+- The same central scrubber also keeps email addresses and webhook secrets
+  out of Sentry. It redacts email addresses in every string it scrubs,
+  including the `%40` form inside a URL path, by scanning outward from each
+  `@`. It leaves alone values that only resemble an address: the key in a
+  URL's authority such as the Sentry DSN, package versions (`next@16.5.3`)
+  and image names (`logo@2x.png`). The DSN in the envelope header is never
+  scrubbed. Everything after `/api/webhooks/` (or `/api/v10/webhooks/`) in a
+  URL or path is redacted, because the Discord webhook token lives there.
+  A console breadcrumb loses its `data.arguments`, and its message keeps only
+  the leading string, since later arguments are often raw errors; a console
+  call that doesn't start with a string is recorded as `[Filtered]`.
+  `src/lib/__tests__/sentryScrubSecrets.test.ts` checks these rules.
+- Anyone can post to `/monitoring`, so the scrubber's cost is bounded. Every
+  pattern in `src/lib/sentryScrub.ts` must run in linear or bounded time and
+  use no regex lookbehind, because the same file runs in Safari. Query
+  strings are stripped with a single scan. `scrubText` cuts any string longer
+  than 16,384 characters (`MAX_SCRUBBED_LENGTH`). It redacts 512 characters
+  past that point and drops them, so a phone number cut at the edge is never
+  kept in part; raise that margin for a new rule that needs the full length
+  of a longer value. `src/lib/__tests__/sentryScrubBounds.test.ts` checks
+  this. Before reading the body, the route applies a per-IP limit of 300
+  envelopes a minute under its own `sentry-tunnel-ip` key
+  (`src/lib/sentryTunnelRateLimit.ts`) and answers 429 with `Retry-After`
+  past it. That limit uses the in-memory limiter from `src/lib/rateLimit.ts`
+  on each instance and never the database: every page view sends envelopes,
+  so a database write for each would load Supabase, store a hashed IP for
+  every visitor, and delay error reports when Supabase is slow.
 - Database tests: `supabase/tests/run-sms-consents-tests.sh` (Docker; use
   `sg docker -c '...'` if needed) starts a throwaway Postgres 16 with stub
   Supabase roles, applies the migration, and runs

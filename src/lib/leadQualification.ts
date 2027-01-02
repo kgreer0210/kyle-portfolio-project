@@ -1,6 +1,7 @@
 import { generateText, Output } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
+import { errorSummary } from "@/lib/safeError";
 
 // Zod schema for what the model must return. Keep field descriptions crisp — the
 // OpenRouter provider forwards them to the model as schema hints.
@@ -204,7 +205,7 @@ export async function qualifyLead(
       score_tier,
     };
   } catch (error) {
-    console.error("Lead qualification failed:", error);
+    console.error("Lead qualification failed:", errorSummary(error));
     return null;
   }
 }

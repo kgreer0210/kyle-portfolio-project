@@ -37,6 +37,12 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
   state-read, conversation-write, or user-message failure into 503
   `storage_unavailable` JSON before the model runs, and never continues on an
   unknown contact state.
+- Failures of chat lead scoring (`src/lib/chatLeadScoring.ts`), contact form
+  lead qualification (`src/lib/leadQualification.ts`), the Discord lead alert
+  (`src/lib/notifications.ts`) and saving a contact lead
+  (`src/app/api/contact/route.ts`) are logged with `errorSummary` only,
+  because raw AI, database and fetch errors can carry a visitor's message,
+  email address or the webhook token.
 - Rejections are non-streaming JSON with a `code` (`turnstile_required`,
   `turnstile_failed`, `turnstile_unavailable`, `storage_unavailable`, `rate_limited`, `invalid_request`) that the widget uses to
   restore the message for a retry.

@@ -39,3 +39,74 @@ per field (`fieldErrors`) so the form marks the right input.
 
 Admin routes validate params and bodies with zod before any query
 (`src/lib/adminRouteInput.ts`: row IDs are UUIDs).
+
+### Portal invites
+
+`inviteClientToOrganization` (`src/lib/crm-invites.ts`) invites the primary
+contact saved on the client record. Before anything is sent, it looks for a
+profile with that email, ignoring case, and reads that profile's memberships.
+When no profile stores that email, it looks for the profile of the account
+that signs in with it (`find_invite_profile_ids`), so a profile whose stored
+email is out of date is checked before sending too. A failed read stops the
+invite.
+
+An address that belongs only to a different client is refused with an error
+naming that client, because the portal shows a person just their oldest
+membership (`getPrimaryOrganizationMembership`). People who already belong to
+several clients keep every membership and sign in as before, and an invite
+can still be resent for any client they already belong to. A disabled
+profile is always refused, and the error points to "Restore access" on the
+People tab. When the disabled person is this client's contact, the client
+record shows that pointer in place of the invite button.
+
+Every new membership is saved through the `save_invite_membership` database
+function (`20270102192006_atomic_invite_membership.sql`, service role only,
+like `find_invite_profile_ids`). It checks again and inserts in one
+transaction, one invite per person at a time, so two overlapping invites
+can't add the same person to two clients. There is no unique constraint on
+`organization_members.user_id`, because existing people with several
+memberships keep them. Apply that migration before deploying this code;
+without it, invites that need either function fail and send nothing.
+
+An invite never changes an existing profile or membership, so an active
+profile stays active. A new profile starts as `invited`. For an existing
+profile, or a confirmed account without one, the membership is saved before
+the email goes out. Supabase sends
+its own invite email while the account is unconfirmed; a confirmed account
+gets a one-time sign-in link through Resend. When that email fails, or
+Resend isn't configured, the admin sees the failure and the membership
+stays, so trying again resends it.
+
+A brand-new address (or an unconfirmed account with no profile) is the one
+exception to saving first.
+`inviteUserByEmail` creates the account and sends the email in a single
+step, and a membership needs that account to exist, so the profile and
+membership are saved right after. Keeping that step leaves first invites on
+Supabase's invite email and creates no account when the send fails. If the
+save fails after the email went out, the admin is told and can try again.
+If another invite added the same new person to a different client in the
+meantime, or their access was revoked, this client gets no membership and
+the error says that the email was sent but the person wasn't added.
+
+### Revoking portal access
+
+Each client member on the People tab of the client record has a "Revoke
+access" button, which asks for confirmation, or a "Restore access" button
+once access is revoked. Both call
+`PATCH /api/admin/clients/[organizationId]/members/[userId]`, an admin-only
+route that writes `profiles.status` with the service role. The route refuses
+anyone who isn't a member of that organization, the caller themselves, and
+every admin profile, for restoring as well as revoking.
+
+Revoking sets the status to `disabled`, which removes portal, API, passkey
+and database access (`docs/domain/auth.md`) and stops client emails to that
+address. The status belongs to the person, so it applies to every client
+they are a member of. The membership rows stay. Saved mobile numbers and
+open Upload links don't depend on the profile and keep working until Kyle
+changes them. Existing Supabase sessions aren't ended, because the Supabase
+admin API can only end them with the user's own token; they grant no access
+while the profile is disabled.
+
+Restoring sets the status back to `active`. A person who has never signed
+in goes back to `invited` instead, so their next sign-in link still asks
+them to choose a password or passkey. Restoring sends no email.

@@ -121,7 +121,9 @@ always finds them. The browser uploads the file's
 raw bytes with the declared type, so the client's own file name never
 leaves their device. All
 three routes share a per-IP rate limit (`bank-upload`, keyed by
-`RATE_LIMIT_SECRET`); missing Turnstile configuration bypasses it with a
+`RATE_LIMIT_SECRET`). It allows 20 requests a minute and 60 an hour, and
+each window counts under its own key (`bank-upload-ip-m` and
+`bank-upload-ip-h`). Missing Turnstile configuration bypasses it with a
 diagnostic log, like the chat.
 
 ### Kyle's own uploads

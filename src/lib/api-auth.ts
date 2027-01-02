@@ -2,6 +2,7 @@ import type { SupabaseClient, User } from "@supabase/supabase-js";
 import type { CrmProfile, OrganizationMembership } from "@/types/crm";
 import { getPrimaryOrganizationMembership } from "@/lib/auth";
 import { syncAuthenticatedProfile } from "@/lib/profile-sync";
+import { isProfileDisabled } from "@/lib/profileStatus";
 import { createServerSupabaseClient } from "@/lib/supabase";
 
 interface ApiAuthContext {
@@ -21,6 +22,11 @@ export async function getApiAuthContext(): Promise<ApiAuthContext | null> {
   }
 
   const profile = await syncAuthenticatedProfile(user);
+
+  // A disabled profile is treated as signed out, whatever its role.
+  if (isProfileDisabled(profile)) {
+    return null;
+  }
 
   return {
     supabase,

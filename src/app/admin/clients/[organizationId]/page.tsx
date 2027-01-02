@@ -6,14 +6,16 @@ import BankDocumentsPanel from "@/components/crm/BankDocumentsPanel";
 import BillingTypeForm from "@/components/crm/BillingTypeForm";
 import ClientInviteButton from "@/components/crm/ClientInviteButton";
 import ContactPhonesForm from "@/components/crm/ContactPhonesForm";
+import MemberAccessControl from "@/components/crm/MemberAccessControl";
 import NotionClientLinkForm from "@/components/crm/NotionClientLinkForm";
 import OrgNoteDeleteButton from "@/components/crm/OrgNoteDeleteButton";
 import OrgNoteForm from "@/components/crm/OrgNoteForm";
 import StatusBadge from "@/components/crm/StatusBadge";
-import { activeTicketStatuses, formatDateTime } from "@/lib/crm";
+import { activeTicketStatuses, formatDateTime, normalizeEmail } from "@/lib/crm";
 import { getOrganizationActivity } from "@/lib/crm-activity";
 import { requireAdminUser } from "@/lib/auth";
-import type { BillingType, TicketStatus } from "@/types/crm";
+import type { BillingType, ProfileRole, ProfileStatus, TicketStatus } from "@/types/crm";
+import { isProfileDisabled } from "@/lib/profileStatus";
 import { errorSummary, safeOperationError } from "@/lib/safeError";
 import { createProductionBankDocumentService } from "@/lib/bankDocuments/production";
 import { easternDate } from "@/lib/bankDocuments/rules";
@@ -32,7 +34,7 @@ export default async function AdminClientDetailPage({
 }: ClientDetailPageProps) {
   const { organizationId } = await params;
   const { tab } = await searchParams;
-  const { supabase } = await requireAdminUser();
+  const { supabase, user } = await requireAdminUser();
   if (!isRowId(organizationId)) {
     notFound();
   }
@@ -56,7 +58,7 @@ export default async function AdminClientDetailPage({
       .maybeSingle(),
     supabase
       .from("organization_members")
-      .select("role, profiles(full_name, email, status)")
+      .select("user_id, role, profiles(full_name, email, role, status)")
       .eq("organization_id", organizationId),
     supabase
       .from("onboarding_step_responses")
@@ -114,11 +116,13 @@ export default async function AdminClientDetailPage({
   if (notionLinkError) throw safeOperationError("load client Notion link", notionLinkError);
 
   const organizationMembers = (members || []) as Array<{
+    user_id: string;
     role: string;
     profiles?: {
       full_name?: string | null;
       email?: string | null;
-      status?: string | null;
+      role?: ProfileRole | null;
+      status?: ProfileStatus | null;
     } | null;
   }>;
   const recentTickets = (tickets || []) as Array<{
@@ -151,6 +155,13 @@ export default async function AdminClientDetailPage({
   );
   const canInvite = Boolean(
     organization.primary_contact_name && organization.primary_contact_email,
+  );
+  // The invite route refuses a disabled profile; restoring is the way back.
+  const contactEmail = normalizeEmail(organization.primary_contact_email || "");
+  const contactAccessRevoked = organizationMembers.some(
+    (member) =>
+      isProfileDisabled(member.profiles) &&
+      normalizeEmail(member.profiles?.email || "") === contactEmail,
   );
 
   return (
@@ -220,7 +231,13 @@ export default async function AdminClientDetailPage({
             content: (
               <div className="admin-panel p-6">
                 <h3 className="text-xl font-semibold text-white">Members</h3>
-                {!hasActiveMember && canInvite ? (
+                {!hasActiveMember && canInvite && contactAccessRevoked ? (
+                  <p className="mt-4 text-sm leading-6 text-text-secondary">
+                    Portal access for this client&apos;s contact has been
+                    revoked, so no invite can be sent. Use &quot;Restore
+                    access&quot; below to give it back.
+                  </p>
+                ) : !hasActiveMember && canInvite ? (
                   <ClientInviteButton
                     organizationId={organization.id}
                     hasMember={organizationMembers.length > 0}
@@ -250,6 +267,19 @@ export default async function AdminClientDetailPage({
                           </div>
                         </div>
                       </div>
+                      {member.profiles?.role === "client" &&
+                      member.user_id !== user.id ? (
+                        <MemberAccessControl
+                          organizationId={organization.id}
+                          userId={member.user_id}
+                          memberName={
+                            member.profiles.full_name ||
+                            member.profiles.email ||
+                            "this member"
+                          }
+                          disabled={isProfileDisabled(member.profiles)}
+                        />
+                      ) : null}
                     </div>
                   ))}
                 </div>
