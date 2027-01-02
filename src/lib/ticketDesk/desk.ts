@@ -663,9 +663,17 @@ export function createTicketDesk(ports: DeskPorts) {
      * failed and the Ticket isn't marked.
      */
     persist?: (summary: TriageEmailSummary) => Promise<void>,
+    /** Reads what to analyze in place of the Ticket's description; a failed read fails triage. */
+    readDescription?: () => Promise<string | undefined>,
   ): Promise<{ summary: TriageEmailSummary | null; complete: boolean }> {
     try {
-      const analysis = await triage.analyze({ ticket, billingType, attachmentNames });
+      const description = readDescription ? await readDescription() : undefined;
+      const analysis = await triage.analyze({
+        ticket,
+        ...(description === undefined ? {} : { description }),
+        billingType,
+        attachmentNames,
+      });
       if (analysis === "failed") return { summary: null, complete: false };
       if (!analysis) return { summary: null, complete: true };
       const result = analysis.triage;
@@ -1258,6 +1266,12 @@ export function createTicketDesk(ports: DeskPorts) {
     }
   }
 
+  /** Every text Convert moved into the Ticket, oldest first; undefined when none is left. */
+  async function convertedDescription(ticketId: string): Promise<string | undefined> {
+    const texts = await store.listConvertedTexts(ticketId);
+    return texts.length > 0 ? texts.join("\n\n") : undefined;
+  }
+
   /**
    * The rest of an assignment's or a convert's follow-up, as the holder of its claim:
    * triage (unless already triaged; what a resume needs from it is saved on
@@ -1288,6 +1302,9 @@ export function createTicketDesk(ports: DeskPorts) {
               summary: found.summary ?? null,
               flags: relayTriageFlags(found),
             }),
+          // A converted Ticket's description is only its first text, often
+          // a greeting: triage reads the whole Pending group.
+          followUp.kind === "convert" ? () => convertedDescription(ticket.id) : undefined,
         );
         // A failed run (or a failed save) leaves the Ticket untriaged: the
         // follow-up stays open, so the next resume triages it again.

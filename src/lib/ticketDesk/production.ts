@@ -675,6 +675,19 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       };
     },
 
+    async listConvertedTexts(ticketId) {
+      // The order `desk_convert_pending_texts` moved them in.
+      const { data, error } = await supabase
+        .from("text_conversation_messages")
+        .select("body")
+        .eq("ticket_id", ticketId)
+        .eq("pending_state", "converted")
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true });
+      if (error) throw safeOperationError("list converted texts", error);
+      return (data ?? []).map((row) => row.body as string);
+    },
+
     async saveTicketFollowUpTriage(ticketId, triage) {
       const { error } = await supabase
         .from("ticket_follow_ups")
@@ -1111,11 +1124,11 @@ export const resendMailer: Mailer = {
 /** The OpenRouter triage. No scope is known since Projects were retired. */
 export function createOpenRouterTriage(): Triage {
   return {
-    async analyze({ ticket, billingType, attachmentNames }) {
+    async analyze({ ticket, description, billingType, attachmentNames }) {
       const triage = await triageTicket({
         type: ticket.type,
         title: ticket.title,
-        description: ticket.description,
+        description: description ?? ticket.description,
         clientPriority: ticket.priority,
         clientCategory: ticket.category,
         organizationName: ticket.organizationName,

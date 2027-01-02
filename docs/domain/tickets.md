@@ -89,7 +89,9 @@ Next's `after()`). AI may add an internal-only analysis note, raise priority,
 infer category, and add flags to Kyle's first Relay alert. A triage failure must not block
 ticket creation. The triage port reports a failure (`"failed"`, or a throw)
 apart from triage being off (`null`), so a durable follow-up retries only
-the failure (see "Inbox" in `docs/domain/texting.md`). Never return internal notes to a client. The editable rubric
+the failure (see "Inbox" in `docs/domain/texting.md`). For a Ticket opened
+by Convert, triage reads every text of the Pending group that moved into
+it, so the Notion summary covers more than the first text. Never return internal notes to a client. The editable rubric
 is `src/data/knowledge/ticket-triage.md`.
 
 ### Notion sync

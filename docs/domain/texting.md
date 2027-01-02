@@ -129,7 +129,12 @@ are no live updates. Every action is a route under
   transaction (`desk_convert_pending_texts`, under the client's intake
   lock). The Ticket opens at the first text's received time (its opener),
   with the convert as its last activity. No client message and no alert. Triage and the Notion task run
-  after the response as a `convert` follow-up (below).
+  after the response as a `convert` follow-up (below). The Ticket's
+  description is its first text alone, so triage reads every text the
+  Convert moved into the Ticket, oldest first (`listConvertedTexts`), on
+  the first run and on any resume. Texts that joined or were added later
+  and Kyle's replies are left out. If those texts can't be read, triage
+  counts as failed and is run again.
 - `attach` → `attachPendingTexts`: Add to Ticket moves the same texts into
   one of that client's Tickets (`desk_attach_pending_texts`). A
   Waiting-on-client or Done Ticket reopens to Open, and a Done one's Notion

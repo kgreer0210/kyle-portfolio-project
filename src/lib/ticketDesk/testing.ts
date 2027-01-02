@@ -1075,6 +1075,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return { status: "converted" as const, ticket: { ...tickets.get(ticket.id)! } };
     },
 
+    async listConvertedTexts(ticketId) {
+      return conversationMessages
+        .filter((entry) => entry.ticketId === ticketId && entry.pendingState === "converted")
+        .map((entry) => entry.body);
+    },
+
     async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
       // One transaction under the client's intake lock, like desk_attach_pending_texts.
       const group = groupTexts(organizationId, pendingGroupId);

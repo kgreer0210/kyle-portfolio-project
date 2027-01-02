@@ -660,6 +660,12 @@ export interface TicketStore {
     at: string;
   }): Promise<PendingGroupConversion>;
   /**
+   * The bodies of the texts Convert moved into `ticketId`, oldest first
+   * (the opener, then the rest). Texts that joined or were added to the
+   * Ticket later, and Kyle's replies, are left out.
+   */
+  listConvertedTexts(ticketId: string): Promise<string[]>;
+  /**
    * Add to Ticket, in one transaction (`desk_attach_pending_texts`) under
    * the client's intake lock: the group's texts in no Ticket yet join
    * `ticketId` (which must be this client's) as public client messages,
@@ -969,6 +975,11 @@ export interface NotionTasks {
 
 export interface TriageRequest {
   ticket: DeskTicket;
+  /**
+   * What to analyze in place of `ticket.description`: every text of the
+   * Pending group a converted Ticket was opened from.
+   */
+  description?: string;
   billingType: BillingType | null;
   attachmentNames: string[];
 }
