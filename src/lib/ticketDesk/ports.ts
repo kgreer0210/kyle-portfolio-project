@@ -620,7 +620,9 @@ export interface TicketStore {
   settleTicketFollowUpAlert(ticketId: string, outcome: "settled" | "failed"): Promise<void>;
   /**
    * Whether the Relay alert log holds an alert about the new Ticket itself
-   * (no message) that went out or may have (still pending).
+   * (no message) that Twilio took. A pending one doesn't count: the
+   * follow-up's own attempt mark covers any of its sends that may have
+   * gone out.
    */
   hasNewTicketAlert(ticketId: string): Promise<boolean>;
   /** What a `new_ticket` follow-up triages with when it is resumed. */

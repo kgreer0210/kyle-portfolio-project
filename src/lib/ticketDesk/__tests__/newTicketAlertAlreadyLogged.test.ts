@@ -57,14 +57,14 @@ describe("ticket desk: a new Ticket's alert that was logged before its follow-up
     expect(done(world, ticket.id)).toBe(true);
   });
 
-  it("is not sent again when it may have gone out", async () => {
+  it("is sent when the earlier one is still pending, as a failure the log missed would be", async () => {
     const world = setup();
     const ticket = await openPortal(world);
     await logEarlierAlert(world, ticket.id);
 
     await sweep(world);
 
-    expect(world.sms.sent).toEqual([]);
+    expect(world.sms.sent).toHaveLength(1);
     expect(world.relayFallback.sent).toEqual([]);
     expect(done(world, ticket.id)).toBe(true);
   });
@@ -114,7 +114,7 @@ describe("Supabase ticket store: a new Ticket's logged alert", () => {
   function storeWith(result: { data: unknown; error: unknown }) {
     const calls: Array<[string, unknown[]]> = [];
     const query: Record<string, unknown> = {};
-    for (const method of ["select", "eq", "is", "or", "limit"]) {
+    for (const method of ["select", "eq", "is", "not", "limit"]) {
       query[method] = (...args: unknown[]) => {
         calls.push([method, args]);
         return query;
@@ -129,13 +129,13 @@ describe("Supabase ticket store: a new Ticket's logged alert", () => {
     return { store: createSupabaseTicketStore(client), calls };
   }
 
-  it("looks for a sent or pending alert about the Ticket itself", async () => {
+  it("looks for a sent alert about the Ticket itself", async () => {
     const { store, calls } = storeWith({ data: [{ id: "a1" }], error: null });
     expect(await store.hasNewTicketAlert("t1")).toBe(true);
     expect(calls).toContainEqual(["from", ["relay_alerts"]]);
     expect(calls).toContainEqual(["eq", ["ticket_id", "t1"]]);
     expect(calls).toContainEqual(["is", ["message_id", null]]);
-    expect(calls).toContainEqual(["or", ["provider_message_id.not.is.null,pending.is.true"]]);
+    expect(calls).toContainEqual(["not", ["provider_message_id", "is", null]]);
     expect(await storeWith({ data: [], error: null }).store.hasNewTicketAlert("t1")).toBe(false);
   });
 

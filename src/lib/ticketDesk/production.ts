@@ -755,7 +755,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .select("id")
         .eq("ticket_id", ticketId)
         .is("message_id", null)
-        .or("provider_message_id.not.is.null,pending.is.true")
+        .not("provider_message_id", "is", null)
         .limit(1);
       if (error) throw safeOperationError("hasNewTicketAlert", error);
       return (data ?? []).length > 0;

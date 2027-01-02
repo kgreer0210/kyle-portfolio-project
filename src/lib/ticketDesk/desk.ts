@@ -1416,7 +1416,10 @@ export function createTicketDesk(ports: DeskPorts) {
         return true;
       }
       // The code before follow-ups alerted without marking them, for Tickets
-      // opened between that migration and the deploy.
+      // opened between that migration and the deploy. Only a sent alert
+      // counts. An owed follow-up's own pending row is a definite failure
+      // the log couldn't record, and must stay retryable; its uncertain
+      // sends keep their attempt mark and never get here.
       if (await store.hasNewTicketAlert(ticket.id)) {
         await store.settleTicketFollowUpAlert(ticket.id, "settled");
         return true;

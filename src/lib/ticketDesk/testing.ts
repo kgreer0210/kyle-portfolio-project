@@ -907,10 +907,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async hasNewTicketAlert(ticketId) {
       return relayAlerts.some(
-        (alert) =>
-          alert.ticketId === ticketId &&
-          alert.messageId === null &&
-          (alert.providerMessageId !== null || pendingAlerts.has(alert)),
+        (alert) => alert.ticketId === ticketId && alert.messageId === null && alert.providerMessageId !== null,
       );
     },
 
