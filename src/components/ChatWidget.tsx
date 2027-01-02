@@ -14,12 +14,17 @@ import {
 import { CONSULT_CALL_URL } from "@/data/contact";
 import { trackBookCallClick, trackPhoneClick } from "@/lib/analytics";
 import { useEntranceTransition, useHoverMotion } from "@/lib/motionPresets";
+import { readTextStream, TextStreamError } from "@/lib/readTextStream";
 import { FLOATING_CORNER } from "./floatingControls";
 import { useTurnstile } from "./useTurnstile";
 
 const STORAGE_KEY = "kygr_chat_state_v1";
 const EMAIL_PROMPT_AFTER_TURNS = 3;
 type SendOutcome = "ok" | "rejected" | "failed";
+const NO_REPLY_MESSAGE =
+  "Your message was saved, but I couldn't reply just now. Please try again in a moment, or reach me directly.";
+const CUT_OFF_MESSAGE =
+  "Your message was saved, but my reply was cut off. Please try again, or reach me directly.";
 
 type ChatRole = "user" | "assistant";
 
@@ -144,6 +149,9 @@ export default function ChatWidget({
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // The last message is stored but got no reply. It stays in the transcript,
+  // and only the reply is retried, so the message is never stored twice.
+  const [replyFailed, setReplyFailed] = useState(false);
 
   // Initial form state (when no name set yet)
   const [initialName, setInitialName] = useState("");
@@ -238,7 +246,7 @@ export default function ChatWidget({
   // Auto-scroll to bottom on new messages or while streaming.
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamingText, isOpen]);
+  }, [messages, streamingText, isOpen, replyFailed]);
 
   const finalizeOnClose = useCallback(async () => {
     const id = conversationIdRef.current;
@@ -300,6 +308,7 @@ export default function ChatWidget({
         conversationId: string;
         visitorName: string | null;
         visitorEmail: string | null;
+        retry?: boolean;
       },
     ): Promise<SendOutcome> => {
       // Cancel any prior in-flight stream before starting a new one. Also
@@ -321,6 +330,7 @@ export default function ChatWidget({
       setStreaming(true);
       setStreamingText("");
       setError(null);
+      setReplyFailed(false);
       setVerificationBlocked(false);
       let usedToken = false;
       try {
@@ -353,6 +363,8 @@ export default function ChatWidget({
               ...(continuedFromRef.current
                 ? { continuedFrom: continuedFromRef.current }
                 : {}),
+              // A new conversation doesn't hold the message yet.
+              ...(ctx.retry && !continued ? { retry: true } : {}),
               visitorName: ctx.visitorName,
               visitorEmail: ctx.visitorEmail,
               // The server only reads the most recent 40 turns.
@@ -391,53 +403,68 @@ export default function ChatWidget({
           }
         }
 
-        if (!response.ok || !response.body) {
+        const noReply = (message: string): SendOutcome => {
+          if (
+            !controller.signal.aborted &&
+            conversationIdRef.current === startConversationId
+          ) {
+            setError(message);
+            setReplyFailed(true);
+          }
+          return "failed";
+        };
+
+        let refusal: string | null = null;
+        if (!response.ok) {
           const errBody = await response.json().catch(() => ({}));
           // The server refuses before storing anything, so the visitor can
           // simply send the same message again.
           const code = typeof errBody.code === "string" ? errBody.code : "";
-          const rejected =
-            code === "turnstile_required" ||
-            code === "turnstile_failed" ||
-            code === "turnstile_unavailable" ||
-            code === "storage_unavailable" ||
-            code === "rate_limited" ||
-            code === "conversation_ended";
-          if (code.startsWith("turnstile_")) {
-            gateAcceptedRef.current = false;
-            setGateAccepted(false);
+          if (code === "model_unavailable") {
+            // The one refusal that comes after the message was stored.
+            refusal = errBody.error || NO_REPLY_MESSAGE;
+          } else {
+            const rejected =
+              code === "turnstile_required" ||
+              code === "turnstile_failed" ||
+              code === "turnstile_unavailable" ||
+              code === "storage_unavailable" ||
+              code === "rate_limited" ||
+              code === "conversation_ended";
+            if (code.startsWith("turnstile_")) {
+              gateAcceptedRef.current = false;
+              setGateAccepted(false);
+            }
+            if (code === "turnstile_unavailable") setVerificationBlocked(true);
+            if (usedToken) resetTurnstile();
+            setError(errBody.error || `Chat request failed (${response.status})`);
+            return rejected || continued ? "rejected" : "failed";
           }
-          if (code === "turnstile_unavailable") setVerificationBlocked(true);
-          if (usedToken) resetTurnstile();
-          setError(errBody.error || `Chat request failed (${response.status})`);
-          return rejected || continued ? "rejected" : "failed";
         }
         accepted = true;
         gateAcceptedRef.current = true;
         setGateAccepted(true);
+        if (refusal) return noReply(refusal);
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let accumulated = "";
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          // Bail out cleanly if the conversation was reset while streaming.
-          if (
-            controller.signal.aborted ||
-            conversationIdRef.current !== startConversationId
-          ) {
-            try {
-              await reader.cancel();
-            } catch {
-              /* noop */
-            }
-            return "ok";
-          }
-          const chunk = decoder.decode(value, { stream: true });
-          accumulated += chunk;
-          setStreamingText(accumulated);
+        let accumulated: string;
+        try {
+          accumulated = await readTextStream(
+            response,
+            (text) => {
+              if (
+                !controller.signal.aborted &&
+                conversationIdRef.current === startConversationId
+              ) {
+                setStreamingText(text);
+              }
+            },
+            controller.signal,
+          );
+        } catch (err) {
+          if (!(err instanceof TextStreamError)) throw err;
+          return noReply(
+            err.reason === "interrupted" ? CUT_OFF_MESSAGE : NO_REPLY_MESSAGE,
+          );
         }
 
         // Final guard: only commit the assistant message if the
@@ -537,6 +564,19 @@ export default function ChatWidget({
     }
   };
 
+  const handleRetryReply = async () => {
+    if (streaming || !conversationId) return;
+    const outcome = await sendMessage(messages, {
+      conversationId,
+      visitorName: name,
+      visitorEmail: email,
+      retry: true,
+    });
+    // The message is stored in the earlier conversation whatever happened
+    // now, so it stays on screen and can be retried again.
+    if (outcome !== "ok") setReplyFailed(true);
+  };
+
   const handleSaveEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = emailDraft.trim();
@@ -570,6 +610,7 @@ export default function ChatWidget({
       setDraft("");
       setStreamingText("");
       setError(null);
+      setReplyFailed(false);
       setEmailDismissed(false);
       setVerificationBlocked(false);
       setConfirmingEnd(false);
@@ -840,9 +881,18 @@ export default function ChatWidget({
                     </div>
                   )}
                   {error && (
-                    <div className="text-xs text-red-300 bg-red-900/30 border border-red-900/40 px-3 py-2 rounded-md">
+                    <div
+                      role="alert"
+                      className="text-xs text-red-300 bg-red-900/30 border border-red-900/40 px-3 py-2 rounded-md"
+                    >
                       {error}
                     </div>
+                  )}
+                  {replyFailed && !verificationBlocked && (
+                    <VerificationFallback
+                      label="Try again"
+                      onRetry={() => void handleRetryReply()}
+                    />
                   )}
                   {verificationBlocked && (
                     <VerificationFallback onRetry={retryVerification} />
@@ -983,7 +1033,13 @@ export default function ChatWidget({
   );
 }
 
-function VerificationFallback({ onRetry }: { onRetry: () => void }) {
+function VerificationFallback({
+  onRetry,
+  label = "Try the security check again",
+}: {
+  onRetry: () => void;
+  label?: string;
+}) {
   return (
     <div className="text-xs text-(--color-text-secondary) bg-(--color-rich-black) border border-(--color-penn-blue) px-3 py-3 rounded-md space-y-2">
       <button
@@ -991,7 +1047,7 @@ function VerificationFallback({ onRetry }: { onRetry: () => void }) {
         onClick={onRetry}
         className="font-semibold bg-blue-ncs-strong hover:bg-lapis-lazuli text-white px-3 py-1.5 rounded-md transition-colors"
       >
-        Try the security check again
+        {label}
       </button>
       <p>
         Or reach me directly: call{" "}

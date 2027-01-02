@@ -1,6 +1,7 @@
 "use client";
 
 import { KeyboardEvent, useEffect, useId, useRef, useState } from "react";
+import { readTextStream, TextStreamError } from "@/lib/readTextStream";
 
 interface AssistMessage {
   role: "user" | "assistant";
@@ -184,7 +185,7 @@ export default function TicketAssistPanel({
         }),
       });
 
-      if (!response.ok || !response.body) {
+      if (!response.ok) {
         const errBody = (await response
           .json()
           .catch(() => ({}))) as { error?: string };
@@ -193,24 +194,13 @@ export default function TicketAssistPanel({
         );
       }
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let accumulated = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (controller.signal.aborted) {
-          try {
-            await reader.cancel();
-          } catch {
-            /* noop */
-          }
-          return;
-        }
-        accumulated += decoder.decode(value, { stream: true });
-        setStreamingText(accumulated);
-      }
+      const accumulated = await readTextStream(
+        response,
+        (text) => {
+          if (!controller.signal.aborted) setStreamingText(text);
+        },
+        controller.signal,
+      );
 
       if (accumulated.trim().length > 0 && !controller.signal.aborted) {
         setMessages((previous) => [
@@ -220,10 +210,17 @@ export default function TicketAssistPanel({
       }
     } catch (sendError) {
       if (!controller.signal.aborted) {
+        // Nothing is stored, so the client can send the same text again.
+        setMessages(messages);
+        setInput((current) => (current ? `${trimmed} ${current}` : trimmed));
         setError(
-          sendError instanceof Error
-            ? sendError.message
-            : "The assistant is unavailable right now.",
+          sendError instanceof TextStreamError
+            ? sendError.reason === "interrupted"
+              ? "The assistant's reply was cut off. Send your message again, or use the form."
+              : "The assistant didn't answer. Send your message again, or use the form."
+            : sendError instanceof Error
+              ? sendError.message
+              : "The assistant is unavailable right now.",
         );
       }
     } finally {
@@ -384,7 +381,7 @@ export default function TicketAssistPanel({
             ) : null}
 
             {error ? (
-              <p className="rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+              <p role="alert" className="rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
                 {error}
               </p>
             ) : null}

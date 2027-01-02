@@ -8,7 +8,7 @@ import {
   maxTicketAttachmentsPerSubmission,
   validateAttachmentSelection,
 } from "@/lib/crm";
-import { readTextStream } from "@/lib/readTextStream";
+import { readTextStream, TextStreamError } from "@/lib/readTextStream";
 import { useBodyScrollLock } from "@/lib/useBodyScrollLock";
 import ChatComposer, { type ChatComposerToolsApi, type ChatSendResult } from "./ChatComposer";
 import ChatView from "./ChatView";
@@ -307,6 +307,8 @@ function AiDraft({ ticketId, api }: { ticketId: string; api: ChatComposerToolsAp
     abortRef.current = controller;
     setError(null);
     setDrafting(true);
+    const previous = api.body;
+    let received = "";
     api.setLocked(true);
     api.setBody("");
     try {
@@ -316,15 +318,31 @@ function AiDraft({ ticketId, api }: { ticketId: string; api: ChatComposerToolsAp
         body: JSON.stringify({ instructions: instructions.trim() || null }),
         signal: controller.signal,
       });
-      if (!response.ok || !response.body) {
+      if (!response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { error?: string };
         throw new Error(payload.error || "Couldn't draft a reply.");
       }
-      const text = await readTextStream(response, api.setBody);
+      const text = await readTextStream(
+        response,
+        (partial) => {
+          received = partial;
+          api.setBody(partial);
+        },
+        controller.signal,
+      );
       api.setBody(text.trim());
       setInstructions("");
     } catch (draftError) {
       if (controller.signal.aborted) return;
+      if (!received.trim()) api.setBody(previous);
+      if (draftError instanceof TextStreamError) {
+        setError(
+          draftError.reason === "interrupted"
+            ? "The draft was cut off. Finish it yourself or draft again."
+            : "Couldn't draft a reply right now. Try again.",
+        );
+        return;
+      }
       setError(draftError instanceof Error ? draftError.message : "Couldn't draft a reply.");
     } finally {
       if (abortRef.current === controller) {

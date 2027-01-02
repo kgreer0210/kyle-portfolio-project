@@ -232,6 +232,10 @@ payload. Because writes now fail visibly, **apply the migrations before
 deploying** (a missing `visitor_phone` or `turnstile_state` column fails the
 write for a message that carries a phone or a Turnstile pass).
 
+When the model fails after a message is stored, `/api/chat` answers 502 JSON
+(`model_unavailable`). The widget keeps the message on screen and offers a
+retry that asks only for the reply, so the message is not stored twice.
+
 ### Chat digest delivery
 
 Leaving the page ends the chat conversation, and an ended conversation

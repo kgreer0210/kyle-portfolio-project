@@ -71,3 +71,19 @@ send, so retries repeat the same email under `chat-digest/<id>`. The
 `chatDigests` sweep in `/api/cron/lead-delivery` retries failed digests up to
 five attempts and ends conversations idle for an hour. It skips conversations
 created before `20270102195100_chat_digest_deliveries.sql`.
+
+The three streaming AI routes (`/api/chat`, the ticket assistant and the
+reply draft) answer through `modelTextStreamResponse` in
+`src/lib/modelTextStream.ts`. It waits for the model's first text before it
+commits to a 200, and logs only the operation, error class, status and code,
+because the SDK's errors carry the prompt. A failure after text has started
+breaks the stream once `onFinish` has run. The UI reads these streams with
+`readTextStream`, which treats an empty or broken stream as an error.
+
+When the model fails before replying, `/api/chat` answers 502
+`model_unavailable`. Unlike the other codes, this one means the visitor's
+message is already stored. The widget keeps that message in the transcript
+and offers to try again. The retry sends `retry: true`, and the route skips
+storing the message when it matches the conversation's latest user message.
+If the conversation ended in the meantime, the retry goes through the usual
+recovery and stores the message in the new conversation.
