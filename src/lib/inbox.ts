@@ -55,6 +55,8 @@ export interface InboxTextGroup {
   id: string;
   /** Its texts in no Ticket yet. */
   textCount: number;
+  /** How many of them are still pending; the rest were answered or archived. */
+  pendingCount: number;
   /** Whether any of them is still pending (No reply needed applies). */
   pending: boolean;
   /** Convert's default title: the first text's first line. */
@@ -183,11 +185,18 @@ function textGroupsOf(
     const entry = groups.get(id);
     if (entry) {
       entry.group.textCount += 1;
+      if (row.pending_state === "pending") entry.group.pendingCount += 1;
       entry.group.pending ||= row.pending_state === "pending";
       entry.last = row;
     } else {
       groups.set(id, {
-        group: { id, textCount: 1, pending: row.pending_state === "pending", defaultTitle: textTicketTitle(row.body) },
+        group: {
+          id,
+          textCount: 1,
+          pendingCount: row.pending_state === "pending" ? 1 : 0,
+          pending: row.pending_state === "pending",
+          defaultTitle: textTicketTitle(row.body),
+        },
         last: row,
       });
     }

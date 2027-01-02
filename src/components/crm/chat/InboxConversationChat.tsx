@@ -70,6 +70,9 @@ interface Done {
 
 const barButton =
   "min-h-[40px] rounded-lg border px-3 py-1.5 text-sm font-semibold disabled:opacity-50";
+const textsLabel = (count: number, kind = "") => `${count} ${kind}${count === 1 ? "text" : "texts"}`;
+/** Some of the group's texts were answered or archived while others are still pending. */
+const partlyPending = (group: InboxTextGroup) => group.pending && group.pendingCount < group.textCount;
 const fieldClass =
   "w-full min-w-0 rounded-lg border border-penn-blue bg-oxford-blue px-3 py-2 text-base text-white focus:border-amber-300 focus:outline-none";
 
@@ -222,6 +225,15 @@ export default function InboxConversationChat({
     </p>
   ) : null;
 
+  // Read from the latest props: a refresh can add texts while a panel is open.
+  const panelGroup = [group, ...earlierGroups].find((entry) => entry && entry.id === target?.id) ?? target;
+  const wholeGroupLine =
+    panelGroup && partlyPending(panelGroup) ? (
+      <p className="text-xs text-text-secondary">
+        {`All ${panelGroup.textCount} texts in this group go into the Ticket, including those no longer pending.`}
+      </p>
+    ) : null;
+
   const panelForms = (
     <>
         {panel === "convert" ? (
@@ -244,6 +256,7 @@ export default function InboxConversationChat({
               maxLength={TICKET_TITLE_MAX_LENGTH}
               className={fieldClass}
             />
+            {wholeGroupLine}
             <p className="text-xs text-text-secondary">
               I&apos;ll triage it and add it to Notion. The client gets no message.
             </p>
@@ -297,6 +310,7 @@ export default function InboxConversationChat({
                     </option>
                   ))}
                 </select>
+                {wholeGroupLine}
                 <p className="text-xs text-text-secondary">A Done Ticket reopens.</p>
               </>
             )}
@@ -327,13 +341,12 @@ export default function InboxConversationChat({
 
   let actionBar: React.ReactNode = null;
   if (group && group.textCount > 0) {
-    const label = group.pending
-      ? group.textCount === 1
-        ? "1 pending text"
-        : `${group.textCount} pending texts`
-      : group.textCount === 1
-        ? "1 text in no Ticket"
-        : `${group.textCount} texts in no Ticket`;
+    const inNoTicket = `${textsLabel(group.textCount)} in no Ticket`;
+    const label = !group.pending
+      ? inNoTicket
+      : partlyPending(group)
+        ? `${textsLabel(group.pendingCount, "pending ")} · ${inNoTicket}`
+        : textsLabel(group.textCount, "pending ");
     actionBar = (
       <div
         className={`flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border px-3 py-2 ${

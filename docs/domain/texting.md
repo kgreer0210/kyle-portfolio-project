@@ -179,8 +179,10 @@ showed (`seen`): the ID of its newest client text and how many client texts
 the conversation had up to it. The database checks this under the client's
 intake lock, in `(created_at, id)` order (`desk_check_seen_texts`). A reply
 and No reply needed act only up to that text, so a newer one is still
-pending when the page refreshes. Convert and Add to Ticket always move the
-whole group, so they refuse while the group has a newer text. A text
+pending when the page refreshes. The action bar then counts both, as in
+"1 pending text · 4 texts in no Ticket", and the Convert and Add to Ticket
+panels say that every text in the group moves. Convert and Add to Ticket
+always move the whole group, so they refuse while the group has a newer text. A text
 assigned from Unmatched keeps its received time and can land before that
 ID; the count then differs, and any action that would touch texts up to
 the ID is refused (a reply is refused either way). A missing ID, as from a

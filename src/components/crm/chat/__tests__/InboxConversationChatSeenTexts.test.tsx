@@ -13,7 +13,7 @@ const props: InboxConversationChatProps = {
   organizationId: "org-1",
   organizationName: "Acme",
   items: [],
-  group: { id: "g-1", textCount: 1, pending: true, defaultTitle: "the form is broken" },
+  group: { id: "g-1", textCount: 1, pendingCount: 1, pending: true, defaultTitle: "the form is broken" },
   tickets: [{ id: TICKET, number: 12, title: "Contact form", statusLabel: "Done" }],
   sendLabel: "Text (478) …-0101",
   replyNumber: "+14785550101",
@@ -63,7 +63,7 @@ describe("InboxConversationChat: texts the page showed", () => {
     await waitFor(() => expect(router.refresh).toHaveBeenCalled());
     const fresh = { throughId: "cm-2", textCount: 2 };
     view.rerender(<InboxConversationChat {...props} seen={fresh} group={{ ...props.group!, textCount: 2 }} />);
-    expect(screen.getByText("2 pending texts")).toBeInTheDocument();
+    expect(screen.getByText("1 pending text · 2 texts in no Ticket")).toBeInTheDocument();
     click("No reply needed");
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(sent(1)).toEqual({ pendingGroupId: "g-1", seen: fresh });
