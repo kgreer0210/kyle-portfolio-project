@@ -77,9 +77,9 @@ function columns(select: string) {
   return select.match(/[a-z_]+(\([^)]*\))?/g) ?? [];
 }
 
-function project(row: Record<string, unknown>, select: string) {
+function project(row: Record<string, unknown>, select: string): Record<string, unknown> {
   return Object.fromEntries(
-    columns(select).map((column) => {
+    columns(select).map((column): [string, unknown] => {
       const [name, inner] = column.replace(")", "").split("(");
       return [name, inner ? project(row[name] as Record<string, unknown>, inner) : row[name]];
     }),
