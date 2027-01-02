@@ -424,6 +424,13 @@ export interface TicketStore {
   claimWelcomeText(phoneE164: string, at: string): Promise<boolean>;
   /** Forget a welcome claim whose text was not sent, so a later save retries. */
   releaseWelcomeText(phoneE164: string): Promise<void>;
+  /**
+   * Claim the one alert about an inbound email that wasn't fully saved.
+   * Returns false when that email already had one.
+   */
+  claimInboundEmailAlert(emailId: string, ticketId: string, at: string): Promise<boolean>;
+  /** Forget a claim whose alert wasn't sent, so a webhook retry sends it. */
+  releaseInboundEmailAlert(emailId: string): Promise<void>;
   // Notion sync (#166). Admin-only data: never shown to clients.
 
   /** The organization's Notion Client page ID, if Kyle linked one. */

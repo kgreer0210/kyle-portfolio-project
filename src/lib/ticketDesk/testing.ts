@@ -176,6 +176,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const relayAlerts: RelayAlert[] = [];
   const smsConsents: TextKeywordConsent[] = [];
   const welcomeTexts = new Map<string, string>();
+  const inboundEmailAlerts = new Set<string>();
   const tickets = new Map<string, DeskTicket>();
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
@@ -1127,6 +1128,16 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async releaseWelcomeText(phoneE164) {
       welcomeTexts.delete(phoneE164);
+    },
+
+    async claimInboundEmailAlert(emailId) {
+      if (inboundEmailAlerts.has(emailId)) return false;
+      inboundEmailAlerts.add(emailId);
+      return true;
+    },
+
+    async releaseInboundEmailAlert(emailId) {
+      inboundEmailAlerts.delete(emailId);
     },
 
     async getOrganizationNotionClient(organizationId) {

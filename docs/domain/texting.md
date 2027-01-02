@@ -75,7 +75,8 @@ retries" below assumes this override. It then calls the desk's
   contact who isn't a member, or a disabled member) get no reply address,
   no portal link and no "reply to this email", only "text me at
   (478) 777-5799 or email me at kylegreer@kygrsolutions.com"
-  (`src/lib/crm-notifications.ts`).
+  (`src/lib/crm-notifications.ts`). A refused reply to a Ticket's signed
+  reply address sends Kyle one Relay alert and never emails the sender.
 
 ## Inbox (ADR-0003)
 
@@ -220,6 +221,8 @@ Relay alerts only; he replies from the admin. Alerts go out for:
   Ticket's alert is sent after triage and carries its triage flags (`⚠
   likely out of scope`, `⚠ urgent`, `⚠ major work`, `⚠ missing info`) on
   the line before the link; later alerts don't.
+- An email reply, or some of its files, that wasn't saved:
+  `[#12 Acme] Email reply not saved: …` (see `docs/domain/tickets.md`).
 - An Unmatched text: `[unknown] +14785550999` and a link to the Unmatched
   list, with no excerpt (`formatUnmatchedAlert`).
 - A Bank document a client sent through their Upload link:

@@ -5,15 +5,22 @@ import {
   stripQuotedReply,
   type InboundConfig,
 } from "@/lib/inboundEmail";
+import type { UnsavedEmail, UnsavedEmailReason } from "@/lib/inboundEmailAlert";
+import {
+  attachmentOnlyBody,
+  isAutomatedEmail,
+  selectInboundAttachments,
+  withCheckedType,
+  type InboundAttachmentInfo,
+  type InboundEmailContent,
+} from "@/lib/inboundEmailContent";
 import type { ReplyResult } from "@/lib/ticketDesk/desk";
 import type { DeskTicket } from "@/lib/ticketDesk/ports";
-import { errorSummary } from "@/lib/safeError";
+import { errorSummary, SafeOperationError } from "@/lib/safeError";
 import type { ProfileRole } from "@/types/crm";
-import {
-  isAdminEmail,
-  maxTicketAttachmentBytes,
-  maxTicketAttachmentsPerSubmission,
-} from "@/lib/crm";
+import { isAdminEmail, maxTicketAttachmentBytes } from "@/lib/crm";
+
+export type { InboundAttachmentInfo };
 
 export interface InboundEventData {
   email_id: string;
@@ -22,14 +29,7 @@ export interface InboundEventData {
   cc?: string[] | null;
   received_for?: string[] | null;
   message_id: string;
-}
-
-export interface InboundAttachmentInfo {
-  filename: string | null;
-  content_type: string;
-  content_disposition: string | null;
-  size: number;
-  download_url: string;
+  subject?: string | null;
 }
 
 export interface ReplyAuthor {
@@ -38,11 +38,12 @@ export interface ReplyAuthor {
   role: ProfileRole;
 }
 
+/** Every lookup throws when it fails, so the webhook answers 500 and is retried. */
 export interface InboundDeps {
   getTicket(ticketId: string): Promise<DeskTicket | null>;
   findProfileByEmail(email: string): Promise<ReplyAuthor | null>;
   isOrganizationMember(userId: string, organizationId: string): Promise<boolean>;
-  getEmailContent(emailId: string): Promise<{ text: string | null; html: string | null }>;
+  getEmailContent(emailId: string): Promise<InboundEmailContent>;
   listAttachments(emailId: string): Promise<InboundAttachmentInfo[]>;
   downloadAttachment(info: InboundAttachmentInfo): Promise<File>;
   postReply(args: {
@@ -52,15 +53,24 @@ export interface InboundDeps {
     files: File[];
     externalMessageId: string;
   }): Promise<ReplyResult>;
+  /** Alert Kyle, at most once per email. False when the alert failed. */
+  alertKyle(ticket: DeskTicket, email: UnsavedEmail): Promise<boolean>;
 }
 
 export type InboundOutcome =
   /**
    * The reply is on the Ticket. `attachments` counts the files saved with
    * it: 0 when their upload failed after the reply committed
-   * (`attachmentsFailed`).
+   * (`attachmentsFailed`). `attachmentsSkipped` counts files left out for
+   * breaking the per-reply limits.
    */
-  | { status: "posted"; ticketId: string; attachments: number; attachmentsFailed?: true }
+  | {
+      status: "posted";
+      ticketId: string;
+      attachments: number;
+      attachmentsFailed?: true;
+      attachmentsSkipped?: number;
+    }
   | { status: "duplicate"; ticketId: string }
   | {
       status: "ignored";
@@ -72,17 +82,25 @@ export type InboundOutcome =
         | "sender_not_member"
         | "empty_body";
     }
-  /** The desk refused the reply; nothing was saved. */
+  /** The reply's attachments were refused; nothing was saved. */
   | { status: "rejected"; ticketId: string; reason: "invalid_attachments" };
 
 const MAX_BODY = 5000;
 
+function replyBody(content: InboundEmailContent): string {
+  const rawText = content.text?.trim() ? content.text : content.html ? htmlToText(content.html) : "";
+  return stripQuotedReply(rawText).slice(0, MAX_BODY);
+}
+
 /**
  * Decide whether an inbound email becomes a ticket reply, then post it.
  * Only `posted` and `duplicate` mean the reply is on the Ticket. Every
- * other outcome ("ignored" before the desk, "rejected" by it) saved
- * nothing and never will, so the route still answers 200 (with
- * `ok: false`) and the provider doesn't retry it.
+ * other outcome ("ignored" before the desk, "rejected" for its
+ * attachments) saved nothing and never will, so the route still answers
+ * 200 (with `ok: false`) and the provider doesn't retry it.
+ *
+ * Kyle is alerted when a reply to a real Ticket isn't fully saved, unless
+ * it is automated or failed DMARC. The sender is never emailed.
  */
 export async function handleInboundEmail(
   data: InboundEventData,
@@ -95,15 +113,44 @@ export async function handleInboundEmail(
     return { status: "ignored", reason: "no_reply_address" };
   }
 
-  const ticket = await deps.getTicket(ticketId);
-  if (!ticket) {
+  const found = await deps.getTicket(ticketId);
+  if (!found) {
     return { status: "ignored", reason: "ticket_not_found" };
   }
+  const ticket = found;
 
   const senderEmail = extractEmailAddress(data.from);
+  const automated = (content?: InboundEmailContent) =>
+    isAutomatedEmail({ from: senderEmail, subject: data.subject, headers: content?.headers });
+
+  const alertKyle = async (
+    content: InboundEmailContent,
+    reason: UnsavedEmailReason,
+    body: string,
+    missingFiles = 0,
+  ): Promise<boolean> => {
+    if (automated(content) || content.dmarc === "fail") return true;
+    return deps.alertKyle(ticket, { emailId: data.email_id, reason, sender: senderEmail, body, missingFiles });
+  };
+
+  /** Nothing was saved, so a failed alert can safely be retried. */
+  const alertRefusal = async (...args: Parameters<typeof alertKyle>) => {
+    if (!(await alertKyle(...args))) throw new SafeOperationError("alertUnsavedEmailReply");
+  };
+
+  const refuseSender = async (
+    reason: "unknown_sender" | "admin_sender" | "sender_not_member",
+  ): Promise<InboundOutcome> => {
+    if (!automated()) {
+      const content = await deps.getEmailContent(data.email_id);
+      await alertRefusal(content, reason, "");
+    }
+    return { status: "ignored", reason };
+  };
+
   const author = senderEmail ? await deps.findProfileByEmail(senderEmail) : null;
   if (!author) {
-    return { status: "ignored", reason: "unknown_sender" };
+    return refuseSender("unknown_sender");
   }
 
   // Kyle replies from the admin (ADR-0003). An admin sender is refused
@@ -111,60 +158,87 @@ export async function handleInboundEmail(
   // posting it as a client would reopen the Ticket and email the other
   // members. Configured admin addresses count whatever their profile's role.
   if (author.role !== "client" || isAdminEmail(author.email)) {
-    return { status: "ignored", reason: "admin_sender" };
+    return refuseSender("admin_sender");
   }
 
   // A valid reply address proves the email came from a thread we sent; it
   // doesn't prove who is replying. Only org members may post.
   if (!(await deps.isOrganizationMember(author.id, ticket.organizationId))) {
-    return { status: "ignored", reason: "sender_not_member" };
+    return refuseSender("sender_not_member");
   }
 
   const content = await deps.getEmailContent(data.email_id);
-  const rawText = content.text?.trim() ? content.text : content.html ? htmlToText(content.html) : "";
-  const body = stripQuotedReply(rawText).slice(0, MAX_BODY);
-  if (!body) {
+  const body = replyBody(content);
+  if (!body && automated(content)) {
     return { status: "ignored", reason: "empty_body" };
   }
 
-  const attachmentInfos = (await deps.listAttachments(data.email_id))
-    .filter(
-      (info) =>
-        info.content_disposition !== "inline" &&
-        info.size > 0 &&
-        info.size <= maxTicketAttachmentBytes,
-    )
-    .slice(0, maxTicketAttachmentsPerSubmission);
+  const selection = selectInboundAttachments(await deps.listAttachments(data.email_id), content.html);
+  let skipped = selection.skipped;
 
   const files: File[] = [];
-  for (const info of attachmentInfos) {
+  for (const info of selection.keep) {
+    let file: File;
     try {
-      files.push(await deps.downloadAttachment(info));
+      file = await deps.downloadAttachment(info);
     } catch (error) {
       // Content-free: a download error can carry the signed URL or filename.
       console.error("[inbound-email] attachment download failed", errorSummary(error));
+      throw new SafeOperationError("downloadInboundAttachment");
     }
+    if (file.size > maxTicketAttachmentBytes) {
+      skipped += 1;
+    } else if (file.size > 0) {
+      files.push(await withCheckedType(file));
+    }
+  }
+
+  const rejectAttachments = async (): Promise<InboundOutcome> => {
+    await alertRefusal(content, "invalid_attachments", body, skipped + files.length);
+    return { status: "rejected", ticketId, reason: "invalid_attachments" };
+  };
+
+  if (!body && files.length === 0) {
+    if (skipped > 0) return rejectAttachments();
+    await alertRefusal(content, "empty_body", "");
+    return { status: "ignored", reason: "empty_body" };
   }
 
   const result = await deps.postReply({
     ticket,
     author,
-    body,
+    body: body || attachmentOnlyBody(files.length),
     files,
     externalMessageId: data.message_id,
   });
 
+  // The reply is saved and a retry would be a duplicate, so a failed alert
+  // here is only logged.
+  const alertMissing = async (missing: number) => {
+    if (missing === 0) return;
+    try {
+      await alertKyle(content, "attachments_missing", "", missing);
+    } catch (error) {
+      console.error("[inbound-email] missing attachments alert failed", errorSummary(error));
+    }
+  };
+
   switch (result.status) {
-    case "posted":
-      return result.attachmentsFailed
-        ? { status: "posted", ticketId, attachments: 0, attachmentsFailed: true }
-        : { status: "posted", ticketId, attachments: files.length };
+    case "posted": {
+      const left = skipped > 0 ? { attachmentsSkipped: skipped } : {};
+      if (result.attachmentsFailed) {
+        await alertMissing(skipped + files.length);
+        return { status: "posted", ticketId, attachments: 0, attachmentsFailed: true, ...left };
+      }
+      await alertMissing(skipped);
+      return { status: "posted", ticketId, attachments: files.length, ...left };
+    }
     case "duplicate":
       return { status: "duplicate", ticketId };
     case "not_found":
       return { status: "ignored", reason: "ticket_not_found" };
     case "invalid_attachments":
-      return { status: "rejected", ticketId, reason: "invalid_attachments" };
+      return rejectAttachments();
   }
 }
 
@@ -185,7 +259,11 @@ export function inboundWebhookAnswer(outcome: InboundOutcome): {
       return {
         status: 200,
         body: { ok: true, ...outcome },
-        warning: outcome.attachmentsFailed ? "attachments_failed" : null,
+        warning: outcome.attachmentsFailed
+          ? "attachments_failed"
+          : outcome.attachmentsSkipped
+            ? "attachments_skipped"
+            : null,
       };
     case "duplicate":
       return { status: 200, body: { ok: true, ...outcome }, warning: null };

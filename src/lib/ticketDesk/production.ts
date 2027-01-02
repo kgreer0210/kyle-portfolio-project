@@ -747,6 +747,20 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("releaseWelcomeText", error);
     },
 
+    async claimInboundEmailAlert(emailId, ticketId, at) {
+      const { error } = await supabase
+        .from("inbound_email_alerts")
+        .insert({ email_id: emailId, ticket_id: ticketId, created_at: at });
+      if (!error) return true;
+      if (error.code === "23505") return false;
+      throw safeOperationError("claimInboundEmailAlert", error);
+    },
+
+    async releaseInboundEmailAlert(emailId) {
+      const { error } = await supabase.from("inbound_email_alerts").delete().eq("email_id", emailId);
+      if (error) throw safeOperationError("releaseInboundEmailAlert", error);
+    },
+
     async getOrganizationNotionClient(organizationId) {
       const { data, error } = await supabase
         .from("organization_notion_links")

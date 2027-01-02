@@ -1813,6 +1813,20 @@ export function createTicketDesk(ports: DeskPorts) {
     },
 
     /**
+     * An inbound email reply, or some of its files, wasn't saved: one Relay
+     * alert per email. Returns false when it failed and may be retried.
+     */
+    async alertUnsavedEmailReply(input: { ticket: DeskTicket; emailId: string; text: string; detail: string }) {
+      const { ticket, emailId } = input;
+      if (!sendsRelayAlert(ticket.channel) || !config.kylePersonalPhone) return true;
+      if (!(await store.claimInboundEmailAlert(emailId, ticket.id, nowIso()))) return true;
+      const outcome = await relayToKyle(ticket, input.text, null, [input.detail]);
+      if (outcome !== "failed") return true;
+      await store.releaseInboundEmailAlert(emailId).catch(logFailure("inbound email alert release failed"));
+      return false;
+    },
+
+    /**
      * Kyle assigned an Unmatched text to a client: the number is saved to a
      * contact (so the next text matches automatically) and every held text
      * from it moves into the client's conversation as a Pending text. No
@@ -2031,7 +2045,7 @@ export function createTicketDesk(ports: DeskPorts) {
       };
     },
 
-    /** Kyle replied (admin screen or email), publicly or as an internal note. */
+    /** Kyle replied (admin screen), publicly or as an internal note. */
     recordKyleReply(input: KyleReplyInput): Promise<ReplyResult> {
       return postReply(input, input.visibility, false);
     },

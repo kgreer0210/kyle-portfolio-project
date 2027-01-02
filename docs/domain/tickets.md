@@ -6,7 +6,7 @@ Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
 `receiveClientText`, `receiveKylePhoneText`, `createLoggedTicket`,
-`recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
+`recordClientReply`, `alertUnsavedEmailReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
 `resumeUnfinishedFollowUps`, `sendText`, `welcomeContactNumber`,
 `resendWelcomeText`, `assignUnmatchedText`, `ignoreUnmatchedText`, and for
 the Inbox `replyInConversation`, `dismissPendingTexts`,
@@ -27,10 +27,12 @@ The inbound email webhook (`/api/email/inbound`, `src/lib/inboundReply.ts`)
 maps each desk outcome explicitly (`inboundWebhookAnswer`): only `posted`
 and `duplicate` are `ok`; an unknown sender, admin sender, non-member, missing Ticket or
 `invalid_attachments` is `ok: false` (still 200, since a retry would be
-refused the same way); a thrown error is 500 so Resend retries. A posted
-reply whose upload failed reports `attachments: 0` and
-`attachmentsFailed`. Attachment download failures are logged with
-`errorSummary` only.
+refused the same way); a thrown error is 500 so Resend retries. A failed
+profile or membership lookup, attachment listing or attachment download
+throws before anything is saved. A posted reply whose upload failed
+reports `attachments: 0` and `attachmentsFailed`, and one with files left
+out reports how many in `attachmentsSkipped`. Attachment download failures
+are logged with `errorSummary` only.
 
 Inbound email accepts client replies only. Kyle replies from the admin
 (ADR-0003) and gets no Ticket emails, so the path that posted an admin's
@@ -40,6 +42,36 @@ depending on them. An email whose sender has an admin profile, or whose
 address is in `CRM_ADMIN_EMAILS` or `CONTACT_EMAIL`, is refused as
 `admin_sender` before membership is checked. It never posts as a client
 reply, even when that profile is also a member of the organization.
+
+An email reply may carry only files; its body is then
+`[1 attachment received]` (or `[N attachments received]`). Inline files
+count, because iPhones send photos inline, and regular attachments go
+first. Empty parts, S/MIME signatures, inline images under 10 KB
+(signature logos and icons) and embedded images shown only in the quoted
+history are left out quietly; the HTML is fetched with
+`html_format: "cid"` to match them by `content_id`. The usual limits apply
+(5 files, 10 MB each): extra or oversized files are left out, and a reply
+left with neither text nor files is `invalid_attachments`. HEIC and HEIF
+photos are accepted on purpose, since Ticket attachments take any type and
+open as downloads. JPEG, PNG, GIF, WebP, HEIC/HEIF and PDF types come from
+the file's first bytes, and a file that claims one without matching is
+stored as `application/octet-stream` (`src/lib/inboundEmailContent.ts`).
+
+Kyle gets a Relay alert (`alertUnsavedEmailReply`) when an email to a real
+Ticket's signed reply address is refused (`unknown_sender`,
+`admin_sender`, `sender_not_member`, `empty_body`, `invalid_attachments`)
+or saved without some of its files. The alert gives the reason and the
+sender, quotes the text only for a member, and points to Resend's
+Receiving tab, where the email is kept. The sender is never emailed. There
+is no alert for an invalid address, a missing Ticket, automated mail
+(auto-replies, bounces, bulk and list mail, judged by headers, sender and
+subject) or mail whose DMARC result from Resend is `fail`. Automated mail
+from a member that has text is still posted as before; without text it is
+ignored. `inbound_email_alerts` (service role only) holds one claim per
+Resend email ID, so retries and replays alert once. If the alert for a
+refusal fails, the claim is released and the webhook answers 500 so Resend
+retries; after a saved reply, a failed alert is only logged. Apply
+`20270102194020_inbound_email_alerts.sql` before deploying this code.
 
 A portal or email reply's attachments are checked against the per-reply
 limits (`validateAttachmentSelection`) before anything commits. If the

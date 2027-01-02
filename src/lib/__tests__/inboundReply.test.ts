@@ -29,6 +29,7 @@ function deps(overrides: Partial<InboundDeps> = {}): InboundDeps {
     postReply: vi.fn(
       async (): Promise<ReplyResult> => ({ status: "posted", messageId: "m-1", attachmentsFailed: false }),
     ),
+    alertKyle: vi.fn(async () => true),
     ...overrides,
   };
 }
@@ -76,7 +77,7 @@ describe("handleInboundEmail", () => {
       reason: "sender_not_member",
     });
     expect(outsider.postReply).not.toHaveBeenCalled();
-    expect(outsider.getEmailContent).not.toHaveBeenCalled();
+    expect(unknown.postReply).not.toHaveBeenCalled();
   });
 
   it("refuses admins before checking org membership", async () => {
@@ -101,7 +102,7 @@ describe("handleInboundEmail", () => {
     expect(htmlOnly.postReply).toHaveBeenCalledWith(expect.objectContaining({ body: "From HTML" }));
   });
 
-  it("keeps real attachments within limits and skips inline images", async () => {
+  it("keeps real attachments within limits and skips small inline images", async () => {
     const attachment = (name: string, overrides = {}) => ({
       filename: name,
       content_type: "image/png",
@@ -118,7 +119,7 @@ describe("handleInboundEmail", () => {
       ]),
     });
     const outcome = await handleInboundEmail(event, config, d);
-    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 5 });
+    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 5, attachmentsSkipped: 2 });
     expect(d.downloadAttachment).toHaveBeenCalledTimes(5);
   });
 
@@ -195,8 +196,8 @@ describe("handleInboundEmail", () => {
         throw new Error("GET https://files/shot.png?token=secret for jane@acme.com failed");
       }),
     });
-    const outcome = await handleInboundEmail(event, config, d);
-    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 0 });
+    await expect(handleInboundEmail(event, config, d)).rejects.toThrow("downloadInboundAttachment failed");
+    expect(d.postReply).not.toHaveBeenCalled();
     const logged = JSON.stringify(error.mock.calls);
     expect(logged).not.toContain("secret");
     expect(logged).not.toContain("jane@acme.com");
