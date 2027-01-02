@@ -112,11 +112,55 @@ const URL_QUERY = /((?:[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>]*|(?:^|[\s"'(=])\/[^\s?#
 
 /** `token=…` anywhere, even after a relative path `URL_QUERY` misses. */
 const TOKEN_PAIR = /(^|[^A-Za-z0-9])((?:access_|refresh_)?token)=[^&;,\s"'<>]+/gi;
-/** Supabase signed URL tokens are JWTs. */
-const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g;
 /** Ticket upload claims (`uploadClaimPrefix` in src/lib/ticketUploads.ts). */
 const UPLOAD_CLAIM = /kygr_upload_[A-Za-z0-9_.-]*/g;
 const UPLOAD_SECRET_KEYS = new Set(["uploadurl", "uploadtoken", "signedurl"]);
+
+/** `[A-Za-z0-9_]`, the word characters of a regex `\b`. */
+function isWordChar(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 95;
+}
+
+/** Where the base64url run (`[A-Za-z0-9_-]`) at `from` ends. */
+function jwtSegmentEnd(value: string, from: number): number {
+  let end = from;
+  for (;;) {
+    const code = value.charCodeAt(end);
+    if (code !== 45 && !isWordChar(code)) return end;
+    end += 1;
+  }
+}
+
+/**
+ * Redacts JWTs (Supabase signed URL tokens): `eyJ` at a word boundary plus
+ * at least one more character, then `.`, a second segment, `.` and an
+ * optional third. A regex for this is quadratic on input like
+ * `-eyJa-eyJa…`; this scan tries only the first possible start in each
+ * run, so it is linear. Exported for tests.
+ */
+export function redactJwts(value: string): string {
+  const DOT = 46;
+  let result = "";
+  let copied = 0;
+  let start = value.indexOf("eyJ");
+  while (start !== -1) {
+    let next = start + 3;
+    if (!isWordChar(value.charCodeAt(start - 1))) {
+      const firstEnd = jwtSegmentEnd(value, next);
+      // A later start in this run would end at the same place and fail too.
+      next = firstEnd;
+      if (firstEnd > start + 3 && value.charCodeAt(firstEnd) === DOT) {
+        const secondEnd = jwtSegmentEnd(value, firstEnd + 1);
+        if (secondEnd > firstEnd + 1 && value.charCodeAt(secondEnd) === DOT) {
+          result += value.slice(copied, start) + FILTERED;
+          copied = next = jwtSegmentEnd(value, secondEnd + 1);
+        }
+      }
+    }
+    start = value.indexOf("eyJ", next);
+  }
+  return copied === 0 ? value : result + value.slice(copied);
+}
 
 function redactPhones(value: string): string {
   return value.replace(PHONE_PATTERN, `$1${FILTERED}`);
@@ -134,7 +178,7 @@ export function scrubText(value: string): string {
   }
   next = stripQuery(next);
   if (next.includes("=")) next = next.replace(TOKEN_PAIR, `$1$2=${FILTERED}`);
-  if (next.includes("eyJ")) next = next.replace(JWT, FILTERED);
+  if (next.includes("eyJ")) next = redactJwts(next);
   if (next.includes("kygr_upload_")) next = next.replace(UPLOAD_CLAIM, FILTERED);
   return redactPhones(next);
 }
