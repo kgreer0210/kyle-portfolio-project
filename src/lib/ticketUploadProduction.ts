@@ -15,16 +15,20 @@ import {
 
 type Bucket = ReturnType<SupabaseClient["storage"]["from"]>;
 
+function isMissing(error: NonNullable<Awaited<ReturnType<Bucket["info"]>>["error"]>): boolean {
+  // Storage versions differ: a NoSuchKey code, or a 404 in either field.
+  const code = "code" in error ? error.code : undefined;
+  return (
+    code === "NoSuchKey" ||
+    (code === undefined && (error.status === 404 || String(error.statusCode) === "404"))
+  );
+}
+
 /** The stored size of a file in the bucket, or null when it isn't there. */
 export async function storedFileSize(bucket: Bucket, path: string): Promise<number | null> {
   const { data, error } = await bucket.info(path);
   if (error) {
-    // Storage versions differ: a NoSuchKey code, or a 404 in either field.
-    const code = "code" in error ? error.code : undefined;
-    const missing =
-      code === "NoSuchKey" ||
-      (code === undefined && (error.status === 404 || String(error.statusCode) === "404"));
-    if (missing) return null;
+    if (isMissing(error)) return null;
     throw safeOperationError("ticketUploadInfo", error);
   }
   if (typeof data.size !== "number") throw safeOperationError("ticketUploadInfo", null);
@@ -38,6 +42,13 @@ function createSupabaseUploadStorage(supabase: SupabaseClient): TicketUploadStor
       const { data, error } = await bucket().createSignedUploadUrl(path, { upsert: false });
       if (error || !data) throw safeOperationError("ticketUploadSign", error);
       return data.signedUrl;
+    },
+    async move(from, to) {
+      const { error } = await bucket().move(from, to);
+      if (!error) return true;
+      // A move that lost a race may fail some other way; the source is gone.
+      if (isMissing(error) || (await storedFileSize(bucket(), from)) === null) return false;
+      throw safeOperationError("ticketUploadClaim", error);
     },
     sizeOf: (path) => storedFileSize(bucket(), path),
     async usedUploadIds(uploadIds) {

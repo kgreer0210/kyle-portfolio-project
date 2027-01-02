@@ -51,7 +51,7 @@ export async function uploadTicketAttachments(args: {
       // Moving consumes the staged file, so only one submit can take it.
       const { error: moveError } = await bucket.move(file.staged.path, storagePath);
       if (moveError) throw safeOperationError("ticketUploadMove", moveError);
-      // The upload URL outlives the move, so measure what actually moved.
+      // Measure what actually moved, whatever size the caller passed.
       try {
         size = (await storedFileSize(bucket, storagePath)) ?? 0;
         if (size <= 0 || size > maxTicketAttachmentBytes) {

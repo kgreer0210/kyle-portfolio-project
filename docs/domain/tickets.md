@@ -54,8 +54,11 @@ upload URL (no upsert) for `staging/<issued at>-<upload id>` in the
 `ticket-attachments` bucket, plus an HMAC-signed claim that binds the file to
 that user, organization and Ticket (or to a new Ticket) for one hour
 (`src/lib/ticketUploadService.ts`). The form submits only the claims. Before
-anything is saved, the route checks each claim, the file count, and that the
-file exists and its stored size is within the limit. The desk then moves the
+anything is saved, the route checks each claim and the file count, takes
+each file by moving it to a fresh name in staging, and checks that its
+stored size is within the limit. A claim therefore works once: when two
+submits race on one claim, the second gets a `400` and saves nothing. The
+desk then moves the
 file into the usual layout through `uploadTicketAttachments`, with the
 message's visibility. The upload ID becomes the `ticket_attachments` row ID,
 so an upload is attached at most once. If an upload fails, nothing is

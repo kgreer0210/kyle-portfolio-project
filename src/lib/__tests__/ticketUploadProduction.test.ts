@@ -158,8 +158,8 @@ describe("staged Ticket attachments in Supabase", () => {
   });
 
   it("records the size of the file actually moved", async () => {
-    const { path, files } = await claimed();
-    api.objects.set(path, 42);
+    const { files } = await claimed();
+    api.objects.set(files[0].staged.path, 42);
     await uploadTicketAttachments({ ...target, files });
     expect(api.rows[0].file_size).toBe(42);
   });
@@ -172,9 +172,9 @@ describe("staged Ticket attachments in Supabase", () => {
   });
 
   it("refuses to attach a file issued for someone else", async () => {
-    const { path, files } = await claimed();
+    const { files } = await claimed();
     await expect(uploadTicketAttachments({ ...target, uploadedBy: "someone-else", files })).rejects.toThrow();
-    expect(api.objects.has(path)).toBe(true);
+    expect(api.objects.has(files[0].staged.path)).toBe(true);
     expect(api.rows).toEqual([]);
   });
 
@@ -185,6 +185,14 @@ describe("staged Ticket attachments in Supabase", () => {
     api.failInfo = false;
     api.objects.delete(path);
     expect(await uploads.claim(owner, [slot.claim])).toMatchObject({ status: "invalid" });
+  });
+
+  it("gives a file to only one of two claims made at once", async () => {
+    const { uploads, slot, path } = await staged();
+    const results = await Promise.all([uploads.claim(owner, [slot.claim]), uploads.claim(owner, [slot.claim])]);
+    expect(results.map((result) => result.status).sort()).toEqual(["claimed", "invalid"]);
+    expect(api.objects.has(path)).toBe(false);
+    expect([...api.objects.keys()]).toEqual([expect.stringMatching(/^staging\/\d{13}-[0-9a-f-]{36}$/)]);
   });
 
   it("sweeps abandoned files", async () => {

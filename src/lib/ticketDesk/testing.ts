@@ -195,6 +195,13 @@ export function createInMemoryUploadStorage(): InMemoryUploadStorage {
     async createUploadUrl(path) {
       return `${base}${path}`;
     },
+    async move(from, to) {
+      const size = objects.get(from);
+      if (size === undefined) return false;
+      objects.delete(from);
+      objects.set(to, size);
+      return true;
+    },
     async sizeOf(path) {
       return objects.get(path) ?? null;
     },

@@ -1,9 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import {
-  maxTicketAttachmentBytes,
-  maxTicketAttachmentsPerSubmission,
-  validateAttachmentSelection,
-} from "@/lib/crm";
+import { maxTicketAttachmentsPerSubmission, validateAttachmentSelection } from "@/lib/crm";
 import { errorSummary } from "@/lib/safeError";
 import {
   stagedAttachmentsField,
@@ -36,6 +32,8 @@ export const uploadUnavailableMessage =
 export interface TicketUploadStorage {
   /** A single-use signed upload URL for `path`, without upsert. */
   createUploadUrl(path: string): Promise<string>;
+  /** Move a file. False when `from` is gone, as when another move took it. */
+  move(from: string, to: string): Promise<boolean>;
   /** The stored size in bytes, or null when there is no such file. */
   sizeOf(path: string): Promise<number | null>;
   /** Which of these upload IDs already became attachments. */
@@ -136,8 +134,10 @@ export function createTicketUploads(deps: {
     },
 
     /**
-     * Check claims before anything is saved. `otherFiles` counts files sent
-     * in the form itself, which share the limit.
+     * Check claims and take their files before anything is saved. Each file
+     * moves to a name only this call knows, so of two submits racing on one
+     * claim the second is refused here. `otherFiles` counts files sent in
+     * the form itself, which share the limit.
      */
     async claim(
       owner: TicketUploadOwner,
@@ -169,24 +169,40 @@ export function createTicketUploads(deps: {
       const used = await storage.usedUploadIds(payloads.map((payload) => payload.uploadId));
       if (used.length > 0) return invalid();
 
-      const sizes = await Promise.all(payloads.map((payload) => storage.sizeOf(stagedPath(payload))));
+      // Still a staged name, so the sweep removes a file never attached.
+      const paths = payloads.map(({ issuedAt }) => stagedPath({ issuedAt, uploadId: randomUUID() }));
+      const moves = await Promise.allSettled(
+        payloads.map((payload, index) => storage.move(stagedPath(payload), paths[index])),
+      );
+      const taken = paths.filter((_, index) => {
+        const move = moves[index];
+        return move.status === "fulfilled" && move.value;
+      });
+      if (taken.length < paths.length) {
+        await removeQuietly(taken);
+        for (const move of moves) if (move.status === "rejected") throw move.reason;
+        return invalid();
+      }
+
+      const sizes = await Promise.all(paths.map((path) => storage.sizeOf(path)));
       const files: StagedTicketFile[] = [];
       for (const [index, payload] of payloads.entries()) {
         const size = sizes[index];
-        if (size === null || size <= 0) return invalid();
+        if (size === null || size <= 0) {
+          await removeQuietly(paths);
+          return invalid();
+        }
         files.push({
           name: payload.name,
           size,
           type: payload.type,
-          staged: { uploadId: payload.uploadId, path: stagedPath(payload), owner: { ...owner } },
+          staged: { uploadId: payload.uploadId, path: paths[index], owner: { ...owner } },
         });
       }
 
       const error = validateAttachmentSelection(files);
       if (error) {
-        await removeQuietly(
-          files.filter((file) => file.size > maxTicketAttachmentBytes).map((file) => file.staged.path),
-        );
+        await removeQuietly(paths);
         return invalid(error);
       }
       return { status: "claimed", files };

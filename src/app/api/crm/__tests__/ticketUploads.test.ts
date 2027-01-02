@@ -128,6 +128,21 @@ describe("direct Ticket attachment uploads", () => {
     expect(world.test.store.tickets.size).toBe(2);
   });
 
+  it("saves one reply or Ticket when the same claim is submitted twice at once", async () => {
+    const forReply = await upload(OWN);
+    const replies = await Promise.all([1, 2].map(() => sendReply(form({ body: "See photo" }, forReply))));
+    expect(replies.map((response) => response.status).sort()).toEqual([201, 400]);
+    expect(world.test.store.messages).toHaveLength(1);
+
+    const forTicket = await upload(null);
+    const tickets = await Promise.all(
+      [1, 2].map(() => createTicket(request("/api/crm/tickets", form({ title: "T", description: "D" }, forTicket)))),
+    );
+    expect(tickets.map((response) => response.status).sort()).toEqual([201, 400]);
+    expect(world.test.store.tickets.size).toBe(3);
+    expect(world.test.store.attachments).toHaveLength(2);
+  });
+
   it("still accepts files sent in the form", async () => {
     const data = form({ body: "Old tab" });
     data.append("attachments", new File(["x"], "old.txt"));

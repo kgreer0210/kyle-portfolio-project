@@ -150,6 +150,9 @@ describe("staged Ticket attachments", () => {
     const [slot] = await issue(world, world.owner);
     world.store.uploadStorage.browserUpload(slot.uploadUrl, 10);
     const files = await claim(world, world.owner, [slot.claim]);
+    expect(await world.uploads.claim(world.owner, [slot.claim])).toMatchObject({ status: "invalid" });
+    // Filled again before the first submit saved its row.
+    world.store.uploadStorage.browserUpload(slot.uploadUrl, 15);
     const again = await claim(world, world.owner, [slot.claim]);
     const reply = { ticketId: world.ticket.id, author: client, body: "Hi", channel: "portal" as const };
     await world.desk.recordClientReply({ ...reply, files });
@@ -158,11 +161,26 @@ describe("staged Ticket attachments", () => {
     world.store.uploadStorage.browserUpload(slot.uploadUrl, 20);
     expect(await world.uploads.claim(world.owner, [slot.claim])).toMatchObject({ status: "invalid" });
 
-    // Two submits that both passed the check: only the first gets the file.
+    // The upload ID is the row ID: only the first gets attached.
     vi.spyOn(console, "error").mockImplementation(() => {});
     expect(await world.desk.recordClientReply({ ...reply, files: again }))
       .toMatchObject({ status: "posted", attachmentsFailed: true });
     expect(world.store.attachments).toHaveLength(1);
+  });
+
+  it("leaves no taken file behind when another file of the same submit is missing", async () => {
+    const world = setup();
+    const claims = await upload(world, world.owner);
+    const [missing] = await issue(world, world.owner);
+    expect(await world.uploads.claim(world.owner, [...claims, missing.claim])).toMatchObject({ status: "invalid" });
+    expect(world.store.uploadStorage.objects.size).toBe(0);
+  });
+
+  it("sweeps a taken file that was never attached", async () => {
+    const world = setup();
+    await claim(world, world.owner, await upload(world, world.owner));
+    world.clock.set(new Date(world.clock.now().getTime() + 4 * HOUR).toISOString());
+    expect(await world.uploads.sweepAbandoned()).toBe(1);
   });
 
   it("keeps the reply when a staged file vanished before the move", async () => {
