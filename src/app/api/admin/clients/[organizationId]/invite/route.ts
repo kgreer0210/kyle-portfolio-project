@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
-import { inviteClientToOrganization } from "@/lib/crm-invites";
+import { InviteError, inviteClientToOrganization } from "@/lib/crm-invites";
 import { sendInviteSentNotification } from "@/lib/crm-notifications";
 import { isRowId } from "@/lib/adminRouteInput";
+import { errorSummary } from "@/lib/safeError";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 
 interface RouteParams {
@@ -59,12 +60,10 @@ export async function POST(_request: NextRequest, { params }: RouteParams) {
 
     return NextResponse.json({ ok: true, method: result.method });
   } catch (inviteError) {
-    console.error("Deferred client invite error:", inviteError);
-    return jsonError(
-      inviteError instanceof Error
-        ? inviteError.message
-        : "Unable to send the client invite.",
-      500,
-    );
+    if (inviteError instanceof InviteError) {
+      return jsonError(inviteError.message, inviteError.status);
+    }
+    console.error("Deferred client invite error:", errorSummary(inviteError));
+    return jsonError("Unable to send the client invite. Please try again.", 500);
   }
 }

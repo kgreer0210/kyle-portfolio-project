@@ -42,3 +42,5 @@ nothing to a disabled profile. In the database, `is_admin()` and
 admits CRM data must go through one of them. The one exception is that a
 user can still read their own `profiles` row, which the middleware needs.
 No one but an enabled admin can change a profile's status.
+A portal invite is refused for a disabled profile and never changes an
+existing profile's status (`docs/domain/client-setup.md`).

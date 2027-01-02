@@ -351,7 +351,9 @@ export async function sendTicketDoneEmail(args: {
 
 /**
  * Fallback delivery for portal access when Supabase's built-in invite email
- * can't be used (the address is already registered).
+ * can't be used (the address is already registered). Throws whenever the
+ * email wasn't sent, unconfigured email included: the admin asked for this
+ * one email and must not be told it went out.
  */
 export async function sendPortalAccessLinkEmail(args: {
   to: string;
@@ -361,8 +363,9 @@ export async function sendPortalAccessLinkEmail(args: {
 }) {
   const greeting = args.clientName ? `Hi ${escapeHtml(args.clientName)},` : "Hi,";
 
-  await sendEmail({
+  const sent = await sendEmail({
     operation: "portal_access_link",
+    throwOnFailure: true,
     to: [args.to],
     subject: `Your client portal access for ${args.organizationName}`,
     html: `
@@ -375,4 +378,7 @@ export async function sendPortalAccessLinkEmail(args: {
     `,
     text: `${args.clientName ? `Hi ${args.clientName},` : "Hi,"}\n\nHere's your sign-in link for the ${args.organizationName} client portal. Use it once to set up your access, then you can follow your support tickets and ask for help from there.\n\n${args.actionLink}\n\nThis link is single-use and expires. If it has expired, reply to this email and we'll send a new one.`,
   });
+  if (!sent) {
+    throw new SafeOperationError("portal_access_link");
+  }
 }

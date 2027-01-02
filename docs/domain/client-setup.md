@@ -40,6 +40,39 @@ per field (`fieldErrors`) so the form marks the right input.
 Admin routes validate params and bodies with zod before any query
 (`src/lib/adminRouteInput.ts`: row IDs are UUIDs).
 
+### Portal invites
+
+`inviteClientToOrganization` (`src/lib/crm-invites.ts`) invites the primary
+contact saved on the client record. Before anything is sent, it looks for a
+profile with that email, ignoring case, and reads that profile's memberships.
+A failed read stops the invite.
+
+An address that belongs only to a different client is refused with an error
+naming that client, because the portal shows a person just their oldest
+membership (`getPrimaryOrganizationMembership`). People who already belong to
+several clients keep every membership and sign in as before, and an invite
+can still be resent for any client they already belong to. A disabled
+profile is always refused, and the error points to "Restore access" on the
+People tab. When the disabled person is this client's contact, the client
+record shows that pointer in place of the invite button.
+
+An invite never changes an existing profile or membership, so an active
+profile stays active. A new profile starts as `invited`. For an existing
+profile, or a confirmed account without one, the membership is saved before
+the email goes out. Supabase sends
+its own invite email while the account is unconfirmed; a confirmed account
+gets a one-time sign-in link through Resend. When that email fails, or
+Resend isn't configured, the admin sees the failure and the membership
+stays, so trying again resends it.
+
+A brand-new address (or an unconfirmed account with no profile) is the one
+exception to saving first.
+`inviteUserByEmail` creates the account and sends the email in a single
+step, and a membership needs that account to exist, so the profile and
+membership are saved right after. Keeping that step leaves first invites on
+Supabase's invite email and creates no account when the send fails. If the
+save fails after the email went out, the admin is told and can try again.
+
 ### Revoking portal access
 
 Each client member on the People tab of the client record has a "Revoke

@@ -11,7 +11,7 @@ import NotionClientLinkForm from "@/components/crm/NotionClientLinkForm";
 import OrgNoteDeleteButton from "@/components/crm/OrgNoteDeleteButton";
 import OrgNoteForm from "@/components/crm/OrgNoteForm";
 import StatusBadge from "@/components/crm/StatusBadge";
-import { activeTicketStatuses, formatDateTime } from "@/lib/crm";
+import { activeTicketStatuses, formatDateTime, normalizeEmail } from "@/lib/crm";
 import { getOrganizationActivity } from "@/lib/crm-activity";
 import { requireAdminUser } from "@/lib/auth";
 import type { BillingType, ProfileRole, ProfileStatus, TicketStatus } from "@/types/crm";
@@ -156,6 +156,13 @@ export default async function AdminClientDetailPage({
   const canInvite = Boolean(
     organization.primary_contact_name && organization.primary_contact_email,
   );
+  // The invite route refuses a disabled profile; restoring is the way back.
+  const contactEmail = normalizeEmail(organization.primary_contact_email || "");
+  const contactAccessRevoked = organizationMembers.some(
+    (member) =>
+      isProfileDisabled(member.profiles) &&
+      normalizeEmail(member.profiles?.email || "") === contactEmail,
+  );
 
   return (
     <main className="space-y-6">
@@ -224,7 +231,13 @@ export default async function AdminClientDetailPage({
             content: (
               <div className="admin-panel p-6">
                 <h3 className="text-xl font-semibold text-white">Members</h3>
-                {!hasActiveMember && canInvite ? (
+                {!hasActiveMember && canInvite && contactAccessRevoked ? (
+                  <p className="mt-4 text-sm leading-6 text-text-secondary">
+                    Portal access for this client&apos;s contact has been
+                    revoked, so no invite can be sent. Use &quot;Restore
+                    access&quot; below to give it back.
+                  </p>
+                ) : !hasActiveMember && canInvite ? (
                   <ClientInviteButton
                     organizationId={organization.id}
                     hasMember={organizationMembers.length > 0}
