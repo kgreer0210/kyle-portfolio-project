@@ -45,6 +45,27 @@ task, and `POST /api/crm/tickets` answers `201` with the `ticketId` and an
 opens the Ticket with `?attachments=failed`, which shows that message, so
 the client never resubmits and duplicates the Ticket.
 
+Vercel caps request bodies at 4.5 MB, so the new Ticket form and both reply
+boxes upload attachments straight to storage
+(`src/lib/browserTicketUpload.ts`). `POST /api/crm/tickets/uploads` applies
+the same access rules as the submit routes and gives each signed-in user 10
+uploads a minute and 60 an hour. For each file it returns a single-use signed
+upload URL (no upsert) for `staging/<issued at>-<upload id>` in the
+`ticket-attachments` bucket, plus an HMAC-signed claim that binds the file to
+that user, organization and Ticket (or to a new Ticket) for one hour
+(`src/lib/ticketUploadService.ts`). The form submits only the claims. Before
+anything is saved, the route checks each claim, the file count, and that the
+file exists and its stored size is within the limit. The desk then moves the
+file into the usual layout through `uploadTicketAttachments`, with the
+message's visibility. The upload ID becomes the `ticket_attachments` row ID,
+so an upload is attached at most once. If an upload fails, nothing is
+submitted and the draft stays; a retry uploads the files again. Any file type
+is accepted, including HEIC and files with no type. The declared type is only
+recorded, and downloads are always served as attachments. Files left in
+staging for over three hours are removed after the next upload starts. The
+routes still accept files sent in the form itself, for older open tabs.
+Never log a signed URL or a claim.
+
 Only the service role writes `tickets`, `ticket_messages`,
 `ticket_attachments` and the files in the `ticket-attachments` bucket. The
 signed-in connection, an admin's included, can only read them: it has no
