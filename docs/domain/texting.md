@@ -22,7 +22,8 @@ retries" below assumes this override. It then calls the desk's
 - The sender is matched to a client by `contact_phone_numbers`. A text from
   a number not saved to any client becomes an Unmatched text (see
   "Unmatched texts" below). Carrier keywords (STOP, START, HELP, ...) never
-  reach a conversation or a Ticket; see "Texting opt-out" below.
+  reach a conversation or a Ticket; see "Texting opt-out" below. A one-word
+  "Yes" is normally an ordinary text, with the same intake and Relay alert.
 - A saved client's text is written in one transaction,
   `desk_receive_client_text` (the store's `receiveClientTextIntake`), under
   the number's advisory lock and the per-client intake lock
@@ -240,7 +241,9 @@ A text from `KYLE_PERSONAL_PHONE` to the Business number
 (`receiveKylePhoneText`) never reaches a client:
 
 - A carrier keyword (STOP, START, HELP, ...) is handled as from any number
-  (consent row; Twilio sends the reply).
+  (consent row; Twilio sends the reply). The same rules for `OptOutType`
+  and a one-word "Yes" apply, so a "Yes" that isn't an opt-in gets the
+  auto-answer.
 - Anything else is claimed by its `MessageSid` in `inbound_texts` (linked to
   nothing) and answered once with `kylePhoneAutoAnswer` (the Inbox link).
   Nothing else is written; a retried webhook finds the claim and sends
@@ -297,13 +300,37 @@ logged with `unmatched_text_id`.
 - Opt-outs live in `sms_consents`, the one consent and opt-out record (see
   "Legal pages and SMS consent"). STOP (and STOPALL, UNSUBSCRIBE, CANCEL,
   END, QUIT, REVOKE, OPTOUT) from any number appends an `sms_keyword` row
-  with `consent = false`; START (YES, UNSTOP) appends one with
+  with `consent = false`; START (UNSTOP, and YES only as described below)
+  appends one with
   `consent = true` (`recordTextKeywordConsent` in `production.ts`). HELP
   (INFO) records nothing. "Opted out" is `sms_is_opted_out` (the store's
   `isTextOptedOut`). Keywords are claimed in `inbound_texts` like any text,
   in the same transaction as the consent row (`desk_record_text_keyword`),
   so a retried webhook records once. The keyword lists are in
-  `src/lib/ticketDesk/rules.ts` (`carrierKeyword`) and match Twilio's.
+  `src/lib/ticketDesk/rules.ts` (`carrierKeyword`) and match Twilio's
+  defaults.
+- Twilio's `OptOutType` field (`STOP`, `START` or `HELP`) says what
+  Advanced Opt-Out did with a text. Twilio adds it only when Advanced
+  Opt-Out is on and matched one of its keywords. The webhook passes it to
+  the desk, which follows it even for a word it doesn't know or a text with
+  media (`inboundKeyword`). `sms_consents` accepts only the known keywords,
+  so a custom keyword is stored as `STOP` or `START` and an opt-out is
+  never lost. If the field and a known keyword ever disagree, STOP wins,
+  then HELP. Without the field, or with a value the desk doesn't know, the
+  keyword lists decide as before.
+- A one-word "Yes" is usually a client's answer, so the desk delivers it as
+  an ordinary text (joined to a Ticket, a Pending text, or an Unmatched
+  text, with the Relay alert) and records no consent row. The one exception
+  is a "Yes" that arrives with `OptOutType=START` from a number that is
+  opted out: Twilio has opted that number back in, so the desk records a
+  `YES` opt-in and doesn't deliver the text. When `OptOutType` is absent,
+  "Yes" never clears a STOP, because with Advanced Opt-Out on that means
+  Twilio didn't treat it as an opt-in. The text reaches Kyle and the number
+  stays opted out until START. If Advanced Opt-Out were off, Twilio's
+  default handling would opt the number back in without sending the field,
+  and the desk would keep it opted out, which errs on the side of not
+  texting. A retried "Yes" may find the opt-out state changed, but both
+  paths claim the same `MessageSid`, so the retry writes nothing.
 - This includes `KYLE_PERSONAL_PHONE`: his STOP stops his Relay alerts
   until his START.
 - The desk never texts an opted-out number, or one saved with texting off
@@ -383,8 +410,20 @@ set the Standard Opt-Out keywords to:
 
 - Opt-Out: `stop, stopall, unsubscribe, cancel, end, quit, revoke, optout`,
   message `TEXT_STOP_REPLY`.
-- Opt-In: `start, yes, unstop`, message `TEXT_START_REPLY`.
+- Opt-In: `start, unstop`, message `TEXT_START_REPLY`. Removing `yes` is
+  recommended (see below).
 - Help: `help, info`, message `TEXT_HELP_REPLY`.
 
 Twilio still posts these texts to the webhook, so the desk records them.
-Keep the keyword lists in step with `carrierKeyword`.
+Keep the keyword lists in step with `carrierKeyword`, except for `yes`.
+
+Remove `yes` from the Opt-In keywords. Twilio lets you remove it, unlike
+`start` and `unstop`, and `/terms`, `/privacy` and the STOP confirmation
+tell clients to reply START. In the Twilio Console, open the Messaging
+Service's **Opt-Out** tab, edit **Standard Opt-Out Keywords**, delete `yes`
+under **Opt-In** so only `start, unstop` remain, and save. Until then, a
+client who answers "Yes" still gets Twilio's "You're resubscribed" reply
+(`TEXT_START_REPLY`), even though the desk delivers that "Yes" to Kyle, and
+an opted-out number that texts "Yes" is opted back in. Keep Advanced
+Opt-Out on: without it Twilio sends no `OptOutType` and its default
+handling treats YES as an opt-in.

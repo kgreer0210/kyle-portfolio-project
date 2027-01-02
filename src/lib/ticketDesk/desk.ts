@@ -35,7 +35,8 @@ import {
   adminInboxUrl,
   adminTicketUrl,
   adminUnmatchedTextsUrl,
-  carrierKeyword,
+  consentKeyword,
+  inboundKeyword,
   type CarrierKeyword,
   formatClientTextAlert,
   formatRelayAlert,
@@ -243,6 +244,8 @@ export interface ClientTextInput {
   providerMessageId: string;
   /** Images and other media attached (MMS); noted but not stored. */
   mediaCount: number;
+  /** What the provider did with this text as a keyword (Twilio `OptOutType`). */
+  optOutType?: CarrierKeyword | null;
 }
 
 export type ClientTextResult =
@@ -262,6 +265,8 @@ export interface KylePhoneTextInput {
   body: string;
   /** Provider message ID (Twilio MessageSid), so a retry answers nothing twice. */
   providerMessageId: string;
+  /** What the provider did with this text as a keyword (Twilio `OptOutType`). */
+  optOutType?: CarrierKeyword | null;
 }
 
 export type KylePhoneTextResult =
@@ -579,9 +584,22 @@ export function createTicketDesk(ports: DeskPorts) {
       consent:
         keyword === "help"
           ? null
-          : { consent: keyword === "start", keyword: input.body.trim().toUpperCase() },
+          : { consent: keyword === "start", keyword: consentKeyword(input.body, keyword) },
     });
     return recorded ? { status: "carrier_keyword", keyword } : { status: "duplicate" };
+  }
+
+  /**
+   * The carrier keyword an inbound text is handled as, if any (see
+   * `inboundKeyword`). A "yes" Twilio took as an opt-in is one only while
+   * the number is opted out. A retry may read the other state, but every
+   * path claims the same MessageSid, so it is a duplicate either way. A
+   * failed lookup throws so the provider retries.
+   */
+  async function keywordFor(input: ClientTextInput): Promise<CarrierKeyword | null> {
+    const keyword = inboundKeyword(input);
+    if (keyword !== "start_if_opted_out") return keyword;
+    return (await store.isTextOptedOut(input.from)) ? "start" : null;
   }
 
   /**
@@ -1673,7 +1691,7 @@ export function createTicketDesk(ports: DeskPorts) {
       if (config.kylePersonalPhone && input.from === config.kylePersonalPhone) {
         return { status: "personal_number" };
       }
-      const keyword = input.mediaCount === 0 ? carrierKeyword(input.body) : null;
+      const keyword = await keywordFor(input);
       if (keyword) return handleCarrierKeyword(input, keyword);
       return routeClientText(input);
     },
@@ -1690,12 +1708,10 @@ export function createTicketDesk(ports: DeskPorts) {
     async receiveKylePhoneText(input: KylePhoneTextInput): Promise<KylePhoneTextResult> {
       const from = config.kylePersonalPhone;
       if (!from) throw new Error("Kyle's phone text: KYLE_PERSONAL_PHONE is not set");
-      const keyword = carrierKeyword(input.body);
+      const text: ClientTextInput = { ...input, from, mediaCount: 0 };
+      const keyword = await keywordFor(text);
       if (keyword) {
-        const handled = await handleCarrierKeyword(
-          { from, body: input.body, providerMessageId: input.providerMessageId, mediaCount: 0 },
-          keyword,
-        );
+        const handled = await handleCarrierKeyword(text, keyword);
         return handled.status === "carrier_keyword" ? handled : { status: "duplicate" };
       }
       const claimed = await store.claimKylePhoneText({

@@ -49,7 +49,10 @@ describe("ticket desk: keyword rows the consent record accepts", () => {
         expect(family).toContain(row.keyword);
       }
       const upper = word.trim().toUpperCase();
-      const expected = STOP_FAMILY.includes(upper) || START_FAMILY.includes(upper) ? 1 : 0;
+      // YES from a number that isn't opted out is an ordinary text
+      // (yesReplyAndOptOutType.test.ts).
+      const expected =
+        STOP_FAMILY.includes(upper) || (START_FAMILY.includes(upper) && upper !== "YES") ? 1 : 0;
       expect(store.smsConsents).toHaveLength(expected);
     },
   );

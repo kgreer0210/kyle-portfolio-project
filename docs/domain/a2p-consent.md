@@ -69,7 +69,12 @@ use it for texting.
     constraint enforces the families: STOP, STOPALL, UNSUBSCRIBE, CANCEL,
     END, QUIT, REVOKE, OPTOUT with `consent = false`; START, YES, UNSTOP
     with `consent = true`. HELP and anything else is rejected. These match
-    the ticket desk's `CARRIER_KEYWORDS`; change both together.
+    the ticket desk's `CARRIER_KEYWORDS`; change both together. The desk
+    writes a `YES` row only when Twilio reports the text as an opt-in
+    (`OptOutType=START`) and the number is opted out; keep `YES` in the
+    constraint for those and for earlier rows. A custom keyword that only
+    Twilio knows is stored as `STOP` or `START` (see "Texting opt-out and
+    the welcome text" in `docs/domain/texting.md`).
 - "Opted out now" is `select public.sms_is_opted_out('+1...')` (service role
   RPC). Only `sms_keyword` rows decide it: the number is opted out when its
   latest keyword row is a STOP. Once a number texts STOP, only a later START

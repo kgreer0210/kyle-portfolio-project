@@ -10,6 +10,7 @@ import type {
   KylePhoneTextInput,
   KylePhoneTextResult,
 } from "@/lib/ticketDesk/desk";
+import { parseOptOutType } from "@/lib/ticketDesk/rules";
 import { verifyTwilioSignature, type TwilioConfig } from "@/lib/twilio";
 
 export interface InboundSmsDeps {
@@ -54,11 +55,16 @@ export async function handleInboundSms(
     return { status: 200, outcome: "malformed" };
   }
 
+  // Sent only when Advanced Opt-Out matched one of its keywords.
+  const optOutType = parseOptOutType(params.get("OptOutType"));
+  const optOut = optOutType ? { optOutType } : {};
+
   if (deps.config.kylePersonalPhone && from === deps.config.kylePersonalPhone) {
     // Kyle's personal phone: never a client text, and never relayed.
     const handled = await deps.receiveKylePhoneText({
       body: params.get("Body") ?? "",
       providerMessageId,
+      ...optOut,
     });
     return { status: 200, outcome: `kyle_${handled.status}` };
   }
@@ -70,6 +76,7 @@ export async function handleInboundSms(
     body: params.get("Body") ?? "",
     providerMessageId,
     mediaCount: Number.isFinite(mediaCount) ? Math.min(Math.max(mediaCount, 0), MAX_MEDIA) : 0,
+    ...optOut,
   });
 
   return { status: 200, outcome: result.status };
