@@ -1,7 +1,7 @@
 "use client";
 
 import { motion } from "motion/react";
-import { useState, FormEvent } from "react";
+import { useEffect, useRef, useState, FormEvent } from "react";
 import { CONSULT_CALL_URL, PHONE_DISPLAY, PHONE_HREF } from "../data/contact";
 import { IDX_SUBJECT } from "../data/idx";
 import { services } from "../data/services";
@@ -11,6 +11,7 @@ import {
   trackLead,
   trackPhoneClick,
 } from "../lib/analytics";
+import { pollContactTier } from "../lib/contactTierPolling";
 import {
   GENERAL_INQUIRY_SUBJECT,
   resolveContactSubject,
@@ -55,6 +56,9 @@ export default function Contact({ initialSubject }: ContactProps) {
     message: string;
     tier?: "high" | "medium" | "low";
   }>({ type: null, message: "" });
+  const tierPoll = useRef<AbortController | null>(null);
+
+  useEffect(() => () => tierPoll.current?.abort(), []);
 
   const validateForm = (): boolean => {
     const newErrors: FormErrors = {};
@@ -100,6 +104,7 @@ export default function Contact({ initialSubject }: ContactProps) {
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    tierPoll.current?.abort();
     setSubmitStatus({ type: null, message: "" });
 
     if (!validateForm()) {
@@ -139,6 +144,18 @@ export default function Contact({ initialSubject }: ContactProps) {
           "Thank you for your message! I'll get back to you soon.",
         tier: data.tier,
       });
+
+      // The tier is worked out after the response; upgrade the panel if
+      // this turns out to be a high-intent lead.
+      if (typeof data.tierRef === "string") {
+        const poll = new AbortController();
+        tierPoll.current = poll;
+        void pollContactTier(data.tierRef, poll.signal).then((tier) => {
+          if (tier && !poll.signal.aborted) {
+            setSubmitStatus((status) => ({ ...status, tier }));
+          }
+        });
+      }
 
       // Reset form
       setFormData({

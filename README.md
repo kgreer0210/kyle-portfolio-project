@@ -56,7 +56,7 @@ are developing. Environment files are ignored by Git.
 | Texting (Business number) | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_MESSAGING_SERVICE_SID`, `TWILIO_BUSINESS_NUMBER`, `KYLE_PERSONAL_PHONE`, `SMS_GATEWAY_MODE` (`disabled` by default: logs instead of sending); server-only |
 | Chat abuse protection | `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_ALLOWED_HOSTNAMES`, `RATE_LIMIT_SECRET`; see [Chat abuse protection](#chat-abuse-protection). The Bank document upload page (`/bank-upload`) uses the same Turnstile and rate-limit settings |
 | CRM access | `CRM_ADMIN_EMAILS` |
-| Notion sync | `NOTION_API_TOKEN`, `NOTION_TASKS_DATABASE_ID` (optional; sync is off until both are set), `CRON_SECRET` for the `/api/cron/notion-sync` poll |
+| Notion sync | `NOTION_API_TOKEN`, `NOTION_TASKS_DATABASE_ID` (optional; sync is off until both are set), `CRON_SECRET` for the `/api/cron/*` routes |
 | Passkeys | `WEBAUTHN_RP_ID`, `WEBAUTHN_RP_NAME`, `WEBAUTHN_ORIGIN`, `WEBAUTHN_CHALLENGE_SECRET` |
 
 For local passkey development, use `localhost` as the RP ID and
@@ -230,6 +230,30 @@ logged by operation and database code only, never the message, details, or
 payload. Because writes now fail visibly, **apply the migrations before
 deploying** (a missing `visitor_phone` or `turnstile_state` column fails the
 write for a message that carries a phone or a Turnstile pass).
+
+### Contact form delivery
+
+`/api/contact` stores the Message in `contact_leads`, queues a row in
+`contact_lead_deliveries`, and answers the visitor. AI qualification (limited
+to 15 seconds) and the email and Discord notifications (10 seconds each) then
+run in the background through `src/lib/contactLeadDelivery.ts`. The form asks
+`/api/contact/tier` for the result for about 20 seconds and offers a Consult
+call when the tier is high.
+
+Each channel keeps its own state: `pending`, `sent`, `failed`, or
+`not_configured`. A channel that was not configured on the first attempt is
+never retried. `/api/cron/lead-delivery` (`CRON_SECRET`) retries failed and
+unfinished deliveries, skips channels that already succeeded, and gives up
+after five attempts, leaving the row `exhausted`. The schedule in
+`vercel.json` is daily because Vercel Hobby allows only daily crons, so a
+retry can take up to a day. On Pro, or with another scheduler that sends the
+same bearer secret, it can run more often.
+
+If the Message or its delivery row cannot be stored, the route delivers
+before answering and returns an error when neither channel succeeded. Apply
+`20270102195000_contact_lead_deliveries.sql` before deploying; until then
+every submission takes that inline path. Leads stored before the migration
+have no delivery row and are never sent again.
 
 ### Passkeys
 

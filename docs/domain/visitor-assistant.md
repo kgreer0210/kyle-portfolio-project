@@ -43,3 +43,10 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
 
 `diagnostic-questions.md` keeps its historical filename but now contains the
 visitor-intent response guide. Do not rename it without updating the loader.
+
+`sendChatDigestEmail` in `src/lib/notifications.ts` never throws. It gives up
+after 10 seconds and returns `sent`, `not_configured`, or `failed` with a
+content-free error code, which it also logs. It accepts an optional Resend
+`idempotencyKey`; a retry under the same key must send the same content.
+`/api/cron/lead-delivery` runs a list of independent sweeps and is where a
+digest retry sweep belongs.

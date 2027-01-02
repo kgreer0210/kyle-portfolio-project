@@ -1,6 +1,11 @@
 import { generateText, Output } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
+import { errorSummary } from "./safeError";
+import { withTimeout } from "./withTimeout";
+
+/** How long a Lead's notification waits for qualification before going without it. */
+export const QUALIFICATION_TIMEOUT_MS = 15_000;
 
 // Zod schema for what the model must return. Keep field descriptions crisp — the
 // OpenRouter provider forwards them to the model as schema hints.
@@ -148,11 +153,22 @@ function deriveTier(overallScore: number): "high" | "medium" | "low" {
   return "low";
 }
 
+const storedQualificationSchema = qualificationSchema.extend({
+  overall_score: z.number(),
+  score_tier: z.enum(["high", "medium", "low"]),
+});
+
+/** Reads back a stored qualification; null when it is missing or malformed. */
+export function parseStoredQualification(value: unknown): Qualification | null {
+  const parsed = storedQualificationSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
 /**
  * Run AI qualification on a contact form submission. Uses Claude Haiku 4.5 via
  * OpenRouter for speed + cost. Returns null if the OpenRouter key is missing or
- * the call fails — callers should fall back to a safe default (medium tier) so
- * qualification failures never block form submission.
+ * the call fails or times out — callers should fall back to a safe default
+ * (medium tier) so qualification failures never block a Lead.
  */
 export async function qualifyLead(
   input: QualificationInput,
@@ -173,13 +189,16 @@ export async function qualifyLead(
       input.message,
     ].join("\n");
 
-    const { output } = await generateText({
-      model: openrouter.chat("anthropic/claude-haiku-4.5"),
-      system: SYSTEM_PROMPT,
-      prompt: userPrompt,
-      output: Output.object({ schema: qualificationSchema }),
-      temperature: 0,
-    });
+    const { output } = await withTimeout(QUALIFICATION_TIMEOUT_MS, (abortSignal) =>
+      generateText({
+        abortSignal,
+        model: openrouter.chat("anthropic/claude-haiku-4.5"),
+        system: SYSTEM_PROMPT,
+        prompt: userPrompt,
+        output: Output.object({ schema: qualificationSchema }),
+        temperature: 0,
+      }),
+    );
 
     // The schema accepts z.number() (not .int()) because Zod v4's .int()
     // auto-injects safe-integer minimum/maximum which Anthropic rejects.
@@ -204,7 +223,8 @@ export async function qualifyLead(
       score_tier,
     };
   } catch (error) {
-    console.error("Lead qualification failed:", error);
+    // A model error can carry the prompt, which holds the visitor's Message.
+    console.error("Lead qualification failed:", errorSummary(error));
     return null;
   }
 }
