@@ -2,6 +2,7 @@ import type { SupabaseClient, User } from "@supabase/supabase-js";
 import type { CrmProfile } from "@/types/crm";
 import { isAdminEmail, normalizeEmail } from "@/lib/crm";
 import { sendInviteAcceptedNotification } from "@/lib/crm-notifications";
+import { isProfileDisabled } from "@/lib/profileStatus";
 import { safeOperationError } from "@/lib/safeError";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 
@@ -67,6 +68,12 @@ export async function syncAuthenticatedProfile(user: User): Promise<CrmProfile> 
       }
 
       return created as CrmProfile;
+    }
+
+    // A disabled profile is frozen: callers refuse it, and its stored email
+    // keeps excluding that address from client emails.
+    if (isProfileDisabled(existingProfile)) {
+      return existingProfile;
     }
 
     // The stored role is never rewritten, and the only status change made

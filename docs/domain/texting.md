@@ -70,10 +70,11 @@ retries" below assumes this override. It then calls the desk's
   replies only from active portal members, so the desk sends one email per
   audience (`DeskEmail.audience`): `portal` members get the reply
   invitation and the signed reply address; `direct` contacts (a primary
-  contact who isn't a member, or a disabled member) get no reply address,
+  contact who isn't a member) get no reply address,
   no portal link and no "reply to this email", only "text me at
   (478) 777-5799 or email me at kylegreer@kygrsolutions.com"
-  (`src/lib/crm-notifications.ts`).
+  (`src/lib/crm-notifications.ts`). Disabled members get no client emails,
+  even when their address is also the primary contact's.
 
 ## Inbox (ADR-0003)
 

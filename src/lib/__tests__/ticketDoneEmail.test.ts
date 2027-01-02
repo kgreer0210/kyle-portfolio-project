@@ -186,7 +186,7 @@ describe("client email recipients", () => {
 
     expect(await listClientContactEmails("org-1")).toEqual({
       portalMembers: ["jane@acme.com"],
-      directContacts: ["former@acme.com", "owner@acme.com"],
+      directContacts: ["owner@acme.com"],
     });
   });
 

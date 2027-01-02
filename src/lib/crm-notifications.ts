@@ -5,7 +5,9 @@ import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
 import { dedupeEmails } from "@/lib/emailAddresses";
-import { errorSummary, SafeOperationError } from "@/lib/safeError";
+import { isProfileDisabled } from "@/lib/profileStatus";
+import { errorSummary, safeOperationError, SafeOperationError } from "@/lib/safeError";
+import type { ProfileStatus } from "@/types/crm";
 import type { ClientEmailRecipients, EmailAudience } from "@/lib/ticketDesk/ports";
 
 /**
@@ -141,8 +143,9 @@ async function sendEmail(args: {
 }
 
 /**
- * The organization's portal members' emails. A disabled profile can't
- * reply by email (inbound email refuses it), so it is listed apart.
+ * The organization's portal members' emails. Disabled members are listed
+ * apart so their addresses get nothing. A failed read throws: without it
+ * a disabled member's address could pass as a plain primary contact.
  */
 async function getOrganizationMemberEmails(organizationId: string) {
   const supabase = createAdminSupabaseClient();
@@ -153,15 +156,19 @@ async function getOrganizationMemberEmails(organizationId: string) {
 
   const active: string[] = [];
   const disabled: string[] = [];
-  if (error || !data) {
+  if (error) {
+    throw safeOperationError("listClientEmails", error);
+  }
+  if (!data) {
     return { active, disabled };
   }
 
   data.forEach((row) => {
-    const profile = (row as { profiles?: { email?: string | null; status?: string | null } | null })
-      .profiles;
+    const profile = (
+      row as { profiles?: { email?: string | null; status?: ProfileStatus | null } | null }
+    ).profiles;
     if (!profile?.email) return;
-    (profile.status === "disabled" ? disabled : active).push(profile.email);
+    (isProfileDisabled(profile) ? disabled : active).push(profile.email);
   });
 
   return { active, disabled };
@@ -261,9 +268,9 @@ export async function sendTicketReplyEmail(args: {
  * Everyone a client email goes to: the organization's portal members and
  * its primary contact email from Client setup (a client created without a
  * portal invite has only that). Deduplicated case-insensitively. Only
- * active portal members can reply by email, so everyone else (the primary
- * contact, unless a member uses that address, and disabled members) is a
- * direct contact.
+ * portal members can reply by email, so the primary contact is a direct
+ * contact unless a member uses that address. Disabled members get nothing,
+ * even when their address is also the primary contact's.
  */
 export async function listClientContactEmails(
   organizationId: string,
@@ -284,8 +291,10 @@ export async function listClientContactEmails(
     (organization as { primary_contact_email?: string | null } | null)?.primary_contact_email ?? "",
   ).trim();
   const portalMembers = dedupeEmails(members.active);
-  const memberKeys = new Set(portalMembers.map((email) => email.toLowerCase()));
-  const directContacts = dedupeEmails([...members.disabled, ...(primary ? [primary] : [])]).filter(
+  const memberKeys = new Set(
+    dedupeEmails([...members.active, ...members.disabled]).map((email) => email.toLowerCase()),
+  );
+  const directContacts = dedupeEmails(primary ? [primary] : []).filter(
     (email) => !memberKeys.has(email.toLowerCase()),
   );
   return { portalMembers, directContacts };
