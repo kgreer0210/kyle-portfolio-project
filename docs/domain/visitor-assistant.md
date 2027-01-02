@@ -43,3 +43,7 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
 
 `diagnostic-questions.md` keeps its historical filename but now contains the
 visitor-intent response guide. Do not rename it without updating the loader.
+
+`chatKnowledge.ts` loads only the files it names. `ticket-triage.md` and
+`ticket-assist.md` share the directory but belong to Tickets
+(`docs/domain/tickets.md`), so keep them out of the visitor assistant.

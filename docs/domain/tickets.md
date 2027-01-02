@@ -103,7 +103,13 @@ New client tickets are triaged after creation (the desk's `followUp`, run with
 Next's `after()`). AI may add an internal-only analysis note, raise priority,
 infer category, and add flags to Kyle's first Relay alert. A triage failure must not block
 ticket creation. Never return internal notes to a client. The editable rubric
-is `src/data/knowledge/ticket-triage.md`.
+is `src/data/knowledge/ticket-triage.md`, and only internal triage reads it.
+
+Before submitting a Portal Ticket, a client can use the ticket assistant
+(`POST /api/crm/tickets/assist`, `src/lib/ticketAssist.ts`). A client can coax
+the model into repeating its prompt, so the prompt holds only the client-safe
+checklist in `src/data/knowledge/ticket-assist.md`. Never give it the triage
+rubric, and keep priority, scope and billing rules out of the checklist.
 
 ### Notion sync
 
