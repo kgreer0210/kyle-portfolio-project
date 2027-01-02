@@ -294,9 +294,9 @@ export function createInMemoryBankDocumentStore() {
       const link = links.find((candidate) => candidate.id === linkId);
       if (link) delete link.sweptAt;
     },
-    async listUnalertedDocuments() {
+    async listUnalertedDocuments(uploadedAfter) {
       return documents
-        .filter((document) => !document.alertedAt)
+        .filter((document) => !document.alertedAt && Date.parse(document.uploadedAt) >= Date.parse(uploadedAfter))
         .map((document) => ({ id: document.id, organizationId: document.organizationId }));
     },
     async markAlerted(documentId, now) {

@@ -526,6 +526,28 @@ export interface TicketStore {
   finishRelayAlert(alertId: string, providerMessageId: string | null): Promise<void>;
   /** Forget a pending alert that was never sent (Kyle's phone opted out). */
   discardRelayAlert(alertId: string): Promise<void>;
+
+  // Relay alert deliveries: one record per alert that no follow-up retries.
+
+  /**
+   * Record an alert as `sending` (attempt 1) right before it is sent.
+   * `claimed` is false, writing nothing, when its subject already has a
+   * record; `delivery` is then that record.
+   */
+  startRelayDelivery(alert: RelayAlertDraft, at: string): Promise<{ claimed: boolean; delivery: RelayDelivery }>;
+  /**
+   * Take an `owed` delivery for one more attempt (it becomes `sending`).
+   * Null when it isn't owed any more or someone else took it.
+   */
+  claimRelayDelivery(deliveryId: string, at: string): Promise<RelayDelivery | null>;
+  /** Record how that attempt ended. Applies only while that attempt is `sending`. */
+  finishRelayDelivery(
+    delivery: Pick<RelayDelivery, "id" | "attempts">,
+    outcome: RelayDeliveryOutcome,
+    at: string,
+  ): Promise<void>;
+  /** `owed` deliveries made since `createdAfter`, oldest first. */
+  listOwedRelayDeliveries(createdAfter: string, limit: number): Promise<RelayDelivery[]>;
   // Unmatched texts (#172). Admin-only data: never shown to clients.
 
   /**
@@ -926,6 +948,52 @@ export interface RelayAlert {
   providerMessageId: string | null;
 }
 
+/** A Relay alert before it is sent. */
+export type RelayAlertDraft = Omit<RelayAlert, "providerMessageId" | "sentAt">;
+
+/**
+ * `sending`: an attempt is under way, or its request died mid-send, so it
+ * may have gone out. `owed`: nothing went out; the daily sweep tries again.
+ * `abandoned`: every attempt failed.
+ */
+export type RelayDeliveryState = "sending" | "owed" | "delivered" | "uncertain" | "abandoned";
+
+export type RelayDeliveryOutcome =
+  | { state: "delivered"; via: "text" | RelayFallbackChannel }
+  | { state: "owed" | "uncertain" | "abandoned" };
+
+/** Whether one Relay alert reached Kyle (`relay_alert_deliveries`). */
+export interface RelayDelivery {
+  id: string;
+  alert: RelayAlertDraft;
+  state: RelayDeliveryState;
+  attempts: number;
+  createdAt: string;
+}
+
+/** Where a Relay alert goes when it can't be texted. Both reach only Kyle. */
+export type RelayFallbackChannel = "email" | "discord";
+
+export interface RelayFallbackAlert {
+  /** The same for every attempt at one alert, so a provider that can sends it once. */
+  key: string;
+  subject: string;
+  text: string;
+  /** The admin link. */
+  url: string;
+}
+
+/**
+ * Kyle's fallback channels. The adapter holds the recipients: the desk
+ * can't address anyone else through it.
+ */
+export interface RelayFallback {
+  /** The configured channels, in the order to try them. Empty when there are none. */
+  readonly channels: readonly RelayFallbackChannel[];
+  /** Throws on failure; see `providerOutcomeUncertain`. */
+  send(channel: RelayFallbackChannel, alert: RelayFallbackAlert): Promise<void>;
+}
+
 export interface TriageEmailSummary {
   summary: string;
   appliedPriority: TicketPriority;
@@ -939,7 +1007,8 @@ export interface TriageEmailSummary {
 
 /**
  * Every email the desk sends. The adapter renders it; the desk picks who
- * gets it. Kyle gets no Ticket emails: Relay alerts reach his phone instead.
+ * gets it. Kyle gets none of these: Relay alerts reach his phone, or
+ * `RelayFallback` when they can't be texted.
  */
 export type DeskEmail =
   | {
@@ -1051,8 +1120,8 @@ export interface DeskConfig {
   adminEmails: string[];
   /**
    * Kyle's personal phone (E.164), where Relay alerts go. His texts to the
-   * Business number get one auto-answer, never relayed. Null turns Relay
-   * alerts off.
+   * Business number get one auto-answer, never relayed. With null, Relay
+   * alerts go straight to the fallback.
    */
   kylePersonalPhone: string | null;
   /** The site's absolute URL (`NEXT_PUBLIC_SITE_URL`), for admin links in alerts. */
@@ -1069,6 +1138,8 @@ export interface DeskPorts {
   store: TicketStore;
   mailer: Mailer;
   sms: SmsGateway;
+  /** Absent: no fallback for Relay alerts. */
+  relayFallback?: RelayFallback;
   notion: NotionTasks;
   triage: Triage;
   clock: Clock;

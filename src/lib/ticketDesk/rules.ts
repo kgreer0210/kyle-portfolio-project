@@ -1,4 +1,4 @@
-import type { TextDeliveryStatus } from "@/lib/ticketDesk/ports";
+import type { RelayFallbackChannel, TextDeliveryStatus } from "@/lib/ticketDesk/ports";
 import type { TicketChannel, TicketPriority, TicketStatus } from "@/types/crm";
 
 /**
@@ -278,4 +278,50 @@ export function textDeliveryAdvances(
 export function textDeliveryErrorCode(value: string | null | undefined): string | null {
   const code = value?.trim() ?? "";
   return /^\d{1,6}$/.test(code) ? code : null;
+}
+
+export type RelayAlertKind =
+  | "new_ticket"
+  | "client_message"
+  | "pending_text"
+  | "unmatched_text"
+  | "bank_document"
+  | "notion_check";
+
+/** What happened, with nothing about who or what they wrote. */
+const relayFallbackNotices: Record<RelayAlertKind, { subject: string; notice: string }> = {
+  new_ticket: { subject: "New ticket", notice: "A client opened a new ticket." },
+  client_message: { subject: "New client message", notice: "A client sent a new message on a ticket." },
+  pending_text: { subject: "New text in your Inbox", notice: "A client sent a text that is waiting in your Inbox." },
+  unmatched_text: {
+    subject: "New unmatched text",
+    notice: "A text arrived from a number that isn't saved to any client.",
+  },
+  bank_document: { subject: "Bank document received", notice: "A client sent a bank document." },
+  notion_check: { subject: "Check Notion", notice: "A ticket's Notion task may not have been made or linked." },
+};
+
+/** US and E.164 phone numbers; the leading group stands in for a lookbehind. */
+const PHONE_IN_ALERT = /(^|[^\w+])(?:(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\+[\d\s().-]{8,20}\d)(?!\w)/g;
+/** The start of a number the excerpt cut off. */
+const CUT_PHONE_IN_ALERT = /(^|[^\w+])(?:\+|\(?\d)[\d\s().-]{2,}…$/;
+
+function withoutPhoneNumbers(line: string): string {
+  return line.replace(PHONE_IN_ALERT, "$1[phone number]").replace(CUT_PHONE_IN_ALERT, "$1[…]");
+}
+
+/**
+ * A Relay alert as a fallback channel may carry it. Email keeps the
+ * alert's own lines without phone numbers, which `/privacy` excludes from
+ * sharing with service providers. Discord gets only a generic notice.
+ * Neither says why the text wasn't sent (that could be an opt-out).
+ */
+export function relayFallbackContent(
+  channel: RelayFallbackChannel,
+  kind: RelayAlertKind,
+  lines: string[],
+): { subject: string; text: string } {
+  const { subject, notice } = relayFallbackNotices[kind];
+  const generic = channel === "discord" || kind === "unmatched_text" || lines.length === 0;
+  return { subject, text: generic ? notice : lines.map(withoutPhoneNumbers).join("\n") };
 }

@@ -8,7 +8,7 @@ validate input, and call a desk entry point (`createPortalTicket`,
 `receiveClientText`, `receiveKylePhoneText`, `createLoggedTicket`,
 `recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
 `resumeUnfinishedFollowUps`, `sendText`, `welcomeContactNumber`,
-`resendWelcomeText`, `assignUnmatchedText`, `ignoreUnmatchedText`, and for
+`retryFailedRelayAlerts`, `resendWelcomeText`, `assignUnmatchedText`, `ignoreUnmatchedText`, and for
 the Inbox `replyInConversation`, `dismissPendingTexts`,
 `convertPendingTexts`, `attachPendingTexts`, `retryText` and
 `recordTextDelivery`). Do not add state or
@@ -127,14 +127,14 @@ can still create the task. A task made whose link
 (`ticket_notion_tasks`) failed to save keeps its ID on the claim and is
 linked by a later run, never created again. A timeout, or a claim past the
 10-minute lease with no task ID, is unknown: the desk never creates again
-and texts Kyle once to check Notion. The claim is marked as noticed
-(`uncertain_at`) only after that text is sent. If the text definitely
-didn't go out (Twilio refused it, or the opt-out check failed), the claim
-stays unmarked and the follow-up stays open, so a later run sends it. A
-text that may have gone out (a timeout) counts as sent, as does one the
-disabled gateway only logs, and the claim is also settled when Kyle's
-phone is unset, opted out or has texting off. If marking fails after the
-send, a later run may text him again. A client
+and tells Kyle once to check Notion. Like a Relay alert, that notice is
+texted, or sent by email or Discord when it can't be texted (see "When a
+Relay alert can't be texted" in `docs/domain/texting.md`). The claim is
+marked as noticed (`uncertain_at`) only after the notice is sent. If it
+definitely reached Kyle on no channel, including when none is configured,
+the claim stays unmarked and the follow-up stays open, so a later run
+sends it. A notice that may have gone out (a timeout) counts as sent. If
+marking fails after the send, a later run may tell him again. A client
 message on a Done Ticket (a portal or email reply, or a text that reopens it)
 sets the task back to To do. Nothing else syncs.
 

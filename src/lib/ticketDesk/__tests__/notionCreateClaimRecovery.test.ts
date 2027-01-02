@@ -184,13 +184,13 @@ describe("ticket desk: the notice about a Notion create with an unknown outcome"
         return world;
       },
     ],
-  ])("closes the follow-up without a text when %s", async (_case, arrange) => {
+  ])("stays owed without a text when %s and there is no fallback", async (_case, arrange) => {
     const world = await arrange();
     world.notion.timingOut = true;
 
     await sweep(world);
 
     expect(notices(world)).toEqual([]);
-    expect(done(world)).toBe(true);
+    expect(done(world)).toBe(false);
   });
 });

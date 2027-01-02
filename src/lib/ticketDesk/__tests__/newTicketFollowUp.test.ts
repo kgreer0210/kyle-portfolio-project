@@ -305,11 +305,11 @@ describe("ticket desk: the Relay alert of a new Portal Ticket's follow-up", () =
     expect(notes(world, ticket)).toHaveLength(1);
   });
 
-  it("doesn't hold the follow-up open when Kyle's phone isn't configured", async () => {
+  it("holds the follow-up open when Kyle's phone isn't configured and there is no fallback", async () => {
     const world = setup({ kylePersonalPhone: null });
     const { ticket, followUp } = await openPortal(world);
     await followUp();
-    expect(done(world, ticket)).toBe(true);
+    expect(done(world, ticket)).toBe(false);
   });
 
   it("triages with the Ticket's attachment names on a resume", async () => {

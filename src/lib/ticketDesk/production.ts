@@ -11,6 +11,7 @@ import {
   sendTicketReplyEmail,
 } from "@/lib/crm-notifications";
 import { createNotionTasks, getNotionConfig } from "@/lib/notionTasks";
+import { createRelayFallback } from "@/lib/relayFallback";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
@@ -23,6 +24,8 @@ import type {
   DeskTicket,
   Mailer,
   NotionTaskStatus,
+  RelayDelivery,
+  RelayDeliveryState,
   TextContact,
   TicketFollowUp,
   FollowUpTriage,
@@ -106,6 +109,27 @@ function toTicketRow(patch: TicketPatch) {
   if (patch.lastActivityAt !== undefined) row.last_activity_at = patch.lastActivityAt;
   if (patch.aiTriagedAt !== undefined) row.ai_triaged_at = patch.aiTriagedAt;
   return row;
+}
+
+function toRelayDelivery(row: Record<string, unknown>): RelayDelivery {
+  const id = (column: string) => (row[column] as string | null) ?? undefined;
+  const conversationMessageId = id("conversation_message_id");
+  const unmatchedTextId = id("unmatched_text_id");
+  const bankDocumentId = id("bank_document_id");
+  return {
+    id: row.id as string,
+    alert: {
+      ticketId: id("ticket_id") ?? null,
+      messageId: id("message_id") ?? null,
+      ...(conversationMessageId ? { conversationMessageId } : {}),
+      ...(unmatchedTextId ? { unmatchedTextId } : {}),
+      ...(bankDocumentId ? { bankDocumentId } : {}),
+      body: row.body as string,
+    },
+    state: row.state as RelayDeliveryState,
+    attempts: Number(row.attempts),
+    createdAt: row.created_at as string,
+  };
 }
 
 export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore {
@@ -924,6 +948,53 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("discardRelayAlert", error);
     },
 
+    async startRelayDelivery(alert, at) {
+      const { data, error } = await supabase.rpc("desk_start_relay_delivery", {
+        p_ticket_id: alert.ticketId,
+        p_message_id: alert.messageId,
+        p_conversation_message_id: alert.conversationMessageId ?? null,
+        p_unmatched_text_id: alert.unmatchedTextId ?? null,
+        p_bank_document_id: alert.bankDocumentId ?? null,
+        p_body: alert.body,
+        p_at: at,
+      });
+      if (error || !data) throw safeOperationError("startRelayDelivery", error);
+      const row = data as Record<string, unknown>;
+      return { claimed: row.claimed === true, delivery: toRelayDelivery(row) };
+    },
+
+    async claimRelayDelivery(deliveryId, at) {
+      const { data, error } = await supabase.rpc("desk_claim_relay_delivery", { p_id: deliveryId, p_at: at });
+      if (error) throw safeOperationError("claimRelayDelivery", error);
+      return data ? toRelayDelivery(data as Record<string, unknown>) : null;
+    },
+
+    async finishRelayDelivery({ id, attempts }, outcome, at) {
+      const { error } = await supabase
+        .from("relay_alert_deliveries")
+        .update({
+          state: outcome.state,
+          delivered_via: outcome.state === "delivered" ? outcome.via : null,
+          updated_at: at,
+        })
+        .eq("id", id)
+        .eq("attempts", attempts)
+        .eq("state", "sending");
+      if (error) throw safeOperationError("finishRelayDelivery", error);
+    },
+
+    async listOwedRelayDeliveries(createdAfter, limit) {
+      const { data, error } = await supabase
+        .from("relay_alert_deliveries")
+        .select("*")
+        .eq("state", "owed")
+        .gte("created_at", createdAfter)
+        .order("created_at", { ascending: true })
+        .limit(limit);
+      if (error) throw safeOperationError("listOwedRelayDeliveries", error);
+      return (data ?? []).map((row) => toRelayDelivery(row));
+    },
+
     async recordUnmatchedText(input) {
       const { data, error } = await supabase.rpc("desk_record_unmatched_text", {
         p_provider_message_id: input.providerMessageId,
@@ -1201,6 +1272,7 @@ export function createProductionTicketDesk() {
     mailer: resendMailer,
     // Logs instead of sending unless SMS_GATEWAY_MODE=live (A2P approval).
     sms: createTwilioSmsGateway(twilio),
+    relayFallback: createRelayFallback(),
     notion: createNotionTasks(getNotionConfig(), { siteUrl: getSiteUrl() }),
     triage: createOpenRouterTriage(),
     clock: systemClock,

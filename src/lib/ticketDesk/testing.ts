@@ -39,6 +39,10 @@ import type {
   TriageRequest,
   UnmatchedText,
   TextKeywordConsent,
+  RelayDelivery,
+  RelayFallback,
+  RelayFallbackAlert,
+  RelayFallbackChannel,
 } from "@/lib/ticketDesk/ports";
 import { statusAfterReply, textDeliveryAdvances } from "@/lib/ticketDesk/rules";
 import type { TicketTriage } from "@/lib/ticketTriage";
@@ -68,6 +72,8 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly contactPhones: FakeContactPhone[];
   /** The Relay alert log: every alert texted to Kyle's phone. */
   readonly relayAlerts: RelayAlert[];
+  /** Whether each retried-by-the-sweep alert reached Kyle (`relay_alert_deliveries`), oldest first. */
+  readonly relayDeliveries: Array<RelayDelivery & { via: string | null }>;
   /**
    * Claimed inbound texts, with the Ticket and client message each was
    * linked to, whether it opened that Ticket, and the conversation message
@@ -174,6 +180,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
   const contactPhones: FakeContactPhone[] = [];
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
   const relayAlerts: RelayAlert[] = [];
+  const relayDeliveries: InMemoryTicketStore["relayDeliveries"] = [];
+  const deliverySubject = (alert: RelayDelivery["alert"]) =>
+    alert.messageId ?? alert.conversationMessageId ?? alert.unmatchedTextId ?? alert.bankDocumentId;
   const smsConsents: TextKeywordConsent[] = [];
   const welcomeTexts = new Map<string, string>();
   const tickets = new Map<string, DeskTicket>();
@@ -491,6 +500,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     contactPhones,
     inboundTexts,
     relayAlerts,
+    relayDeliveries,
     smsConsents,
     welcomeTexts,
     tickets,
@@ -1312,6 +1322,43 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       relayAlerts.splice(relayAlerts.indexOf(row), 1);
     },
 
+    async startRelayDelivery(alert, at) {
+      const existing = relayDeliveries.find((entry) => deliverySubject(entry.alert) === deliverySubject(alert));
+      if (existing) return { claimed: false, delivery: { ...existing } };
+      const delivery: InMemoryTicketStore["relayDeliveries"][number] = {
+        id: `delivery-${relayDeliveries.length + 1}`,
+        alert: { ...alert },
+        state: "sending",
+        attempts: 1,
+        createdAt: at,
+        via: null,
+      };
+      relayDeliveries.push(delivery);
+      return { claimed: true, delivery: { ...delivery } };
+    },
+
+    async claimRelayDelivery(deliveryId) {
+      const delivery = relayDeliveries.find((entry) => entry.id === deliveryId);
+      if (delivery?.state !== "owed") return null;
+      delivery.state = "sending";
+      delivery.attempts += 1;
+      return { ...delivery };
+    },
+
+    async finishRelayDelivery({ id, attempts }, outcome) {
+      const delivery = relayDeliveries.find((entry) => entry.id === id);
+      if (delivery?.state !== "sending" || delivery.attempts !== attempts) return;
+      delivery.state = outcome.state;
+      delivery.via = outcome.state === "delivered" ? outcome.via : null;
+    },
+
+    async listOwedRelayDeliveries(createdAfter, limit) {
+      return relayDeliveries
+        .filter((entry) => entry.state === "owed" && Date.parse(entry.createdAt) >= Date.parse(createdAfter))
+        .slice(0, limit)
+        .map((entry) => ({ ...entry }));
+    },
+
     async recordUnmatchedText(input) {
       // One transaction, like desk_record_unmatched_text.
       const { providerMessageId, fromNumber, receivedAt } = input;
@@ -1477,6 +1524,33 @@ export function createRecordingSmsGateway(): RecordingSmsGateway {
   return fake;
 }
 
+export interface RecordingRelayFallback extends RelayFallback {
+  /** Unconfigured (empty) unless a test sets it. */
+  channels: RelayFallbackChannel[];
+  /** Every alert a channel took. */
+  readonly sent: Array<RelayFallbackAlert & { channel: RelayFallbackChannel }>;
+  /** Channels that refuse (a 429: nothing was sent). */
+  failing: RelayFallbackChannel[];
+  /** Channels that take the alert and then time out. */
+  timingOut: RelayFallbackChannel[];
+}
+
+export function createRecordingRelayFallback(): RecordingRelayFallback {
+  const sent: RecordingRelayFallback["sent"] = [];
+  const fake: RecordingRelayFallback = {
+    channels: [],
+    sent,
+    failing: [],
+    timingOut: [],
+    async send(channel, alert) {
+      if (fake.failing.includes(channel)) throw new SafeOperationError(`relay fallback ${channel}`, undefined, 429);
+      sent.push({ channel, ...alert });
+      if (fake.timingOut.includes(channel)) throw providerTimeout();
+    },
+  };
+  return fake;
+}
+
 export interface FakeNotionTask {
   ticketId: string;
   title: string;
@@ -1634,6 +1708,7 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
     store: createInMemoryTicketStore(),
     mailer: createRecordingMailer(),
     sms: createRecordingSmsGateway(),
+    relayFallback: createRecordingRelayFallback(),
     notion: createFakeNotionTasks(),
     triage: createFakeTriage(),
     clock: fixedClock(),
