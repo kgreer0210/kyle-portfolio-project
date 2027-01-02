@@ -1,5 +1,5 @@
 -- Database tests for disabled profiles
--- (20270102192000_disabled_profiles_lose_access.sql). Run with
+-- (20270102192003_disabled_profiles_lose_access.sql). Run with
 -- supabase/tests/run-ticket-desk-tests.sh. Everything runs in one
 -- transaction that is rolled back. Any failed assert aborts with a non-zero
 -- exit. Never run this against a real project.

@@ -38,7 +38,7 @@ profiles keep theirs. The helpers in `src/lib/api-auth.ts` and
 creates a session, also when the profile can't be read. The sync writes
 nothing to a disabled profile. In the database, `is_admin()` and
 `is_organization_member()` answer false for a disabled profile
-(`20270102192000_disabled_profiles_lose_access.sql`), so every policy that
+(`20270102192003_disabled_profiles_lose_access.sql`), so every policy that
 admits CRM data must go through one of them. The one exception is that a
 user can still read their own `profiles` row, which the middleware needs.
 No one but an enabled admin can change a profile's status.
