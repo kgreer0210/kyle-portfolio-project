@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
@@ -22,6 +23,10 @@ export interface TicketReplyDestination {
   sendLabel: string;
   /** Shown above the reply box (the Logged-ticket notice). */
   notice: string | null;
+  /** Where to answer the client texts a Logged ticket holds. */
+  inboxHref?: string;
+  /** Shown when files attached to a public reply can't be opened by its recipient. */
+  attachmentWarning?: string;
 }
 
 export interface TicketChatProps {
@@ -155,22 +160,34 @@ export default function TicketChat({
     return { ok: true, notice: payload?.attachmentError ?? null };
   }
 
-  /** Try again on a text reply that wasn't delivered: a new text, then a refresh. */
-  async function retry(conversationMessageId: string) {
+  /**
+   * Try again on a reply that wasn't delivered, then a refresh: a text
+   * Twilio couldn't deliver goes out as a new text; a reply that never left
+   * is delivered again.
+   */
+  async function retry(id: string) {
     if (retryInFlight.current) return;
     retryInFlight.current = true;
     setRetryError(null);
+    const retryReply = items.some((item) => item.id === id && item.kind === "kyle_message" && item.delivery?.retryReply);
     try {
-      const response = await fetch(`/api/admin/inbox/${encodeURIComponent(organizationId)}/retry`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationMessageId }),
-      });
+      const response = await fetch(
+        retryReply
+          ? `/api/admin/tickets/${encodeURIComponent(ticketId)}/retry-delivery`
+          : `/api/admin/inbox/${encodeURIComponent(organizationId)}/retry`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(retryReply ? { messageId: id } : { conversationMessageId: id }),
+        },
+      );
       if (response.ok) {
         router.refresh();
       } else {
         const payload = (await response.json().catch(() => null)) as { error?: string } | null;
         setRetryError(payload?.error ?? "Something went wrong. Try again.");
+        // A refused or failed retry may still have changed the reply's state.
+        if (retryReply) router.refresh();
       }
     } catch {
       setRetryError("I couldn't reach the server. Check the connection and try again.");
@@ -190,6 +207,15 @@ export default function TicketChat({
         {destination.notice ? (
           <p className="rounded-lg border border-penn-blue px-3 py-2 text-sm leading-6 text-text-secondary">
             {destination.notice}
+            {destination.inboxHref ? (
+              <>
+                {" "}To answer the client&apos;s texts here, use their{" "}
+                <Link href={destination.inboxHref} className="font-semibold text-blue-ncs underline hover:text-white">
+                  Inbox conversation
+                </Link>
+                .
+              </>
+            ) : null}
           </p>
         ) : null}
       </div>
@@ -228,6 +254,7 @@ export default function TicketChat({
                   label: destination.label,
                   sendLabel: destination.sendLabel,
                   placeholder: "Write a reply",
+                  attachmentWarning: destination.attachmentWarning,
                 },
                 {
                   key: "note",

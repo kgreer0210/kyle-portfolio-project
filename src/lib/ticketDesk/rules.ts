@@ -36,7 +36,8 @@ export function textBodyWithMedia(body: string, mediaCount: number): string {
 
 // Twilio's default opt-out, opt-in and help keywords. They are never client
 // requests: STOP-style words record an opt-out, START-style words clear it,
-// and HELP-style words get a short contact reply.
+// and HELP-style words get a short contact reply. YES is the exception: see
+// `inboundKeyword`.
 export type CarrierKeyword = "stop" | "start" | "help";
 
 const CARRIER_KEYWORDS = new Map<string, CarrierKeyword>(Object.entries({
@@ -63,6 +64,53 @@ export function carrierKeyword(body: string): CarrierKeyword | null {
 /** Whether a text is only a carrier keyword (STOP, START, HELP, ...). */
 export function isCarrierKeyword(body: string): boolean {
   return carrierKeyword(body) !== null;
+}
+
+/**
+ * Twilio's `OptOutType` (STOP, START or HELP): what Advanced Opt-Out did
+ * with an inbound text. Null when absent or not one of those.
+ */
+export function parseOptOutType(value: string | null | undefined): CarrierKeyword | null {
+  const type = value?.trim().toUpperCase();
+  if (type === "STOP") return "stop";
+  if (type === "START") return "start";
+  if (type === "HELP") return "help";
+  return null;
+}
+
+/**
+ * How the desk treats an inbound text: as a carrier keyword, as an ordinary
+ * text (null), or as `start_if_opted_out`.
+ *
+ * What Twilio did (`optOutType`) counts whatever the body says; without it
+ * the body's keyword decides, unless the text carries media. On a conflict
+ * STOP wins from either side, then HELP. A lone "yes" is an ordinary answer
+ * to a question, except when Twilio took it as an opt-in: then it clears an
+ * outstanding STOP. Without `optOutType` it never does, because with
+ * Advanced Opt-Out on that means Twilio didn't take it as one.
+ */
+export function inboundKeyword(input: {
+  body: string;
+  mediaCount: number;
+  optOutType?: CarrierKeyword | null;
+}): CarrierKeyword | "start_if_opted_out" | null {
+  const reported = input.optOutType ?? null;
+  const named = reported || input.mediaCount === 0 ? carrierKeyword(input.body) : null;
+  if (reported === "stop" || named === "stop") return "stop";
+  if (reported === "help" || named === "help") return "help";
+  if (input.body.trim().toLowerCase() === "yes") {
+    return reported === "start" ? "start_if_opted_out" : null;
+  }
+  return reported ?? named;
+}
+
+/**
+ * The keyword to store for a STOP or START: the word itself when it belongs
+ * to that family, otherwise the family's own word (a custom keyword only
+ * Twilio knows), since `sms_consents` accepts only the known ones.
+ */
+export function consentKeyword(body: string, keyword: "stop" | "start"): string {
+  return (carrierKeyword(body) === keyword ? body.trim() : keyword).toUpperCase();
 }
 
 /**

@@ -394,9 +394,9 @@ describe("ticket desk: Kyle's personal number", () => {
 });
 
 describe("ticket desk: alerts follow the incoming message", () => {
-  it("alerts Kyle when a Business-number text joins a Logged ticket", async () => {
+  it("alerts Kyle when a Business-number text arrives while only a Logged ticket is open", async () => {
     const world = setup();
-    const { ticket, followUp } = await world.desk.createLoggedTicket({
+    const { followUp } = await world.desk.createLoggedTicket({
       organization: { id: "org-1", name: "Acme", billingType: "monthly_plan" },
       loggedBy: kyle,
       title: "Swap the hero image",
@@ -404,16 +404,16 @@ describe("ticket desk: alerts follow the incoming message", () => {
     });
     await followUp();
 
-    const joined = await world.desk.receiveClientText({
+    const received = await world.desk.receiveClientText({
       from: janePhone,
       body: "also the footer",
       providerMessageId: "SMin1",
       mediaCount: 0,
     });
 
-    expect(joined).toMatchObject({ status: "joined", ticket: { id: ticket.id } });
+    expect(received).toMatchObject({ status: "pending" });
     expect(alertsToKyle(world.sms)).toEqual([
-      `[#${ticket.number} Acme · Jane Doe] also the footer\n${testSiteUrl}/admin/tickets/${ticket.id}`,
+      `[Acme · Jane Doe] also the footer\n${testSiteUrl}/admin/inbox/org-1`,
     ]);
     expect(world.store.relayAlerts).toHaveLength(1);
   });

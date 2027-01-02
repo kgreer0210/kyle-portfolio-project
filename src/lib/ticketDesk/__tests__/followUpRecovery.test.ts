@@ -9,6 +9,7 @@ function setup() {
   const world = createTestDesk();
   world.store.addOrganization({ ...acme, memberEmails: ["jane@acme.example"] });
   world.store.addContactPhone({ organizationId: "org-1", contactName: "Bob", phoneE164: strangerPhone });
+  world.store.seedWebFormConsent(strangerPhone);
   return world;
 }
 

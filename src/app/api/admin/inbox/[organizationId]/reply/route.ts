@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { isRowId, parseJsonBody, rowId } from "@/lib/adminRouteInput";
+import { isRowId, parseJsonBody, rowId, seenTexts } from "@/lib/adminRouteInput";
 import { requireApiAdminUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { QUICK_REPLY_MAX_LENGTH } from "@/components/crm/chat/types";
@@ -20,6 +20,7 @@ const bodySchema = z.object({
     .string()
     .regex(/^\+[1-9][0-9]{7,14}$/)
     .nullish(),
+  seen: seenTexts,
 });
 
 /**
@@ -50,6 +51,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       body: input.body,
       requestId: input.requestId,
       expectedTo: input.expectedTo ?? null,
+      seen: input.seen ?? null,
     });
     switch (result.status) {
       case "sent":
@@ -59,6 +61,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       case "unknown":
       case "conflict":
       case "number_changed":
+      case "stale_view":
         return NextResponse.json(
           { error: conversationReplyHeldMessages[result.status], reason: result.status },
           { status: 409 },

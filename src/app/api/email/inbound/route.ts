@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Resend } from "resend";
 import { getInboundConfig } from "@/lib/inboundEmail";
+import { unsavedEmailAlertLines } from "@/lib/inboundEmailAlert";
 import { handleInboundEmail, inboundWebhookAnswer, type InboundDeps } from "@/lib/inboundReply";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 import type { ProfileRole } from "@/types/crm";
-import { errorSummary } from "@/lib/safeError";
+import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
 
 export const runtime = "nodejs";
 
@@ -56,42 +57,64 @@ export async function POST(request: NextRequest) {
   const deps: InboundDeps = {
     getTicket: (ticketId) => desk.getTicket(ticketId),
     async findProfileByEmail(email) {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("profiles")
         .select("id, email, role, status")
         .eq("email", email)
         .maybeSingle();
+      if (error) throw safeOperationError("findProfileByEmail", error);
       if (!data || data.status === "disabled") return null;
       return { id: data.id as string, email: data.email as string, role: data.role as ProfileRole };
     },
     async isOrganizationMember(userId, organizationId) {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("organization_members")
         .select("id")
         .eq("user_id", userId)
         .eq("organization_id", organizationId)
         .maybeSingle();
+      if (error) throw safeOperationError("isOrganizationMember", error);
       return Boolean(data);
     },
     async getEmailContent(emailId) {
-      const { data, error } = await resend.emails.receiving.get(emailId);
+      // `cid` keeps inline images as references that match `content_id`.
+      const { data, error } = await resend.emails.receiving.get(emailId, { html_format: "cid" });
       if (error || !data) {
         throw new Error(`Unable to fetch inbound email: ${error?.message ?? "unknown error"}`);
       }
-      return { text: data.text, html: data.html };
+      // Documented by Resend's API but missing from the SDK's types.
+      const authentication = "authentication" in data ? data.authentication : null;
+      const dmarc =
+        authentication && typeof authentication === "object" && "dmarc" in authentication
+          ? authentication.dmarc
+          : null;
+      return {
+        text: data.text,
+        html: data.html,
+        headers: data.headers,
+        dmarc: typeof dmarc === "string" ? dmarc : null,
+      };
     },
     async listAttachments(emailId) {
-      const { data } = await resend.emails.receiving.attachments.list({ emailId });
-      return (data?.data ?? []).map((attachment) => ({
+      const { data, error } = await resend.emails.receiving.attachments.list({ emailId, limit: 100 });
+      if (error || !data) {
+        throw new SafeOperationError(
+          "listInboundAttachments",
+          undefined,
+          typeof error?.statusCode === "number" ? error.statusCode : undefined,
+        );
+      }
+      return data.data.map((attachment) => ({
         filename: attachment.filename ?? null,
         content_type: attachment.content_type,
         content_disposition: attachment.content_disposition,
+        content_id: attachment.content_id ?? null,
         size: attachment.size,
         download_url: attachment.download_url,
       }));
     },
     async downloadAttachment(info) {
-      const response = await fetch(info.download_url);
+      const response = await fetch(info.download_url, { signal: AbortSignal.timeout(15_000) });
       if (!response.ok) {
         throw new Error(`Attachment download failed with ${response.status}`);
       }
@@ -99,18 +122,19 @@ export async function POST(request: NextRequest) {
       return new File([blob], info.filename || "attachment", { type: info.content_type });
     },
     async postReply({ ticket, author, body, files, externalMessageId }) {
-      const reply = {
+      // Email replies are client replies only; handleInboundEmail refuses
+      // admin senders.
+      return desk.recordClientReply({
         ticketId: ticket.id,
         author: { id: author.id, email: author.email },
         body,
         files,
-        channel: "email" as const,
+        channel: "email",
         externalMessageId,
-      };
-      return author.role === "admin"
-        ? desk.recordKyleReply({ ...reply, visibility: "public" })
-        : desk.recordClientReply(reply);
+      });
     },
+    alertKyle: (ticket, email) =>
+      desk.alertUnsavedEmailReply({ ticket, emailId: email.emailId, ...unsavedEmailAlertLines(email) }),
   };
 
   try {

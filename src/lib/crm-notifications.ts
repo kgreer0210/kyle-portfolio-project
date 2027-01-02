@@ -5,7 +5,7 @@ import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
 import { dedupeEmails } from "@/lib/emailAddresses";
-import { errorSummary, SafeOperationError } from "@/lib/safeError";
+import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
 import type { ClientEmailRecipients, EmailAudience } from "@/lib/ticketDesk/ports";
 
 /**
@@ -153,7 +153,8 @@ async function getOrganizationMemberEmails(organizationId: string) {
 
   const active: string[] = [];
   const disabled: string[] = [];
-  if (error || !data) {
+  if (error) throw safeOperationError("member email lookup", error);
+  if (!data) {
     return { active, disabled };
   }
 
@@ -210,10 +211,41 @@ export async function sendInviteAcceptedNotification(args: {
   });
 }
 
+/** Escaped text that keeps its line breaks in an HTML email. */
+function multilineHtml(value: string) {
+  return escapeHtml(value).replace(/\r\n|\r|\n/g, "<br>");
+}
+
+const MAX_ATTACHMENT_NAME_LENGTH = 200;
+
+/**
+ * The files a reply carries on the Ticket, by name only: the email neither
+ * includes them nor links to them.
+ */
+function replyAttachments(names: string[], audience: EmailAudience) {
+  if (names.length === 0) return { html: "", text: "" };
+  const shown = names.map((name) => {
+    const line = toEmailSubject(name) || "Unnamed file";
+    return line.length > MAX_ATTACHMENT_NAME_LENGTH ? `${line.slice(0, MAX_ATTACHMENT_NAME_LENGTH)}…` : line;
+  });
+  const one = names.length === 1;
+  const them = one ? "it" : "them";
+  const count = `This reply has ${names.length} ${one ? "attachment" : "attachments"}`;
+  const intro =
+    audience === "direct"
+      ? `${count}, not included in this email. Ask me and I'll send ${them} to you:`
+      : `${count}. Open the ticket in the portal to view ${them}:`;
+  return {
+    html: `<p>${escapeHtml(intro)}</p><ul>${shown.map((name) => `<li>${escapeHtml(name)}</li>`).join("")}</ul>`,
+    text: `${intro}\n${shown.map((name) => `- ${name}`).join("\n")}\n\n`,
+  };
+}
+
 /**
  * A public reply on a Ticket, emailed to the client contacts (Kyle gets
- * Relay alerts). `direct` contacts have no portal account: no portal link,
- * no reply invitation or reply address, just how to reach Kyle.
+ * Relay alerts). `direct` contacts have no portal account: the whole reply,
+ * no portal link, no reply invitation or reply address, just how to reach
+ * Kyle. Portal members get an excerpt and the link to the rest.
  */
 export async function sendTicketReplyEmail(args: {
   to: string[];
@@ -221,9 +253,11 @@ export async function sendTicketReplyEmail(args: {
   ticketId: string;
   title: string;
   body: string;
+  /** Names of the files stored with the reply. */
+  attachmentNames?: string[];
 }) {
-  const excerpt = args.body.slice(0, 500);
   const subject = toEmailSubject(`New reply on ticket: ${args.title}`);
+  const attachments = replyAttachments(args.attachmentNames ?? [], args.audience);
 
   if (args.audience === "direct") {
     await sendEmail({
@@ -233,14 +267,16 @@ export async function sendTicketReplyEmail(args: {
       subject,
       html: `
       <p>There&rsquo;s a new reply on your ticket <strong>${escapeHtml(args.title)}</strong>.</p>
-      <p>${escapeHtml(excerpt)}</p>
+      <p>${multilineHtml(args.body)}</p>
+      ${attachments.html}
       ${DIRECT_CONTACT_HTML}
     `,
-      text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${DIRECT_CONTACT_TEXT}`,
+      text: `There's a new reply on your ticket "${args.title}".\n\n${args.body}\n\n${attachments.text}${DIRECT_CONTACT_TEXT}`,
     });
     return;
   }
 
+  const excerpt = args.body.slice(0, 500);
   const portalUrl = getPortalTicketUrl(args.ticketId);
   await sendEmail({
     operation: "ticket_reply",
@@ -250,10 +286,11 @@ export async function sendTicketReplyEmail(args: {
     subject,
     html: `
       <p>There&rsquo;s a new reply on your ticket <strong>${escapeHtml(args.title)}</strong>.</p>
-      <p>${escapeHtml(excerpt)}</p>
+      <p>${multilineHtml(excerpt)}</p>
+      ${attachments.html}
       ${ticketCallToActionHtml(portalUrl, "View and reply in the portal")}
     `,
-    text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
+    text: `There's a new reply on your ticket "${args.title}".\n\n${excerpt}\n\n${attachments.text}${ticketCallToActionText(portalUrl, "View and reply in the portal")}`,
   });
 }
 
@@ -263,7 +300,8 @@ export async function sendTicketReplyEmail(args: {
  * portal invite has only that). Deduplicated case-insensitively. Only
  * active portal members can reply by email, so everyone else (the primary
  * contact, unless a member uses that address, and disabled members) is a
- * direct contact.
+ * direct contact. A failed lookup throws: it must never pass for a client
+ * with nobody to email.
  */
 export async function listClientContactEmails(
   organizationId: string,
@@ -277,9 +315,7 @@ export async function listClientContactEmails(
       .eq("id", organizationId)
       .maybeSingle(),
   ]);
-  if (error) {
-    console.error("[crm-notifications] primary contact lookup failed:", errorSummary(error));
-  }
+  if (error) throw safeOperationError("primary contact lookup", error);
   const primary = String(
     (organization as { primary_contact_email?: string | null } | null)?.primary_contact_email ?? "",
   ).trim();

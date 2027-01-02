@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
 import type { InboxTextGroup, InboxTicketOption } from "@/lib/inbox";
+import type { SeenTexts } from "@/lib/ticketDesk/ports";
 import ChatComposer, { type ChatSendResult } from "./ChatComposer";
 import ChatView from "./ChatView";
 import { QUICK_REPLY_MAX_LENGTH, TICKET_TITLE_MAX_LENGTH, type ChatTimelineItem } from "./types";
@@ -26,6 +27,11 @@ export interface InboxConversationChatProps {
    * another number texted since the page loaded nothing is sent.
    */
   replyNumber: string | null;
+  /**
+   * The client texts this page shows. Every action carries it, so a text
+   * that arrived since stays pending (or the action is refused).
+   */
+  seen?: SeenTexts | null;
   /** Set when there's nobody to text; shown instead of the box. */
   disabledReason: string | null;
 }
@@ -64,6 +70,9 @@ interface Done {
 
 const barButton =
   "min-h-[40px] rounded-lg border px-3 py-1.5 text-sm font-semibold disabled:opacity-50";
+const textsLabel = (count: number, kind = "") => `${count} ${kind}${count === 1 ? "text" : "texts"}`;
+/** Some of the group's texts were answered or archived while others are still pending. */
+const partlyPending = (group: InboxTextGroup) => group.pending && group.pendingCount < group.textCount;
 const fieldClass =
   "w-full min-w-0 rounded-lg border border-penn-blue bg-oxford-blue px-3 py-2 text-base text-white focus:border-amber-300 focus:outline-none";
 
@@ -83,6 +92,7 @@ export default function InboxConversationChat({
   tickets,
   sendLabel,
   replyNumber,
+  seen,
   disabledReason,
 }: InboxConversationChatProps) {
   const router = useRouter();
@@ -113,6 +123,12 @@ export default function InboxConversationChat({
       inFlight.current = false;
       setBusy(false);
     }
+  }
+
+  /** Show why an action failed; an out-of-date page refreshes to show the latest texts. */
+  function refuse(result: { error: string; reason?: string }) {
+    setActionError(result.error);
+    if (result.reason === "stale_view") router.refresh();
   }
 
   /** Try again on a text that wasn't delivered: a new text, then a refresh. */
@@ -147,17 +163,17 @@ export default function InboxConversationChat({
   const dismiss = () =>
     act(async () => {
       if (!group) return;
-      const result = await post(`${base}/dismiss`, { pendingGroupId: group.id });
+      const result = await post(`${base}/dismiss`, { pendingGroupId: group.id, seen });
       if (result.ok) router.refresh();
-      else setActionError(result.error);
+      else refuse(result);
     });
 
   const convert = () =>
     act(async () => {
       if (!target) return;
-      const result = await post(`${base}/convert`, { pendingGroupId: target.id, title: title.trim() });
+      const result = await post(`${base}/convert`, { pendingGroupId: target.id, title: title.trim(), seen });
       if (!result.ok) {
-        setActionError(result.error);
+        refuse(result);
         return;
       }
       const number = typeof result.data.ticketNumber === "number" ? result.data.ticketNumber : null;
@@ -173,9 +189,9 @@ export default function InboxConversationChat({
   const attach = () =>
     act(async () => {
       if (!target || !ticketId) return;
-      const result = await post(`${base}/attach`, { pendingGroupId: target.id, ticketId });
+      const result = await post(`${base}/attach`, { pendingGroupId: target.id, ticketId, seen });
       if (!result.ok) {
-        setActionError(result.error);
+        refuse(result);
         return;
       }
       const chosen = tickets.find((ticket) => ticket.id === result.data.ticketId);
@@ -191,13 +207,13 @@ export default function InboxConversationChat({
     });
 
   async function sendReply({ body, requestId }: { body: string; requestId: string }) {
-    const result = await post(`${base}/reply`, { body, requestId, expectedTo: replyNumber });
+    const result = await post(`${base}/reply`, { body, requestId, expectedTo: replyNumber, seen });
     if (result.ok) {
       router.refresh();
       return { ok: true } as const;
     }
-    // Another number texted: refresh so the button names it; the draft stays.
-    if (result.reason === "number_changed") router.refresh();
+    // Another number texted or the page is out of date: refresh; the draft stays.
+    if (result.reason === "number_changed" || result.reason === "stale_view") router.refresh();
     // The server won't act on this request ID again: a resend needs a new one.
     const newRequest = result.reason === "conflict" || result.reason === "unknown";
     return { ok: false, error: result.error, newRequest } as const;
@@ -208,6 +224,15 @@ export default function InboxConversationChat({
       {actionError}
     </p>
   ) : null;
+
+  // Read from the latest props: a refresh can add texts while a panel is open.
+  const panelGroup = [group, ...earlierGroups].find((entry) => entry && entry.id === target?.id) ?? target;
+  const wholeGroupLine =
+    panelGroup && partlyPending(panelGroup) ? (
+      <p className="text-xs text-text-secondary">
+        {`All ${panelGroup.textCount} texts in this group go into the Ticket, including those no longer pending.`}
+      </p>
+    ) : null;
 
   const panelForms = (
     <>
@@ -231,6 +256,7 @@ export default function InboxConversationChat({
               maxLength={TICKET_TITLE_MAX_LENGTH}
               className={fieldClass}
             />
+            {wholeGroupLine}
             <p className="text-xs text-text-secondary">
               I&apos;ll triage it and add it to Notion. The client gets no message.
             </p>
@@ -284,6 +310,7 @@ export default function InboxConversationChat({
                     </option>
                   ))}
                 </select>
+                {wholeGroupLine}
                 <p className="text-xs text-text-secondary">A Done Ticket reopens.</p>
               </>
             )}
@@ -314,13 +341,12 @@ export default function InboxConversationChat({
 
   let actionBar: React.ReactNode = null;
   if (group && group.textCount > 0) {
-    const label = group.pending
-      ? group.textCount === 1
-        ? "1 pending text"
-        : `${group.textCount} pending texts`
-      : group.textCount === 1
-        ? "1 text in no Ticket"
-        : `${group.textCount} texts in no Ticket`;
+    const inNoTicket = `${textsLabel(group.textCount)} in no Ticket`;
+    const label = !group.pending
+      ? inNoTicket
+      : partlyPending(group)
+        ? `${textsLabel(group.pendingCount, "pending ")} · ${inNoTicket}`
+        : textsLabel(group.textCount, "pending ");
     actionBar = (
       <div
         className={`flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border px-3 py-2 ${
@@ -410,6 +436,13 @@ export default function InboxConversationChat({
       </details>
     ) : null;
 
+  // A refresh can remove the group an error belonged to; keep the error in view.
+  const shownGroups = [...(actionBar && group ? [group] : []), ...earlierGroups];
+  const orphanedError =
+    actionError && (panel === "none" ? !actionBar : !shownGroups.some((entry) => entry.id === target?.id))
+      ? errorLine
+      : null;
+
   const doneBar = done ? (
     <div
       role="status"
@@ -441,13 +474,14 @@ export default function InboxConversationChat({
         </div>
       }
       actionBar={
-        retryError || doneBar || actionBar || earlierBar ? (
+        retryError || orphanedError || doneBar || actionBar || earlierBar ? (
           <div className="flex flex-col gap-2">
             {retryError ? (
               <p role="alert" className="text-sm text-red-300">
                 {retryError}
               </p>
             ) : null}
+            {orphanedError}
             {doneBar}
             {actionBar}
             {earlierBar}

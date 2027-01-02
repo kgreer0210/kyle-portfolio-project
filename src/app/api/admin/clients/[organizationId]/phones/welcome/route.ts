@@ -6,7 +6,8 @@ import { jsonError, jsonFromAuthError } from "@/lib/api-response";
 import { normalizePhoneNumber } from "@/lib/contactPhones";
 import { errorSummary } from "@/lib/safeError";
 import { createAdminSupabaseClient } from "@/lib/supabase";
-import type { SendTextResult } from "@/lib/ticketDesk/desk";
+import { SMS_OPT_IN_HOW } from "@/lib/smsConsentStatus";
+import type { ResendWelcomeTextResult } from "@/lib/ticketDesk/desk";
 import { createProductionTicketDesk } from "@/lib/ticketDesk/production";
 
 interface RouteParams {
@@ -18,9 +19,10 @@ const bodySchema = z.object({ phone: z.string().max(40) });
 const resultMessages = {
   sent: "Welcome text sent.",
   opted_out: "Not sent: this number texted STOP. It gets nothing until it texts START.",
+  no_consent: `Not sent: no SMS consent is recorded for this number. The client can ${SMS_OPT_IN_HOW}.`,
   texting_off: "Not sent: texting is turned off for this number. Turn it on and save first.",
   not_sent: "Not sent: texting is off or Twilio failed. Try again later.",
-} satisfies Record<SendTextResult["status"], string>;
+} satisfies Record<ResendWelcomeTextResult["status"], string>;
 
 /** Resend the Client setup welcome text to one of the client's saved numbers. */
 export async function POST(request: NextRequest, { params }: RouteParams) {

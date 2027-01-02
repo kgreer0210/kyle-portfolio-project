@@ -8,13 +8,36 @@ import ContactPhoneFields, {
   type ContactPhoneFieldError,
   type ContactPhoneRow,
 } from "@/components/crm/ContactPhoneFields";
+import { SMS_BUSINESS_NUMBER } from "@/data/contact";
 import { formatUsPhone } from "@/lib/chatContact";
+import {
+  SMS_OPT_IN_HOW,
+  smsConsentStatusLabels,
+  type SmsConsentStatus,
+} from "@/lib/smsConsentStatus";
 
 interface ContactPhonesFormProps {
   organizationId: string;
   defaultContactName?: string;
   initialPhones: SavedPhone[];
+  /**
+   * Each saved number's SMS consent, read on the server. Kept apart from
+   * `initialPhones` so a refresh updates it. Null when it couldn't be read.
+   */
+  consentStatuses?: Record<string, SmsConsentStatus> | null;
 }
+
+const consentClasses: Record<SmsConsentStatus, string> = {
+  opted_in: "border-emerald-400/40 bg-emerald-400/10 text-emerald-200",
+  no_consent: "border-amber-400/40 bg-amber-400/10 text-amber-200",
+  opted_out: "border-red-500/40 bg-red-500/10 text-red-200",
+};
+
+const consentHelp: Record<SmsConsentStatus, string | null> = {
+  opted_in: null,
+  no_consent: `No welcome text without SMS consent. The client can ${SMS_OPT_IN_HOW}. Then use Resend welcome text.`,
+  opted_out: `This number texted STOP. Only texting START to ${SMS_BUSINESS_NUMBER} opts it back in.`,
+};
 
 interface SavedPhone {
   contactName: string;
@@ -30,14 +53,15 @@ function rowsFrom(phones: SavedPhone[]) {
 
 /**
  * Edit a client's saved contact mobile numbers on the client record. Saving a
- * new number with texting on sends it the welcome text; Kyle can resend it
- * per number. The fields are locked while a save is pending, so the saved
+ * new number with texting on and recorded SMS consent sends it the welcome
+ * text; Kyle can resend it per number, next to its consent status. The fields are locked while a save is pending, so the saved
  * list it returns never discards newer edits.
  */
 export default function ContactPhonesForm({
   organizationId,
   defaultContactName,
   initialPhones,
+  consentStatuses,
 }: ContactPhonesFormProps) {
   const router = useRouter();
   const [rows, setRows] = useState<ContactPhoneRow[]>(() => rowsFrom(initialPhones));
@@ -69,6 +93,8 @@ export default function ContactPhonesForm({
         ok: response.ok && payload.status === "sent",
         text: `${formatUsPhone(phoneE164)}: ${payload.message || payload.error || "Unable to send the welcome text."}`,
       });
+      // Consent may have changed since the page loaded.
+      router.refresh();
     } catch {
       setWelcomeMessage({ ok: false, text: "Unable to send the welcome text." });
     } finally {
@@ -106,7 +132,7 @@ export default function ContactPhonesForm({
 
       setRows(rowsFrom(payload.contactPhones));
       setSavedPhones(payload.contactPhones);
-      setMessage("Mobile numbers saved. New numbers with texting on get the welcome text.");
+      setMessage("Mobile numbers saved. New numbers with texting on and recorded SMS consent get the welcome text.");
       router.refresh();
     } catch {
       setErrors(["Unable to save phone numbers."]);
@@ -151,26 +177,44 @@ export default function ContactPhonesForm({
       </button>
       {savedPhones.length > 0 ? (
         <div className="space-y-2 border-t border-penn-blue pt-4">
-          <p className="text-xs font-medium text-text-secondary">Welcome text</p>
-          <ul className="space-y-2">
-            {savedPhones.map((phone) => (
-              <li
-                key={phone.phoneE164}
-                className="flex flex-wrap items-center justify-between gap-2 text-sm text-text-secondary"
-              >
-                <span className="min-w-0 break-words">
-                  {phone.contactName} · {formatUsPhone(phone.phoneE164)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => resendWelcome(phone.phoneE164)}
-                  disabled={resending !== null}
-                  className="rounded-full border border-penn-blue px-3 py-1 text-xs font-semibold text-white transition hover:border-blue-ncs disabled:cursor-not-allowed disabled:opacity-60"
+          <p className="text-xs font-medium text-text-secondary">SMS consent and welcome text</p>
+          <ul className="space-y-3">
+            {savedPhones.map((phone) => {
+              const consent = consentStatuses?.[phone.phoneE164];
+              const help = consent ? consentHelp[consent] : null;
+              return (
+                <li
+                  key={phone.phoneE164}
+                  className="flex flex-wrap items-center justify-between gap-2 text-sm text-text-secondary"
                 >
-                  {resending === phone.phoneE164 ? "Sending..." : "Resend welcome text"}
-                </button>
-              </li>
-            ))}
+                  <span className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="min-w-0 break-words">
+                      {phone.contactName} · {formatUsPhone(phone.phoneE164)}
+                    </span>
+                    <span
+                      className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-medium ${
+                        consent ? consentClasses[consent] : "border-penn-blue text-text-secondary"
+                      }`}
+                    >
+                      {consent
+                        ? smsConsentStatusLabels[consent]
+                        : consentStatuses
+                          ? "Checking SMS consent..."
+                          : "SMS consent unavailable"}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => resendWelcome(phone.phoneE164)}
+                    disabled={resending !== null}
+                    className="rounded-full border border-penn-blue px-3 py-1 text-xs font-semibold text-white transition hover:border-blue-ncs disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {resending === phone.phoneE164 ? "Sending..." : "Resend welcome text"}
+                  </button>
+                  {help ? <p className="basis-full text-xs leading-5">{help}</p> : null}
+                </li>
+              );
+            })}
           </ul>
           {welcomeMessage ? (
             <p

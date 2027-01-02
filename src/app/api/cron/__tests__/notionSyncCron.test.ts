@@ -11,6 +11,11 @@ vi.mock("@/lib/ticketDesk/production", () => ({
       calls.push("sync");
       return { checked: 1, done: 1, reopened: 0, errors: 0 };
     },
+    async retryFailedDoneNotices(options: { deadline?: number }) {
+      calls.push("done-notices");
+      sweepOptions.push(options);
+      return { retried: 1, errors: 0 };
+    },
     async resumeUnfinishedFollowUps(options: { deadline?: number }) {
       calls.push("follow-ups");
       sweepOptions.push(options);
@@ -40,8 +45,9 @@ describe("/api/cron/notion-sync", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(calls).toEqual(["sync", "follow-ups", "staged-statuses"]);
-    expect(await response.json()).toMatchObject({ stagedDeliveryStatuses: { removed: 2 } });
+    expect(calls).toEqual(["sync", "done-notices", "follow-ups", "staged-statuses"]);
+    expect(await response.json()).toMatchObject({ doneNotices: { retried: 1 }, stagedDeliveryStatuses: { removed: 2 } });
+    expect(sweepOptions[1].deadline).toBe(sweepOptions[0].deadline);
     const deadline = sweepOptions[0].deadline!;
     expect(deadline).toBeGreaterThan(before);
     expect(deadline).toBeLessThan(before + maxDuration * 1000);

@@ -14,12 +14,14 @@ import { createNotionTasks, getNotionConfig } from "@/lib/notionTasks";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
+import { readSmsConsentStatus } from "@/lib/smsConsentStore";
 import { createTicketDesk, type TicketDesk } from "@/lib/ticketDesk/desk";
 import type {
   ClaimSendState,
   Clock,
   ConversationMessage,
   DeskMessage,
+  EmailAudience,
   DeskTicket,
   Mailer,
   NotionTaskStatus,
@@ -207,6 +209,31 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       await uploadTicketAttachments(input);
     },
 
+    async listReplyAttachmentNames(input) {
+      const { data, error } = await supabase
+        .from("ticket_attachments")
+        .select("file_name, uploaded_by")
+        .eq("ticket_id", input.ticketId)
+        .eq("organization_id", input.organizationId)
+        .eq("message_id", input.messageId)
+        .eq("visibility", "public")
+        .order("created_at", { ascending: true });
+      if (error) throw safeOperationError("listReplyAttachmentNames", error);
+      const rows = (data ?? []) as Array<{ file_name: string; uploaded_by: string }>;
+      if (rows.length === 0) return [];
+      // The member insert policy lets a member file a row under any
+      // message, so only the reply author's own files count.
+      const message = await supabase
+        .from("ticket_messages")
+        .select("author_id")
+        .eq("id", input.messageId)
+        .eq("ticket_id", input.ticketId)
+        .maybeSingle();
+      if (message.error) throw safeOperationError("listReplyAttachmentNames", message.error);
+      const authorId = (message.data as { author_id: string | null } | null)?.author_id;
+      return rows.filter((row) => row.uploaded_by === authorId).map((row) => row.file_name);
+    },
+
     async updateTicket(ticketId, patch, options) {
       let query = supabase.from("tickets").update(toTicketRow(patch)).eq("id", ticketId);
       if (options?.expectedStatus) {
@@ -295,7 +322,7 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("receive client text", null);
     },
 
-    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
+    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, seen, fromNumber, at }) {
       const { data, error } = await supabase.rpc("desk_start_conversation_reply", {
         p_organization_id: organizationId,
         p_request_id: requestId,
@@ -304,6 +331,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         p_at: at,
         p_expected_to: expectedTo,
         p_from_number: fromNumber,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("start conversation reply", error);
       const row = (
@@ -335,7 +364,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           break;
         }
         case "conflict":
-          return { status: "conflict" };
+        case "stale_view":
+          return { status: row.out_status };
         case "number_changed":
           if (row.out_to_number) return { status: "number_changed", to: row.out_to_number };
           break;
@@ -476,13 +506,15 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       throw safeOperationError("confirm conversation text", null);
     },
 
-    async archivePendingGroup({ organizationId, pendingGroupId }) {
+    async archivePendingGroup({ organizationId, pendingGroupId, seen }) {
       const { data, error } = await supabase.rpc("desk_archive_pending_group", {
         p_organization_id: organizationId,
         p_pending_group_id: pendingGroupId,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("archive pending group", error);
-      if (data === "archived" || data === "already_handled" || data === "not_found") return data;
+      if (data === "archived" || data === "already_handled" || data === "not_found" || data === "stale_view") return data;
       throw safeOperationError("archive pending group", null);
     },
 
@@ -499,12 +531,14 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return (data ?? []).map((row) => toConversationMessage(row as Record<string, unknown>));
     },
 
-    async convertPendingGroup({ organizationId, pendingGroupId, title, at }) {
+    async convertPendingGroup({ organizationId, pendingGroupId, title, seen, at }) {
       const { data, error } = await supabase.rpc("desk_convert_pending_texts", {
         p_organization_id: organizationId,
         p_pending_group_id: pendingGroupId,
         p_title: title,
         p_at: at,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("convert pending texts", error);
       const row = (
@@ -523,17 +557,20 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
           if (row.out_ticket_id) return { status: "already_in_ticket", ticketId: row.out_ticket_id };
           break;
         case "not_found":
-          return { status: "not_found" };
+        case "stale_view":
+          return { status: row.out_status };
       }
       throw safeOperationError("convert pending texts", null);
     },
 
-    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
+    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, seen, at }) {
       const { data, error } = await supabase.rpc("desk_attach_pending_texts", {
         p_organization_id: organizationId,
         p_pending_group_id: pendingGroupId,
         p_ticket_id: ticketId,
         p_at: at,
+        p_seen_through_id: seen?.throughId ?? null,
+        p_seen_count: seen?.textCount ?? null,
       });
       if (error) throw safeOperationError("attach pending texts", error);
       const row = (
@@ -560,7 +597,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         case "not_found":
           return { status: "not_found" };
         case "ticket_not_found":
-          return { status: "ticket_not_found" };
+        case "stale_view":
+          return { status: row.out_status };
       }
       throw safeOperationError("attach pending texts", null);
     },
@@ -729,6 +767,10 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       return data === true;
     },
 
+    getSmsConsentStatus(phoneE164) {
+      return readSmsConsentStatus(supabase, phoneE164);
+    },
+
     async claimWelcomeText(phoneE164, at) {
       const { error } = await supabase
         .from("contact_phone_welcome_texts")
@@ -745,6 +787,97 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         .delete()
         .eq("phone_e164", phoneE164);
       if (error) throw safeOperationError("releaseWelcomeText", error);
+    },
+
+    async claimInboundEmailAlert(emailId, ticketId, at) {
+      const { error } = await supabase
+        .from("inbound_email_alerts")
+        .insert({ email_id: emailId, ticket_id: ticketId, created_at: at });
+      if (!error) return true;
+      if (error.code === "23505") return false;
+      throw safeOperationError("claimInboundEmailAlert", error);
+    },
+
+    async releaseInboundEmailAlert(emailId) {
+      const { error } = await supabase.from("inbound_email_alerts").delete().eq("email_id", emailId);
+      if (error) throw safeOperationError("releaseInboundEmailAlert", error);
+    },
+
+    async recordDelivery(input) {
+      const { error } = await supabase.rpc("desk_record_ticket_delivery", {
+        p_ticket_id: input.ticketId,
+        p_message_id: input.messageId,
+        p_kind: input.kind,
+        p_status: input.status,
+        p_failure: input.failure,
+        p_emailed_audiences: input.emailedAudiences,
+        p_done_at: input.doneAt,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("recordDelivery", error);
+    },
+
+    async claimDelivery(input) {
+      const { data, error } = await supabase.rpc("desk_claim_ticket_delivery", {
+        p_ticket_id: input.ticketId,
+        p_message_id: "messageId" in input ? input.messageId : null,
+        p_delivery_id: "deliveryId" in input ? input.deliveryId : null,
+        p_max_attempts: "maxAttempts" in input ? input.maxAttempts : null,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("claimDelivery", error);
+      const row = ((data ?? []) as Array<{
+        out_status: string;
+        out_delivery_id: string;
+        out_attempt: number;
+        out_emailed_audiences: EmailAudience[] | null;
+        out_body: string | null;
+        out_done_at: string | null;
+      }>)[0];
+      switch (row?.out_status) {
+        case "claimed":
+          return {
+            status: "claimed",
+            deliveryId: row.out_delivery_id,
+            attempt: row.out_attempt,
+            emailedAudiences: row.out_emailed_audiences ?? [],
+            body: row.out_body,
+            doneAt: row.out_done_at,
+          };
+        case "in_flight":
+        case "not_retryable":
+        case "not_found":
+          return { status: row.out_status };
+        default:
+          throw safeOperationError("claimDelivery", null);
+      }
+    },
+
+    async finishDelivery(input) {
+      const { data, error } = await supabase.rpc("desk_finish_ticket_delivery", {
+        p_delivery_id: input.deliveryId,
+        p_attempt: input.attempt,
+        p_status: input.status,
+        p_failure: input.failure,
+        p_emailed_audiences: input.emailedAudiences,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("finishDelivery", error);
+      return data === true;
+    },
+
+    async listFailedDoneNotices(input) {
+      const { data, error } = await supabase.rpc("desk_list_failed_done_notices", {
+        p_created_after: input.createdAfter,
+        p_updated_before: input.updatedBefore,
+        p_max_attempts: input.maxAttempts,
+        p_limit: input.limit,
+      });
+      if (error) throw safeOperationError("listFailedDoneNotices", error);
+      return ((data ?? []) as Array<{ out_delivery_id: string; out_ticket_id: string }>).map((row) => ({
+        deliveryId: row.out_delivery_id,
+        ticketId: row.out_ticket_id,
+      }));
     },
 
     async getOrganizationNotionClient(organizationId) {
@@ -1096,6 +1229,7 @@ export const resendMailer: Mailer = {
         ticketId: ticket.id,
         title: ticket.title,
         body: email.body,
+        attachmentNames: email.attachmentNames,
       });
       return;
     }
@@ -1170,7 +1304,8 @@ export async function welcomeContactNumbers(
   for (const phone of phones) {
     try {
       const result = await desk.welcomeContactNumber(phone);
-      if (result.status !== "sent") {
+      // Consent outcomes stay out of the logs; the client record shows them.
+      if (result.status !== "sent" && result.status !== "no_consent" && result.status !== "opted_out") {
         console.info(`[ticket-desk] welcome text ${result.status} for a saved number`);
       }
     } catch (error) {

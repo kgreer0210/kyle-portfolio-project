@@ -15,8 +15,12 @@ import type {
   Clock,
   ClaimSendState,
   ConversationMessage,
+  SeenTexts,
   TextDeliveryStatus,
+  DeliveryStatus,
   DeskConfig,
+  EmailAudience,
+  NewDelivery,
   DeskEmail,
   DeskMessage,
   DeskTicket,
@@ -40,7 +44,7 @@ import type {
   UnmatchedText,
   TextKeywordConsent,
 } from "@/lib/ticketDesk/ports";
-import { statusAfterReply, textDeliveryAdvances } from "@/lib/ticketDesk/rules";
+import { messagesClient, statusAfterReply, textDeliveryAdvances } from "@/lib/ticketDesk/rules";
 import type { TicketTriage } from "@/lib/ticketTriage";
 import type { BillingType } from "@/types/crm";
 
@@ -62,6 +66,14 @@ export interface FakeContactPhone {
   /** Client setup's texting switch for the number; on unless set false. */
   textingEnabled?: boolean;
 }
+
+export type FakeDelivery = Omit<NewDelivery, "status" | "at"> & {
+  id: string;
+  status: DeliveryStatus;
+  attempt: number;
+  createdAt: string;
+  updatedAt: string;
+};
 
 export interface InMemoryTicketStore extends TicketStore {
   readonly organizations: Map<string, FakeOrganization>;
@@ -138,8 +150,20 @@ export interface InMemoryTicketStore extends TicketStore {
   recordTextKeywordConsent(event: TextKeywordConsent): Promise<void>;
   /** Keyword rows in the consent and opt-out record (`sms_consents`), oldest first. */
   readonly smsConsents: TextKeywordConsent[];
+  /** Seed a `web_form` row in `sms_consents`, as an /sms submission would. */
+  seedWebFormConsent(phoneE164: string, consent?: boolean): void;
+  /** Make the SMS consent lookup before a welcome text fail. */
+  failConsentLookup: boolean;
   /** Contact numbers that got their Client setup welcome text, with when. */
   readonly welcomeTexts: Map<string, string>;
+  /** Delivery outcomes of replies and Done notices (`ticket_deliveries`), oldest first. */
+  readonly deliveries: FakeDelivery[];
+  /** Make the client email recipient lookup fail, as a lost database connection would. */
+  failClientEmailLookup: boolean;
+  /** Make the lookup of a reply's stored attachments fail. */
+  failAttachmentLookup: boolean;
+  /** Make recording a delivery outcome fail. */
+  failDeliveryRecord: boolean;
   readonly tickets: Map<string, DeskTicket>;
   readonly messages: DeskMessage[];
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
@@ -171,11 +195,14 @@ export interface InMemoryTicketStore extends TicketStore {
 
 export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
+  const deliveries: FakeDelivery[] = [];
   const contactPhones: FakeContactPhone[] = [];
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
   const relayAlerts: RelayAlert[] = [];
   const smsConsents: TextKeywordConsent[] = [];
+  const webFormConsents: Array<{ phoneE164: string; consent: boolean }> = [];
   const welcomeTexts = new Map<string, string>();
+  const inboundEmailAlerts = new Set<string>();
   const tickets = new Map<string, DeskTicket>();
   const messages: DeskMessage[] = [];
   const attachments: InMemoryTicketStore["attachments"] = [];
@@ -267,12 +294,16 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     notionTasks.set(ticketId, { ...next, revision: changed ? task.revision + 1 : task.revision });
   }
 
-  /** The client's most recently active Open or Waiting-on-client Ticket: a text joins it. */
+  /**
+   * The client's most recently active Open or Waiting-on-client Ticket that
+   * isn't Logged: a text joins it.
+   */
   function activeTicketOf(organizationId: string): DeskTicket | undefined {
     return [...tickets.values()]
       .filter(
         (ticket) =>
           ticket.organizationId === organizationId &&
+          messagesClient(ticket.channel) &&
           (ticket.status === "open" || ticket.status === "waiting_on_client"),
       )
       .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
@@ -360,6 +391,23 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       entry.ticketId === null &&
       (entry.pendingState === "pending" || entry.pendingState === "answered" || entry.pendingState === "archived")
     );
+  }
+
+  /** Like desk_check_seen_texts; the array's order stands in for `(created_at, id)`. */
+  function checkSeen(organizationId: string, seen: SeenTexts | null | undefined) {
+    const inbound = conversationMessages.filter(
+      (entry) => entry.organizationId === organizationId && entry.direction === "in",
+    );
+    const index = seen ? inbound.findIndex((entry) => entry.id === seen.throughId) : -1;
+    const upTo = new Set(inbound.slice(0, index + 1).map((entry) => entry.id));
+    const check = index < 0 ? "invalid" : upTo.size === seen?.textCount ? "current" : "changed";
+    return { check, saw: (entry: ConversationMessage) => upTo.has(entry.id) };
+  }
+
+  /** Whether Convert or Add to Ticket refuses a group for what the page showed. */
+  function groupIsStale(organizationId: string, texts: ConversationMessage[], seen: SeenTexts | null | undefined) {
+    const { check, saw } = checkSeen(organizationId, seen);
+    return check === "invalid" || texts.some((entry) => check === "changed" || !saw(entry));
   }
 
   /** The Ticket a fully handled group's latest text went to. */
@@ -485,6 +533,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     failOptOutLookup: false,
     beforeConversationTextCheck: null,
     failNextFollowUpClaim: false,
+    deliveries,
+    failClientEmailLookup: false,
+    failAttachmentLookup: false,
+    failDeliveryRecord: false,
     outboundTexts,
     followUps,
     organizations,
@@ -492,6 +544,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     inboundTexts,
     relayAlerts,
     smsConsents,
+    failConsentLookup: false,
     welcomeTexts,
     tickets,
     messages,
@@ -637,6 +690,21 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       attachments.push({ ...rest, fileNames: files.map((file) => file.name) });
     },
 
+    async listReplyAttachmentNames({ ticketId, organizationId, messageId }) {
+      if (store.failAttachmentLookup) throw new Error("connection to the database lost");
+      const authorId = messages.find((message) => message.id === messageId)?.authorId;
+      return attachments
+        .filter(
+          (row) =>
+            row.ticketId === ticketId &&
+            row.organizationId === organizationId &&
+            row.messageId === messageId &&
+            row.visibility === "public" &&
+            row.uploadedBy === authorId,
+        )
+        .flatMap((row) => row.fileNames);
+    },
+
     async updateTicket(ticketId, patch: TicketPatch, options) {
       const ticket = tickets.get(ticketId);
       if (!ticket) return false;
@@ -651,6 +719,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async listClientEmails(organizationId) {
+      if (store.failClientEmailLookup) throw new Error("connection to the database lost");
       const organization = organizations.get(organizationId);
       const portalMembers = dedupeEmails(organization?.memberEmails ?? []);
       const members = new Set(portalMembers.map((email) => email.toLowerCase()));
@@ -861,7 +930,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) entry.triage = { ...triage, flags: [...triage.flags] };
     },
 
-    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
+    async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, seen, fromNumber, at }) {
       // One transaction, like desk_start_conversation_reply.
       const claimedId = replyRequests.get(requestId);
       const claimed = conversationMessages.find((entry) => entry.id === claimedId);
@@ -880,6 +949,8 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         .at(-1);
       const to = latest?.fromNumber;
       if (latest && to && expectedTo && to !== expectedTo) return { status: "number_changed" as const, to };
+      const view = checkSeen(organizationId, seen);
+      if (latest && to && view.check !== "current") return { status: "stale_view" as const };
       if (!latest || !to || !numberSavedTo(to, organizationId)) return { status: "no_number" as const };
       if (optedOutNow(to)) return { status: "opted_out" as const, to };
       if (contactPhones.some((entry) => entry.phoneE164 === to && entry.textingEnabled === false)) {
@@ -895,7 +966,11 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         createdAt: at,
       });
       replyRequests.set(requestId, saved.id);
-      replyAnswers.set(saved.id, pendingNow(organizationId));
+      const answers = pendingNow(organizationId);
+      replyAnswers.set(
+        saved.id,
+        conversationMessages.filter((entry) => answers.includes(entry.id) && view.saw(entry)).map((entry) => entry.id),
+      );
       return { status: "claimed" as const, conversationMessageId: saved.id, to };
     },
 
@@ -1029,12 +1104,15 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return removed;
     },
 
-    async archivePendingGroup({ organizationId, pendingGroupId }) {
+    async archivePendingGroup({ organizationId, pendingGroupId, seen }) {
       const group = conversationMessages.filter(
         (entry) => entry.organizationId === organizationId && entry.pendingGroupId === pendingGroupId,
       );
       if (group.length === 0) return "not_found" as const;
-      const pending = group.filter((entry) => entry.pendingState === "pending");
+      const view = checkSeen(organizationId, seen);
+      if (view.check === "invalid") return "stale_view" as const;
+      const pending = group.filter((entry) => entry.pendingState === "pending" && view.saw(entry));
+      if (view.check === "changed" && pending.length > 0) return "stale_view" as const;
       for (const entry of pending) entry.pendingState = "archived";
       return pending.length > 0 ? ("archived" as const) : ("already_handled" as const);
     },
@@ -1043,11 +1121,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return groupTexts(organizationId, pendingGroupId).map((entry) => ({ ...entry }));
     },
 
-    async convertPendingGroup({ organizationId, pendingGroupId, title, at }) {
+    async convertPendingGroup({ organizationId, pendingGroupId, title, seen, at }) {
       // One transaction under the client's intake lock, like desk_convert_pending_texts.
       const group = groupTexts(organizationId, pendingGroupId);
       if (group.length === 0) return { status: "not_found" as const };
       const texts = group.filter(inNoTicket);
+      if (groupIsStale(organizationId, texts, seen)) return { status: "stale_view" as const };
       if (texts.length === 0) return { status: "already_in_ticket" as const, ticketId: latestTicketOf(group) };
       const first = texts[0];
       const ticket = insertTicket({
@@ -1075,11 +1154,12 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       return { status: "converted" as const, ticket: { ...tickets.get(ticket.id)! } };
     },
 
-    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, at }) {
+    async attachPendingGroup({ organizationId, pendingGroupId, ticketId, seen, at }) {
       // One transaction under the client's intake lock, like desk_attach_pending_texts.
       const group = groupTexts(organizationId, pendingGroupId);
       if (group.length === 0) return { status: "not_found" as const };
       const texts = group.filter(inNoTicket);
+      if (groupIsStale(organizationId, texts, seen)) return { status: "stale_view" as const };
       if (texts.length === 0) return { status: "already_in_ticket" as const, ticketId: latestTicketOf(group) };
       const ticket = tickets.get(ticketId);
       if (!ticket || ticket.organizationId !== organizationId) return { status: "ticket_not_found" as const };
@@ -1119,6 +1199,21 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       smsConsents.push({ ...event });
     },
 
+    seedWebFormConsent(phoneE164, consent = true) {
+      webFormConsents.push({ phoneE164, consent });
+    },
+
+    // sms_consent_status (20270102194060_sms_consent_status.sql).
+    async getSmsConsentStatus(phoneE164) {
+      if (store.failConsentLookup) throw new Error("connection to the database lost");
+      if (optedOutNow(phoneE164)) return "opted_out";
+      return [...smsConsents, ...webFormConsents].some(
+        (row) => row.phoneE164 === phoneE164 && row.consent,
+      )
+        ? "opted_in"
+        : "no_consent";
+    },
+
     async claimWelcomeText(phoneE164, at) {
       if (welcomeTexts.has(phoneE164)) return false;
       welcomeTexts.set(phoneE164, at);
@@ -1127,6 +1222,104 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
 
     async releaseWelcomeText(phoneE164) {
       welcomeTexts.delete(phoneE164);
+    },
+
+    async claimInboundEmailAlert(emailId) {
+      if (inboundEmailAlerts.has(emailId)) return false;
+      inboundEmailAlerts.add(emailId);
+      return true;
+    },
+
+    async releaseInboundEmailAlert(emailId) {
+      inboundEmailAlerts.delete(emailId);
+    },
+
+    async recordDelivery({ at, ...input }) {
+      // Mirrors desk_record_ticket_delivery.
+      if (store.failDeliveryRecord) throw new Error("connection to the database lost");
+      if (input.messageId && deliveries.some((row) => row.messageId === input.messageId)) return;
+      const row: FakeDelivery = {
+        ...input,
+        emailedAudiences: [...input.emailedAudiences],
+        id: `delivery-${deliveries.length + 1}`,
+        attempt: 1,
+        createdAt: at,
+        updatedAt: at,
+      };
+      if (row.kind === "done") {
+        const earlier = deliveries.filter((entry) => entry.ticketId === row.ticketId && entry.kind === "done");
+        if (earlier.some((entry) => Date.parse(entry.doneAt!) === Date.parse(row.doneAt!))) return;
+        if (earlier.some((entry) => Date.parse(entry.doneAt!) > Date.parse(row.doneAt!))) {
+          if (row.status === "failed") row.status = "cancelled";
+        } else {
+          for (const entry of earlier) {
+            if (entry.status === "failed" && Date.parse(entry.doneAt!) < Date.parse(row.doneAt!)) {
+              Object.assign(entry, { status: "cancelled", updatedAt: at });
+            }
+          }
+        }
+      }
+      deliveries.push(row);
+    },
+
+    async claimDelivery(input) {
+      // Mirrors desk_claim_ticket_delivery. No awaits: nothing interleaves.
+      const row = deliveries.find(
+        (entry) =>
+          entry.ticketId === input.ticketId &&
+          ("messageId" in input
+            ? entry.kind === "reply" && entry.messageId === input.messageId
+            : entry.kind === "done" && entry.id === input.deliveryId),
+      );
+      if (!row) return { status: "not_found" };
+      if (row.status === "sending" && (row.kind === "done" || Date.parse(input.at) - Date.parse(row.updatedAt) < 600_000)) {
+        return { status: "in_flight" };
+      }
+      let body: string | null = null;
+      if ("messageId" in input) {
+        if (!["failed", "uncertain", "sending"].includes(row.status)) return { status: "not_retryable" };
+        const message = messages.find((entry) => entry.id === row.messageId);
+        if (!message || message.visibility !== "public" || message.isSystem) return { status: "not_retryable" };
+        body = message.body;
+      } else {
+        if (row.status !== "failed" || row.attempt >= input.maxAttempts) return { status: "not_retryable" };
+        const ticket = tickets.get(row.ticketId);
+        if (ticket?.status !== "done" || ticket.doneAt !== row.doneAt) {
+          Object.assign(row, { status: "cancelled", updatedAt: input.at });
+          return { status: "not_retryable" };
+        }
+      }
+      Object.assign(row, { status: "sending", attempt: row.attempt + 1, updatedAt: input.at });
+      return {
+        status: "claimed",
+        deliveryId: row.id,
+        attempt: row.attempt,
+        emailedAudiences: [...row.emailedAudiences],
+        body,
+        doneAt: row.doneAt,
+      };
+    },
+
+    async finishDelivery({ deliveryId, attempt, at, ...outcome }) {
+      if (store.failDeliveryRecord) throw new Error("connection to the database lost");
+      const row = deliveries.find((entry) => entry.id === deliveryId);
+      if (!row || row.attempt !== attempt || row.status !== "sending") return false;
+      Object.assign(row, outcome, { emailedAudiences: [...outcome.emailedAudiences], updatedAt: at });
+      return true;
+    },
+
+    async listFailedDoneNotices({ createdAfter, updatedBefore, maxAttempts, limit }) {
+      return deliveries
+        .filter(
+          (row) =>
+            row.kind === "done" &&
+            row.status === "failed" &&
+            Date.parse(row.createdAt) >= Date.parse(createdAfter) &&
+            Date.parse(row.updatedAt) <= Date.parse(updatedBefore) &&
+            row.attempt < maxAttempts,
+        )
+        .slice(0, limit)
+        .map((row) => ({ deliveryId: row.id, ticketId: row.ticketId }));
     },
 
     async getOrganizationNotionClient(organizationId) {
@@ -1357,6 +1550,8 @@ export interface RecordingMailer extends Mailer {
   readonly sent: DeskEmail[];
   /** Make every send fail, as Resend erroring would. */
   failing: boolean;
+  /** Audiences whose email Resend refuses (a 429: nothing was sent). */
+  refusing: EmailAudience[];
   /** Emails of one kind. */
   sentOf(kind: DeskEmail["kind"]): DeskEmail[];
 }
@@ -1366,10 +1561,12 @@ export function createRecordingMailer(): RecordingMailer {
   const fake: RecordingMailer = {
     sent,
     failing: false,
+    refusing: [],
     async send(email) {
       // Mirrors the Resend adapter: an email with nobody to send to is dropped.
       if (email.to.length === 0) return;
       if (fake.failing) throw new Error("Resend is down");
+      if (fake.refusing.includes(email.audience)) throw new SafeOperationError("ticket_email", undefined, 429);
       sent.push(email);
     },
     sentOf(kind) {
@@ -1599,5 +1796,23 @@ export function createTestDesk(config: Partial<DeskConfig> = {}) {
       ...config,
     },
   };
-  return { ...ports, desk: createTicketDesk(ports) };
+  const desk = createTicketDesk(ports);
+  // An Inbox action that names no `seen` acts from an up-to-date page.
+  // Pass `seen` (null included) to test what the desk does with it.
+  function upToDate<T extends { organizationId: string; seen?: SeenTexts | null }>(input: T): T {
+    if ("seen" in input) return input;
+    const inbound = ports.store.conversationFor(input.organizationId).filter((entry) => entry.direction === "in");
+    const newest = inbound.at(-1);
+    return { ...input, seen: newest ? { throughId: newest.id, textCount: inbound.length } : null };
+  }
+  return {
+    ...ports,
+    desk: {
+      ...desk,
+      replyInConversation: (input) => desk.replyInConversation(upToDate(input)),
+      dismissPendingTexts: (input) => desk.dismissPendingTexts(upToDate(input)),
+      convertPendingTexts: (input) => desk.convertPendingTexts(upToDate(input)),
+      attachPendingTexts: (input) => desk.attachPendingTexts(upToDate(input)),
+    } satisfies typeof desk,
+  };
 }

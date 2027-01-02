@@ -111,6 +111,7 @@ describe("Inbox routes", () => {
           body: "On it",
           author: { id: "admin-1", email: "kyle@example.test" },
           expectedTo: null,
+          seen: null,
         },
       },
     ]);
@@ -184,6 +185,7 @@ describe("Inbox routes", () => {
           organizationId: ORG,
           pendingGroupId: ID,
           title: "Form broken",
+          seen: null,
           actor: { id: "admin-1", email: "kyle@example.test" },
         },
       },
@@ -205,7 +207,7 @@ describe("Inbox routes", () => {
     expect(await ok.json()).toEqual({ ticketId: ID, reopened: true });
     expect(desk.calls.at(-1)).toEqual({
       entry: "attach",
-      input: { organizationId: ORG, pendingGroupId: ID, ticketId: ID },
+      input: { organizationId: ORG, pendingGroupId: ID, ticketId: ID, seen: null },
     });
 
     desk.attachResult = { status: "ticket_not_found" };

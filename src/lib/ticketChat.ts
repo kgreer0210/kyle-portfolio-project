@@ -7,14 +7,15 @@
  *   one collapsed card where the Ticket opened, and each text reply with
  *   its delivery status (from `text_conversation_messages`, joined by
  *   `ticket_message_id`; a Try again resend has no Ticket message and shows
- *   as its own text).
+ *   as its own text), and each reply that didn't reach the client (from
+ *   `ticket_deliveries`).
  * - `client` (the portal, #191): public messages only. Notes, triage,
  *   internal attachments, delivery status and conversation texts are never
  *   put in the timeline, whatever the caller passes.
  */
-import type { ChatAttachment, ChatChannel, ChatTimelineItem } from "@/components/crm/chat/types";
+import type { ChatAttachment, ChatChannel, ChatDelivery, ChatTimelineItem } from "@/components/crm/chat/types";
 import { chatItemTime, textChatDelivery, textDestinationLabel } from "@/lib/chatTimeline";
-import type { ConversationDeliveryStatus } from "@/lib/ticketDesk/ports";
+import type { ClientEmailRecipients, ConversationDeliveryStatus, DeliveryFailure, DeliveryStatus } from "@/lib/ticketDesk/ports";
 import type { TicketChannel, TicketMessageVisibility } from "@/types/crm";
 
 export type TicketChatAudience = "admin" | "client";
@@ -55,6 +56,16 @@ export interface TicketChatTextRow {
   retried: boolean;
 }
 
+/** Admin only: what became of delivering one of Kyle's replies (`ticket_deliveries`). */
+export interface TicketChatDeliveryRow {
+  messageId: string;
+  status: DeliveryStatus;
+  failure: DeliveryFailure | null;
+  /** Some of the client's contacts got it. */
+  partlyEmailed: boolean;
+  updatedAt: string;
+}
+
 export interface TicketChatSource {
   ticket: {
     id: string;
@@ -71,6 +82,8 @@ export interface TicketChatSource {
   attachments: TicketChatAttachmentRow[];
   /** Admin only; ignored for the client. */
   texts?: TicketChatTextRow[];
+  /** Admin only; ignored for the client. */
+  deliveries?: TicketChatDeliveryRow[];
 }
 
 const priorityPattern = /^Priority:\s*([^—\-(]+?)\s*(?:—|-|\(|$)/m;
@@ -98,6 +111,38 @@ function attachmentsFor(rows: TicketChatAttachmentRow[], messageId: string | nul
     .map(({ id, fileName, sizeLabel, href }) => ({ id, fileName, sizeLabel, href }));
 }
 
+const deliveryFailureLabels: Record<DeliveryFailure, string> = {
+  email: "The email couldn't be sent",
+  recipients_lookup: "Couldn't look up the client's email",
+  text: "The text couldn't be sent and there's no email on file",
+};
+/** The same lease `desk_claim_ticket_delivery` gives a retry. */
+const DELIVERY_RETRY_LEASE_MS = 10 * 60 * 1000;
+
+/** What to show for a reply that didn't (fully) reach the client; null when nothing is wrong. */
+function replyChatDelivery(row: TicketChatDeliveryRow, now: Date): ChatDelivery | null {
+  const retry = { retryable: true, retryReply: true };
+  switch (row.status) {
+    case "failed":
+      return {
+        state: "not_delivered",
+        detail: row.partlyEmailed
+          ? "Some contacts didn't get the email"
+          : row.failure
+            ? deliveryFailureLabels[row.failure]
+            : null,
+        ...retry,
+      };
+    case "sending":
+      if (now.getTime() - Date.parse(row.updatedAt) < DELIVERY_RETRY_LEASE_MS) return { state: "sending" };
+      return { state: "unknown", detail: "It may not have reached the client", ...retry };
+    case "uncertain":
+      return { state: "unknown", detail: "It may not have reached the client", ...retry };
+    default:
+      return null;
+  }
+}
+
 /**
  * The Ticket's messages as a chat timeline for `audience`: the opening
  * message first, then (admin) the triage card, then everything else oldest
@@ -113,6 +158,9 @@ export function ticketChatTimeline(
   const attachments = admin ? source.attachments : source.attachments.filter((row) => row.visibility === "public");
   const texts = admin ? (source.texts ?? []) : [];
   const textByMessage = new Map(texts.flatMap((text) => (text.ticketMessageId ? [[text.ticketMessageId, text]] : [])));
+
+  const deliveries = admin && ticket.channel !== "logged" ? (source.deliveries ?? []) : [];
+  const deliveryByMessage = new Map(deliveries.map((row) => [row.messageId, row]));
 
   const openedTime = chatItemTime(`${ticket.id}:opened`, ticket.createdAt, options.now);
   const opener: ChatTimelineItem = {
@@ -169,6 +217,8 @@ export function ticketChatTimeline(
 
     const text = textByMessage.get(message.id);
     const delivery = text ? textChatDelivery(text, options.now) : null;
+    const recorded = deliveryByMessage.get(message.id);
+    const undelivered = recorded ? replyChatDelivery(recorded, options.now) : null;
     let channel: ChatChannel;
     if (text) channel = text.deliveryStatus === "email_fallback" ? "email" : "text";
     else channel = message.channel === "portal" ? ticket.channel : message.channel;
@@ -179,7 +229,7 @@ export function ticketChatTimeline(
       body: message.body,
       authorLabel: message.authorLabel,
       attachments: files,
-      delivery: delivery && text && delivery.retryable ? { ...delivery, retryId: text.id } : delivery,
+      delivery: undelivered ?? (delivery && text && delivery.retryable ? { ...delivery, retryId: text.id } : delivery),
     });
   }
 
@@ -206,18 +256,54 @@ export const LOGGED_TICKET_NOTICE =
 
 /**
  * Where Kyle's public reply on a Ticket goes, for the reply box's switch
- * and send button. A Text ticket texts the number that last texted about
- * it while it is still saved to the client with texting on (the desk
- * re-checks, and emails instead if it can't text); otherwise the client
- * is emailed. A Logged ticket's reply is saved, never sent.
+ * and send button. Any Ticket but a Logged one texts the number that last
+ * texted about it while it is still saved to the client with texting on
+ * (the desk re-checks, and emails instead if it can't text); otherwise the
+ * client is emailed. A Logged ticket's reply is saved, never sent; when it
+ * holds client texts, `inboxHref` says where to answer them.
  */
 export function ticketReplyDestination(input: {
   channel: TicketChannel;
   textNumber: string | null;
-}): { label: string; sendLabel: string; notice: string | null } {
-  if (input.channel === "logged") return { label: "Reply", sendLabel: "Save reply", notice: LOGGED_TICKET_NOTICE };
-  if (input.channel === "text" && input.textNumber) {
+  /** Logged tickets only: the Inbox conversation holding this Ticket's client texts. */
+  inboxHref?: string | null;
+}): { label: string; sendLabel: string; notice: string | null; inboxHref?: string } {
+  if (input.channel === "logged") {
+    return {
+      label: "Reply",
+      sendLabel: "Save reply",
+      notice: LOGGED_TICKET_NOTICE,
+      ...(input.inboxHref ? { inboxHref: input.inboxHref } : {}),
+    };
+  }
+  if (input.textNumber) {
     return { label: "Text client", sendLabel: textDestinationLabel(input.textNumber), notice: null };
   }
   return { label: "Reply to client", sendLabel: "Email client", notice: null };
+}
+
+/**
+ * What to tell Kyle when he attaches files to a public reply that its
+ * recipient can't open from the message they get. `texted`: the reply goes
+ * by text, which carries no files and doesn't mention them. An email names
+ * them, but only portal members can open them. `recipients` is null when
+ * the lookup failed. Null when there is nothing to warn about.
+ */
+export function replyAttachmentWarning(input: {
+  texted: boolean;
+  recipients: ClientEmailRecipients | null;
+}): string | null {
+  const portal = (input.recipients?.portalMembers.length ?? 0) > 0;
+  const direct = (input.recipients?.directContacts.length ?? 0) > 0;
+  if (input.texted) {
+    const lead = "Texts don't include or mention attachments.";
+    if (!input.recipients) return `${lead} Only someone with portal access can open them, in the portal.`;
+    if (!portal) return `${lead} This client has no portal access, so they can't open these files.`;
+    return `${lead} The client can open them only in the portal.`;
+  }
+  if (!direct) return null;
+  const lead = "The email only names attachments.";
+  return portal
+    ? `${lead} Some of this client's contacts have no portal access, so they can't open these files.`
+    : `${lead} This client has no portal access, so they can't open these files.`;
 }

@@ -7,6 +7,7 @@ import ContactPhoneFields, {
   type ContactPhoneFieldError,
   type ContactPhoneRow,
 } from "@/components/crm/ContactPhoneFields";
+import { SMS_OPT_IN_HOW } from "@/lib/smsConsentStatus";
 
 const inputClass =
   "w-full rounded-2xl border border-penn-blue bg-rich-black px-4 py-3";
@@ -155,6 +156,11 @@ export default function CreateClientForm() {
         <p className="text-sm text-text-secondary">
           Texts from these numbers match this client. A number can belong to
           only one client.
+        </p>
+        <p className="text-sm text-text-secondary">
+          A number gets the welcome text only if it has recorded SMS consent.
+          The client can {SMS_OPT_IN_HOW}. If they opt in later, send it from
+          the client record.
         </p>
         <ContactPhoneFields
           rows={phoneRows}

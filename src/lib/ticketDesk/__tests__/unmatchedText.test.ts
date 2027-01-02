@@ -11,6 +11,8 @@ function setup() {
   world.store.addOrganization({ ...acme, memberEmails: ["jane@acme.com"] });
   world.store.addOrganization({ id: "org-2", name: "Globex", memberEmails: [] });
   world.store.addContactPhone({ organizationId: "org-2", contactName: "Hank", phoneE164: janePhone });
+  // The welcome text needs recorded SMS consent (welcomeTextConsent.test.ts).
+  world.store.seedWebFormConsent(strangerPhone);
   return world;
 }
 

@@ -51,7 +51,7 @@ function renderChat(overrides: Partial<React.ComponentProps<typeof InboxConversa
       organizationId={ORG}
       organizationName="Acme"
       items={items}
-      group={{ id: GROUP, textCount: 1, pending: true, defaultTitle: "thanks!" }}
+      group={{ id: GROUP, textCount: 1, pendingCount: 1, pending: true, defaultTitle: "thanks!" }}
       tickets={tickets}
       sendLabel="Text (478) …-0101"
       replyNumber="+14785550101"
@@ -252,7 +252,7 @@ describe("InboxConversationChat", () => {
 
   it("converts the pending texts with an editable title, then links to the new Ticket", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ ticketId: TICKET, ticketNumber: 13 }), { status: 201 }));
-    renderChat({ group: { id: GROUP, textCount: 2, pending: true, defaultTitle: "the form is broken" } });
+    renderChat({ group: { id: GROUP, textCount: 2, pendingCount: 2, pending: true, defaultTitle: "the form is broken" } });
 
     expect(screen.getByText("2 pending texts")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Convert to Ticket" }));
@@ -317,7 +317,7 @@ describe("InboxConversationChat", () => {
   });
 
   it("still offers Convert and Add for answered or archived texts, without No reply needed", () => {
-    renderChat({ group: { id: GROUP, textCount: 2, pending: false, defaultTitle: "thanks!" } });
+    renderChat({ group: { id: GROUP, textCount: 2, pendingCount: 0, pending: false, defaultTitle: "thanks!" } });
 
     expect(screen.getByText("2 texts in no Ticket")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Convert to Ticket" })).toBeInTheDocument();
@@ -331,7 +331,7 @@ describe("InboxConversationChat", () => {
     fetchMock.mockReturnValue(new Promise<Response>((resolve) => (answer = resolve)));
     renderChat({
       group: null,
-      earlierGroups: [{ id: EARLIER, textCount: 2, pending: false, defaultTitle: "old question about hosting" }],
+      earlierGroups: [{ id: EARLIER, textCount: 2, pendingCount: 0, pending: false, defaultTitle: "old question about hosting" }],
     });
 
     expect(screen.getByText("Earlier texts in no Ticket (1)")).toBeInTheDocument();
@@ -353,7 +353,7 @@ describe("InboxConversationChat", () => {
     const EARLIER = "1e2d3c4b-5a69-4788-9a0b-c1d2e3f40516";
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ ticketId: TICKET, reopened: false }), { status: 200 }));
     renderChat({
-      earlierGroups: [{ id: EARLIER, textCount: 1, pending: false, defaultTitle: "old question about hosting" }],
+      earlierGroups: [{ id: EARLIER, textCount: 1, pendingCount: 0, pending: false, defaultTitle: "old question about hosting" }],
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Add to Ticket: old question about hosting" }));

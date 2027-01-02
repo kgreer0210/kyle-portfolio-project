@@ -21,7 +21,8 @@ const FOLLOW_UP_MARGIN_SECONDS = 120;
  * The Notion sync runs first: a slow follow-up sweep (triage, Twilio and
  * Notion calls) must never use up the time limit before a Ticket Kyle
  * finished in Notion is closed. The sweep then gets what is left, minus a
- * margin, and stops starting new follow-ups when it runs out.
+ * margin, and stops starting new follow-ups when it runs out. Before the
+ * follow-ups, under the same deadline, it retries failed Done notices.
  */
 export async function GET(request: NextRequest) {
   if (!isAuthorizedCron(request.headers.get("authorization"), process.env.CRON_SECRET)) {
@@ -31,9 +32,9 @@ export async function GET(request: NextRequest) {
   const startedAt = Date.now();
   const desk = createProductionTicketDesk();
   const result = await desk.syncNotionTasks();
-  const followUps = await desk.resumeUnfinishedFollowUps({
-    deadline: startedAt + (maxDuration - FOLLOW_UP_MARGIN_SECONDS) * 1000,
-  });
+  const deadline = startedAt + (maxDuration - FOLLOW_UP_MARGIN_SECONDS) * 1000;
+  const doneNotices = await desk.retryFailedDoneNotices({ deadline });
+  const followUps = await desk.resumeUnfinishedFollowUps({ deadline });
   const stagedDeliveryStatuses = await desk.sweepStagedTextDeliveries();
-  return NextResponse.json({ ok: true, ...result, followUps, stagedDeliveryStatuses });
+  return NextResponse.json({ ok: true, ...result, doneNotices, followUps, stagedDeliveryStatuses });
 }

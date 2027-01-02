@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Applies every migration in supabase/migrations/ in order to a throwaway
 # Supabase Postgres container, then runs the database tests:
-# sms_consents.test.sql, ticket_desk.test.sql and bank_documents.test.sql. Needs
+# sms_consents.test.sql, ticket_desk.test.sql, bank_documents.test.sql,
+# inbound_email_alerts.test.sql, ticket_deliveries.test.sql and
+# text_intake_skips_logged.test.sql, sms_consent_status.test.sql, then
+# inbox_seen_texts.test.sql and done_notice_record_once.test.sql. Needs
 # Docker; never touches a real project. Usage: supabase/tests/run-ticket-desk-tests.sh
 # (If your docker group membership isn't active in this shell, use
 #  sg docker -c 'supabase/tests/run-ticket-desk-tests.sh'.)
@@ -76,4 +79,16 @@ psql_run -v race_dsn="host=$CONTAINER_IP dbname=postgres user=postgres password=
 echo "test bank_documents.test.sql"
 psql_run -v race_dsn="host=$CONTAINER_IP dbname=postgres user=postgres password=test" \
   < "$ROOT/supabase/tests/bank_documents.test.sql"
+echo "test inbound_email_alerts.test.sql"
+psql_run < "$ROOT/supabase/tests/inbound_email_alerts.test.sql"
+echo "test ticket_deliveries.test.sql"
+psql_run < "$ROOT/supabase/tests/ticket_deliveries.test.sql"
+echo "test text_intake_skips_logged.test.sql"
+psql_run < "$ROOT/supabase/tests/text_intake_skips_logged.test.sql"
+echo "test sms_consent_status.test.sql"
+psql_run < "$ROOT/supabase/tests/sms_consent_status.test.sql"
+echo "test inbox_seen_texts.test.sql"
+psql_run < "$ROOT/supabase/tests/inbox_seen_texts.test.sql"
+echo "test done_notice_record_once.test.sql"
+psql_run < "$ROOT/supabase/tests/done_notice_record_once.test.sql"
 echo "All database tests passed."

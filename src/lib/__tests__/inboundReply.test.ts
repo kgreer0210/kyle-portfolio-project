@@ -29,6 +29,7 @@ function deps(overrides: Partial<InboundDeps> = {}): InboundDeps {
     postReply: vi.fn(
       async (): Promise<ReplyResult> => ({ status: "posted", messageId: "m-1", attachmentsFailed: false }),
     ),
+    alertKyle: vi.fn(async () => true),
     ...overrides,
   };
 }
@@ -76,16 +77,17 @@ describe("handleInboundEmail", () => {
       reason: "sender_not_member",
     });
     expect(outsider.postReply).not.toHaveBeenCalled();
-    expect(outsider.getEmailContent).not.toHaveBeenCalled();
+    expect(unknown.postReply).not.toHaveBeenCalled();
   });
 
-  it("lets admins reply without org membership", async () => {
+  it("refuses admins before checking org membership", async () => {
     const d = deps({
       findProfileByEmail: vi.fn(async () => ({ id: "admin-1", email: "kyle@kygr.com", role: "admin" as const })),
-      isOrganizationMember: vi.fn(async () => false),
+      isOrganizationMember: vi.fn(async () => true),
     });
-    expect((await handleInboundEmail(event, config, d)).status).toBe("posted");
+    expect(await handleInboundEmail(event, config, d)).toEqual({ status: "ignored", reason: "admin_sender" });
     expect(d.isOrganizationMember).not.toHaveBeenCalled();
+    expect(d.postReply).not.toHaveBeenCalled();
   });
 
   it("ignores replies with no new text, falling back to HTML when text is empty", async () => {
@@ -100,7 +102,7 @@ describe("handleInboundEmail", () => {
     expect(htmlOnly.postReply).toHaveBeenCalledWith(expect.objectContaining({ body: "From HTML" }));
   });
 
-  it("keeps real attachments within limits and skips inline images", async () => {
+  it("keeps real attachments within limits and skips small inline images", async () => {
     const attachment = (name: string, overrides = {}) => ({
       filename: name,
       content_type: "image/png",
@@ -117,7 +119,7 @@ describe("handleInboundEmail", () => {
       ]),
     });
     const outcome = await handleInboundEmail(event, config, d);
-    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 5 });
+    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 5, attachmentsSkipped: 2 });
     expect(d.downloadAttachment).toHaveBeenCalledTimes(5);
   });
 
@@ -194,8 +196,8 @@ describe("handleInboundEmail", () => {
         throw new Error("GET https://files/shot.png?token=secret for jane@acme.com failed");
       }),
     });
-    const outcome = await handleInboundEmail(event, config, d);
-    expect(outcome).toEqual({ status: "posted", ticketId, attachments: 0 });
+    await expect(handleInboundEmail(event, config, d)).rejects.toThrow("downloadInboundAttachment failed");
+    expect(d.postReply).not.toHaveBeenCalled();
     const logged = JSON.stringify(error.mock.calls);
     expect(logged).not.toContain("secret");
     expect(logged).not.toContain("jane@acme.com");

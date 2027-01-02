@@ -12,7 +12,10 @@ import {
 } from "@/data/contact";
 import type {
   ClientTextAuthorization,
+  DeliveryClaim,
+  DeliveryOutcome,
   DeskEmail,
+  EmailAudience,
   DeskPorts,
   DeskTicket,
   OutboundSms,
@@ -29,13 +32,15 @@ import type {
   TriageEmailSummary,
   UnmatchedText,
   UnmatchedTextOutcome,
+  SeenTexts,
 } from "@/lib/ticketDesk/ports";
 import {
   adminConversationUrl,
   adminInboxUrl,
   adminTicketUrl,
   adminUnmatchedTextsUrl,
-  carrierKeyword,
+  consentKeyword,
+  inboundKeyword,
   type CarrierKeyword,
   formatClientTextAlert,
   formatRelayAlert,
@@ -176,13 +181,19 @@ const MAX_NOTION_RESET_ROUNDS = 3;
  * lease as follow-up and reset claims.
  */
 const NOTION_CREATE_LEASE_MS = 10 * 60 * 1000;
+/** The first try plus three automatic retries of a Done notice. */
+const MAX_DONE_NOTICE_ATTEMPTS = 4;
+const DONE_NOTICE_RETRY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/** Keeps the sweep from retrying a notice the same cron run just failed to send. */
+const DONE_NOTICE_RETRY_DELAY_MS = 60 * 60 * 1000;
+const MAX_DONE_NOTICES_PER_SWEEP = 20;
 /** How long a status no text got yet is kept: a SID is saved within seconds, or never. */
 const STAGED_TEXT_DELIVERY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /*
  * Every text a client can get from the Business number. Each names the
  * brand, because carriers check the campaign's sample messages against
- * what is sent. Kyle's own replies on a Text Ticket are sent as he wrote
+ * what is sent. Kyle's own texted replies on a Ticket are sent as he wrote
  * them. A client's text gets no automated reply.
  */
 
@@ -231,7 +242,10 @@ export type SendTextResult =
   /** `failed`: the gateway errored (worth retrying), not merely disabled. */
   | { status: "not_sent"; failed?: true };
 
-export type WelcomeTextResult = SendTextResult | { status: "already_sent" };
+/** `no_consent`: the number has no recorded SMS consent, so no welcome text. */
+export type ResendWelcomeTextResult = SendTextResult | { status: "no_consent" };
+
+export type WelcomeTextResult = ResendWelcomeTextResult | { status: "already_sent" };
 
 export interface ClientTextInput {
   /** Sender number in E.164, as the SMS provider reports it. */
@@ -243,12 +257,14 @@ export interface ClientTextInput {
   providerMessageId: string;
   /** Images and other media attached (MMS); noted but not stored. */
   mediaCount: number;
+  /** What the provider did with this text as a keyword (Twilio `OptOutType`). */
+  optOutType?: CarrierKeyword | null;
 }
 
 export type ClientTextResult =
-  /** No Open or Waiting-on-client Ticket: a Pending text in the client's conversation. */
+  /** No Open or Waiting-on-client Ticket but Logged ones: a Pending text in the client's conversation. */
   | { status: "pending"; organizationId: string; conversationMessageId: string }
-  /** It joined the client's Open or Waiting-on-client Ticket. */
+  /** It joined the client's Open or Waiting-on-client Ticket (never a Logged one). */
   | { status: "joined"; ticket: DeskTicket; messageId: string }
   | { status: "duplicate" }
   /** A number not saved to any client: an Unmatched text, not a Ticket. */
@@ -262,6 +278,8 @@ export interface KylePhoneTextInput {
   body: string;
   /** Provider message ID (Twilio MessageSid), so a retry answers nothing twice. */
   providerMessageId: string;
+  /** What the provider did with this text as a keyword (Twilio `OptOutType`). */
+  optOutType?: CarrierKeyword | null;
 }
 
 export type KylePhoneTextResult =
@@ -344,6 +362,8 @@ export interface ConversationReplyInput {
    * Kyle didn't see. Omitted or null skips the check.
    */
   expectedTo?: string | null;
+  /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+  seen?: SeenTexts | null;
 }
 
 /** Why a quick reply wasn't sent. There is no email fallback. */
@@ -371,6 +391,8 @@ export type ConversationReplyResult =
   | { status: "conflict" }
   /** Another number texted after the page showed the reply's number. Nothing was sent. */
   | { status: "number_changed"; to: string }
+  /** The page's view of the conversation is missing or out of date. Nothing was sent. */
+  | { status: "stale_view" }
   | { status: "not_sent"; reason: ConversationReplyNotSentReason };
 
 /** What Kyle reads when a quick reply couldn't go out (first person: Kyle). */
@@ -389,7 +411,7 @@ export const conversationReplyNotSentReasons: Record<ConversationReplyNotSentRea
  * (first person: Kyle). Nothing new was sent in any of these.
  */
 export const conversationReplyHeldMessages: Record<
-  "in_flight" | "unknown" | "conflict" | "number_changed",
+  "in_flight" | "unknown" | "conflict" | "number_changed" | "stale_view",
   string
 > = {
   in_flight: "Still sending this text. Refresh in a moment to see how it went.",
@@ -397,7 +419,12 @@ export const conversationReplyHeldMessages: Record<
     "Status unknown: I can't tell whether this text went out. Refresh to check the conversation before sending it again.",
   conflict: "Not sent: this draft was already used for a different text. Refresh the page and send it again.",
   number_changed: "Not sent: a new text arrived from another number. Refresh, check the number and send again.",
+  stale_view: "Not sent: this conversation is out of date. Check the latest texts (reload the page if needed) and send again.",
 };
+
+/** What Kyle reads when No reply needed, Convert or Add to Ticket was refused as `stale_view`. */
+export const staleTextsMessage =
+  "Nothing changed: this conversation is out of date. Check the latest texts (reload the page if needed) and try again.";
 
 export interface TextRetryInput {
   organizationId: string;
@@ -412,6 +439,31 @@ export type TextRetryResult =
   | { status: "not_found" }
   /** It hasn't failed, so there is nothing to try again. */
   | { status: "not_retryable" };
+
+export interface ReplyDeliveryRetryInput {
+  ticketId: string;
+  /** Kyle's reply whose delivery failed. */
+  messageId: string;
+  author: DeskAuthor;
+}
+
+export type ReplyDeliveryRetryResult =
+  | { status: "sent" }
+  /** It failed again; it can be tried once more. */
+  | { status: "failed" }
+  /** There is nobody left to send it to. */
+  | { status: "no_recipients" }
+  /** Another retry is sending it right now. */
+  | { status: "in_flight" }
+  /** No recorded delivery for that message on this Ticket. */
+  | { status: "not_found" }
+  | { status: "not_retryable" };
+
+/**
+ * `unavailable`: this client can't be texted (no number, opted out, texting
+ * off, gateway disabled). `failed`: a check or the send definitely failed.
+ */
+type ClientTextOutcome = "sent" | "unavailable" | "failed" | "uncertain";
 
 /** A Twilio status callback, as the route parsed it (unvalidated). */
 export interface TextDeliveryInput {
@@ -437,7 +489,8 @@ export type DismissPendingTextsResult =
   | { status: "archived" }
   /** Nothing left pending in the group: already archived, answered or converted. */
   | { status: "already_handled" }
-  | { status: "not_found" };
+  | { status: "not_found" }
+  | { status: "stale_view" };
 
 export interface ConvertPendingTextsInput {
   organizationId: string;
@@ -446,6 +499,8 @@ export interface ConvertPendingTextsInput {
   title: string | null;
   /** Kyle, who converted it (not the Ticket's author: a Text Ticket has none). */
   actor: DeskAuthor;
+  /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+  seen?: SeenTexts | null;
 }
 
 export type ConvertPendingTextsResult =
@@ -465,13 +520,17 @@ export type ConvertPendingTextsResult =
       ticketId: string;
       followUp?: () => Promise<void>;
     }
-  | { status: "not_found" };
+  | { status: "not_found" }
+  /** The group has texts the page didn't show. Nothing moved. */
+  | { status: "stale_view" };
 
 export interface AttachPendingTextsInput {
   organizationId: string;
   pendingGroupId: string;
   /** The client's Ticket to add the texts to. */
   ticketId: string;
+  /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+  seen?: SeenTexts | null;
 }
 
 export type AttachPendingTextsResult =
@@ -480,7 +539,9 @@ export type AttachPendingTextsResult =
   | { status: "already_in_ticket"; ticketId: string }
   | { status: "not_found" }
   /** No such Ticket, or it is another client's. */
-  | { status: "ticket_not_found" };
+  | { status: "ticket_not_found" }
+  /** The group has texts the page didn't show. Nothing moved. */
+  | { status: "stale_view" };
 
 export type TicketDesk = ReturnType<typeof createTicketDesk>;
 
@@ -563,6 +624,24 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
+   * Why the number may not get the welcome text, or null when it has
+   * recorded SMS consent. Only the welcome text asks this. Never throws,
+   * and logs nothing about the answer.
+   */
+  async function welcomeRefusal(phoneE164: string): Promise<ResendWelcomeTextResult | null> {
+    try {
+      const consent = await store.getSmsConsentStatus(phoneE164);
+      if (consent === "opted_in") return null;
+      if (consent === "opted_out") return { status: "opted_out" };
+      if (await store.isTextingDisabled(phoneE164)) return { status: "texting_off" };
+      return { status: "no_consent" };
+    } catch (error) {
+      logFailure("welcome text check failed")(error);
+      return { status: "not_sent", failed: true };
+    }
+  }
+
+  /**
    * STOP, START and HELP from any number. STOP-type and START-type keywords
    * are recorded as consent events (`sms_consents`); HELP records nothing.
    * The desk sends no reply: Twilio's Messaging Service answers all three
@@ -579,9 +658,22 @@ export function createTicketDesk(ports: DeskPorts) {
       consent:
         keyword === "help"
           ? null
-          : { consent: keyword === "start", keyword: input.body.trim().toUpperCase() },
+          : { consent: keyword === "start", keyword: consentKeyword(input.body, keyword) },
     });
     return recorded ? { status: "carrier_keyword", keyword } : { status: "duplicate" };
+  }
+
+  /**
+   * The carrier keyword an inbound text is handled as, if any (see
+   * `inboundKeyword`). A "yes" Twilio took as an opt-in is one only while
+   * the number is opted out. A retry may read the other state, but every
+   * path claims the same MessageSid, so it is a duplicate either way. A
+   * failed lookup throws so the provider retries.
+   */
+  async function keywordFor(input: ClientTextInput): Promise<CarrierKeyword | null> {
+    const keyword = inboundKeyword(input);
+    if (keyword !== "start_if_opted_out") return keyword;
+    return (await store.isTextOptedOut(input.from)) ? "start" : null;
   }
 
   /**
@@ -589,22 +681,28 @@ export function createTicketDesk(ports: DeskPorts) {
    * reply by email; direct contacts (no portal account) are told to text
    * or email Kyle instead, since inbound email would refuse their reply.
    * `exclude` (a reply's author) never gets a copy, whatever its case.
-   * Failures are logged, never thrown. Returns false only when there was
-   * someone to email and every email failed (a follow-up retries those).
-   * `onSent` runs when at least one email went out.
+   * Audiences in `alreadyEmailed` are skipped and stay in the outcome.
+   * Failures are logged and returned, never thrown: a failed lookup or any
+   * failed audience leaves the outcome failed (uncertain when an email may
+   * have gone out). A reply's email names the files stored with its
+   * message, read here so a retry names the same ones. When they can't be
+   * read, a retryable reply fails; a copy nobody retries goes without them.
    */
   async function emailClients(
     ticket: DeskTicket,
-    email: { kind: "reply"; authorEmail: string; body: string } | { kind: "done" },
+    email:
+      | { kind: "reply"; authorEmail: string; body: string; messageId: string; retryable: boolean }
+      | { kind: "done" },
     exclude?: string,
-    onSent?: () => Promise<void>,
-  ): Promise<boolean> {
+    alreadyEmailed: EmailAudience[] = [],
+  ): Promise<DeliveryOutcome> {
+    const emailedAudiences = [...alreadyEmailed];
     let recipients;
     try {
       recipients = await store.listClientEmails(ticket.organizationId);
     } catch (error) {
       logFailure(`${email.kind} email recipients lookup failed`)(error);
-      return false;
+      return { status: "failed", failure: "recipients_lookup", emailedAudiences };
     }
     const excluded = exclude?.trim().toLowerCase();
     const keep = (list: string[]) =>
@@ -613,24 +711,46 @@ export function createTicketDesk(ports: DeskPorts) {
       ["portal", keep(recipients.portalMembers)],
       ["direct", keep(recipients.directContacts)],
     ];
-    let attempted = 0;
-    let failed = 0;
+    let attachmentNames: string[] = [];
+    if (email.kind === "reply" && audiences.some(([audience, to]) => to.length > 0 && !emailedAudiences.includes(audience))) {
+      try {
+        attachmentNames = await store.listReplyAttachmentNames({
+          ticketId: ticket.id,
+          organizationId: ticket.organizationId,
+          messageId: email.messageId,
+        });
+      } catch (error) {
+        logFailure("reply attachments lookup failed")(error);
+        if (email.retryable) return { status: "failed", failure: "email", emailedAudiences };
+      }
+    }
+    let failed = false;
+    let uncertain = false;
     for (const [audience, to] of audiences) {
-      if (to.length === 0) continue;
-      attempted += 1;
+      if (to.length === 0 || emailedAudiences.includes(audience)) continue;
       try {
         await mailer.send(
           email.kind === "reply"
-            ? { ...email, to, audience, ticket }
+            ? {
+                kind: "reply",
+                authorEmail: email.authorEmail,
+                body: email.body,
+                ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+                to,
+                audience,
+                ticket,
+              }
             : { kind: "done", to, audience, ticket },
         );
+        emailedAudiences.push(audience);
       } catch (error) {
-        failed += 1;
+        failed = true;
+        if (providerOutcomeUncertain(error)) uncertain = true;
         logFailure(`${email.kind} email failed`)(error);
       }
     }
-    if (onSent && failed < attempted) await onSent();
-    return attempted === 0 || failed < attempted;
+    if (failed) return { status: uncertain ? "uncertain" : "failed", failure: "email", emailedAudiences };
+    return { status: emailedAudiences.length > 0 ? "sent" : "no_recipients", failure: null, emailedAudiences };
   }
 
   /**
@@ -725,7 +845,8 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Kyle's reply (or the Done notice) on a Text Ticket goes to the client as
+   * Kyle's reply on a Ticket a client texted into (or a Text Ticket's Done
+   * notice) goes to the client as
    * a text from the Business number, to whoever last texted about it. The
    * send is authorized in one database call (`authorizeClientText`): under
    * the number's lock, the number must still be saved to the Ticket's
@@ -737,7 +858,7 @@ export function createTicketDesk(ports: DeskPorts) {
    * holds a short reservation that Client setup can't remove the number
    * or turn its texting off under. Anything else (a former contact, a
    * number now saved to another client, a failed lookup, re-check or
-   * send) returns false, so the caller emails instead, never skips.
+   * send) returns why not, so the caller emails instead, never skips.
    * Residual: the reservation can't stop a STOP (Twilio blocks sends once
    * it has processed one), and carrier delivery after Twilio accepts the
    * text is asynchronous.
@@ -748,7 +869,7 @@ export function createTicketDesk(ports: DeskPorts) {
     kind: "reply" | "done",
     /** A reply's Ticket message: a sent reply is saved in the client's conversation. */
     reply?: { messageId: string; authorId: string },
-  ): Promise<boolean> {
+  ): Promise<ClientTextOutcome> {
     let authorization: ClientTextAuthorization;
     try {
       authorization = await store.authorizeClientText({
@@ -759,13 +880,13 @@ export function createTicketDesk(ports: DeskPorts) {
       });
     } catch (error) {
       logFailure(`text authorization failed for ticket #${ticket.number}; emailing`)(error);
-      return false;
+      return "failed";
     }
     if (authorization.status !== "authorized") {
       console.info(
         `[ticket-desk] text on ticket #${ticket.number} not authorized (${authorization.status}); emailing`,
       );
-      return false;
+      return "unavailable";
     }
     let confirmation: ClientTextConfirmation;
     try {
@@ -775,15 +896,16 @@ export function createTicketDesk(ports: DeskPorts) {
       });
     } catch (error) {
       logFailure(`text re-check failed for ticket #${ticket.number}; emailing`)(error);
-      return false;
+      return "failed";
     }
     if (confirmation.status !== "confirmed") {
       console.info(
         `[ticket-desk] text on ticket #${ticket.number} stopped at the re-check (${confirmation.status}); emailing`,
       );
-      return false;
+      return "unavailable";
     }
     let providerMessageId: string | null = null;
+    let notSent: ClientTextOutcome = "unavailable";
     try {
       // The raw gateway: the re-check above checked the opt-out and
       // texting switch under the number's lock, and re-reading them here,
@@ -794,6 +916,7 @@ export function createTicketDesk(ports: DeskPorts) {
       ));
     } catch (error) {
       logFailure(`text failed on ticket #${ticket.number}; emailing`)(error);
+      notSent = providerOutcomeUncertain(error) ? "uncertain" : "failed";
     }
     if (reply) {
       const record = {
@@ -823,9 +946,9 @@ export function createTicketDesk(ports: DeskPorts) {
     }
     if (!providerMessageId) {
       console.warn(`[ticket-desk] text not sent on ticket #${ticket.number}; emailing`);
-      return false;
+      return notSent;
     }
-    return true;
+    return "sent";
   }
 
   /**
@@ -1183,26 +1306,133 @@ export function createTicketDesk(ports: DeskPorts) {
   }
 
   /**
-   * Deliver Kyle's public reply on the Ticket's Channel: a text for Text
-   * Tickets, otherwise an email to the client contacts (never its author).
-   * Never throws. Returns false only when it didn't reach the client at
-   * all (the text wasn't sent and every email failed).
+   * Whether a delivery goes by text: anything on a Text Ticket, and Kyle's
+   * reply on a Portal or Email Ticket a client has texted into. The Done
+   * notice on those stays an email. `unknown` when the lookup failed.
+   */
+  async function goesByText(ticket: DeskTicket, kind: "reply" | "done"): Promise<boolean | "unknown"> {
+    if (ticket.channel === "text") return true;
+    if (kind !== "reply" || !messagesClient(ticket.channel)) return false;
+    try {
+      return Boolean(await store.findTextNumberForTicket(ticket.id));
+    } catch (error) {
+      logFailure(`text lookup failed for ticket #${ticket.number}; emailing`)(error);
+      return "unknown";
+    }
+  }
+
+  /**
+   * The one path a reply or a Done notice takes to the client, first try
+   * and retries alike: a text where `goesByText` says so, otherwise (or
+   * when the text can't be sent) an email. Every guard is checked here on
+   * each run. A retry after some audience was emailed only emails the
+   * rest. An automatic retry stops when its text may have gone out. Never
+   * throws. `byText`: a text was the intended way.
+   */
+  async function deliverToClient(
+    ticket: DeskTicket,
+    content:
+      | { kind: "reply"; body: string; exclude: string; reply: { messageId: string; authorId: string } }
+      | { kind: "done" },
+    retry: { emailedAudiences: EmailAudience[]; automatic: boolean } = { emailedAudiences: [], automatic: false },
+  ): Promise<{ outcome: DeliveryOutcome; texted: boolean; byText: boolean }> {
+    if (!messagesClient(ticket.channel)) {
+      return {
+        outcome: { status: "cancelled", failure: null, emailedAudiences: retry.emailedAudiences },
+        texted: false,
+        byText: false,
+      };
+    }
+    const route = await goesByText(ticket, content.kind);
+    const byText = route === true;
+    let text: ClientTextOutcome = "unavailable";
+    // A failed lookup counts as a failed text, as a failed authorization does.
+    if (route === "unknown" && retry.emailedAudiences.length === 0) text = "failed";
+    if (byText && retry.emailedAudiences.length === 0) {
+      text =
+        content.kind === "reply"
+          ? await textReplyToClient(ticket, content.body, "reply", content.reply)
+          : await textReplyToClient(ticket, doneText(ticket.number), "done");
+    }
+    if (text === "sent") {
+      return { outcome: { status: "sent", failure: null, emailedAudiences: [] }, texted: true, byText };
+    }
+    if (text === "uncertain" && retry.automatic) {
+      return { outcome: { status: "uncertain", failure: "text", emailedAudiences: [] }, texted: false, byText };
+    }
+
+    const outcome =
+      content.kind === "reply"
+        ? await emailClients(
+            ticket,
+            {
+              kind: "reply",
+              authorEmail: content.exclude,
+              body: content.body,
+              messageId: content.reply.messageId,
+              retryable: true,
+            },
+            content.exclude,
+            retry.emailedAudiences,
+          )
+        : await emailClients({ ...ticket, status: "done" }, { kind: "done" }, undefined, retry.emailedAudiences);
+    if (outcome.status === "sent" || (text !== "failed" && text !== "uncertain")) {
+      return { outcome, texted: false, byText };
+    }
+    return {
+      outcome: {
+        ...outcome,
+        status: text === "uncertain" || outcome.status === "uncertain" ? "uncertain" : "failed",
+        failure: outcome.failure ?? "text",
+      },
+      texted: false,
+      byText,
+    };
+  }
+
+  /** Save a delivery outcome, trying once more if the write fails. Never throws. */
+  async function saveDelivery(write: () => Promise<unknown>) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        await write();
+        return;
+      } catch (error) {
+        logFailure(`delivery outcome record failed, attempt ${attempt}`)(error);
+      }
+    }
+  }
+
+  function finishDelivery(claim: Extract<DeliveryClaim, { status: "claimed" }>, outcome: DeliveryOutcome) {
+    return saveDelivery(() =>
+      store.finishDelivery({ ...outcome, deliveryId: claim.deliveryId, attempt: claim.attempt, at: nowIso() }),
+    );
+  }
+
+  /**
+   * Deliver Kyle's public reply: a text on a Text Ticket or one a client
+   * texted into, otherwise an email to the client contacts (never its author).
+   * `recordKyleReply` and `retryReplyDelivery` both deliver through here,
+   * so anything delivery needs must come from the saved reply. Never
+   * throws. Null for a Logged ticket, which is silent.
    */
   async function deliverKyleReply(
     ticket: DeskTicket,
     author: DeskAuthor,
     body: string,
     messageId: string,
-  ): Promise<boolean> {
+    emailedAudiences: EmailAudience[] = [],
+  ): Promise<DeliveryOutcome | null> {
     // A Logged ticket is silent: no reply text or email reaches the client.
-    if (!messagesClient(ticket.channel)) return true;
-    if (ticket.channel !== "text") return emailClientContacts(ticket, author, body);
+    if (!messagesClient(ticket.channel)) return null;
 
-    const reply = { messageId, authorId: author.id };
-    if (await textReplyToClient(ticket, body, "reply", reply)) return true;
-    // Once an email went out, the conversation shows it went by email instead.
-    return emailClients(ticket, { kind: "reply", authorEmail: author.email, body }, author.email, () =>
-      store
+    const { texted, byText, outcome } = await deliverToClient(
+      ticket,
+      { kind: "reply", body, exclude: author.email, reply: { messageId, authorId: author.id } },
+      { emailedAudiences, automatic: false },
+    );
+    // Only once every email went out does the conversation show it went by email instead.
+    if (byText && !texted && outcome.status === "sent") {
+      await store
         .recordTicketReplyEmailFallback({
           ticketId: ticket.id,
           ticketMessageId: messageId,
@@ -1211,14 +1441,24 @@ export function createTicketDesk(ports: DeskPorts) {
           authorId: author.id,
           at: nowIso(),
         })
-        .catch(logFailure("ticket reply email fallback record failed")),
-    );
+        .catch(logFailure("ticket reply email fallback record failed"));
+    }
+    return outcome;
   }
 
   /** Email a public message to the client contacts, never its author. */
-  async function emailClientContacts(ticket: DeskTicket, author: DeskAuthor, body: string): Promise<boolean> {
-    if (!messagesClient(ticket.channel)) return true;
-    return emailClients(ticket, { kind: "reply", authorEmail: author.email, body }, author.email);
+  async function emailClientContacts(
+    ticket: DeskTicket,
+    author: DeskAuthor,
+    body: string,
+    messageId: string,
+  ): Promise<void> {
+    if (!messagesClient(ticket.channel)) return;
+    await emailClients(
+      ticket,
+      { kind: "reply", authorEmail: author.email, body, messageId, retryable: false },
+      author.email,
+    );
   }
 
   /**
@@ -1302,7 +1542,8 @@ export function createTicketDesk(ports: DeskPorts) {
       if (followUp.welcomePhone) {
         try {
           const welcome = await desk.welcomeContactNumber(followUp.welcomePhone);
-          // A gateway error is retried; disabled texting or an opt-out isn't.
+          // A gateway error or failed check is retried; disabled texting, an
+          // opt-out or missing consent isn't.
           welcomeOk = !(welcome.status === "not_sent" && welcome.failed);
         } catch (error) {
           welcomeOk = false;
@@ -1390,10 +1631,22 @@ export function createTicketDesk(ports: DeskPorts) {
       if (reopensTicket) {
         await Promise.all([
           relayToKyle(ticket, input.body, message.id),
-          emailClientContacts(ticket, input.author, input.body),
+          emailClientContacts(ticket, input.author, input.body, message.id),
         ]);
       } else {
-        await deliverKyleReply(ticket, input.author, input.body, message.id);
+        const outcome = await deliverKyleReply(ticket, input.author, input.body, message.id);
+        if (outcome) {
+          await saveDelivery(() =>
+            store.recordDelivery({
+              ...outcome,
+              ticketId: ticket.id,
+              messageId: message.id,
+              kind: "reply",
+              doneAt: null,
+              at: nowIso(),
+            }),
+          );
+        }
       }
     }
 
@@ -1403,9 +1656,8 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * Alert Kyle about a client's text: the client, the contact, an excerpt
    * and a link (the Ticket it joined, or the client's conversation for a
-   * Pending text). Every client text alerts, whatever the Ticket's Channel:
-   * a Business-number text that joins a Logged ticket still alerts, or
-   * nobody would see it. Never throws.
+   * Pending text). Every client text alerts, whatever the Ticket's Channel,
+   * or nobody would see it. Never throws.
    */
   async function alertKyleAboutText(
     contact: TextContact,
@@ -1436,7 +1688,7 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * A saved client's text, written in one transaction
    * (`receiveClientTextIntake`): the claim, the conversation message, and
-   * when it joins an Open or Waiting-on-client Ticket, the Ticket message
+   * when it joins an Open or Waiting-on-client Ticket (never a Logged one), the Ticket message
    * and update. Where it goes is decided there, under the client's intake
    * lock, so two texts close together can't split between a Ticket and
    * pending. A retried webhook finds the claim and writes nothing. No
@@ -1510,7 +1762,7 @@ export function createTicketDesk(ports: DeskPorts) {
 
   /**
    * Route a client's (non-keyword) text by its sender: a saved number's
-   * text joins an Open or Waiting Ticket or becomes a Pending text; any
+   * text joins an Open or Waiting non-Logged Ticket or becomes a Pending text; any
    * other becomes an Unmatched text. Each write
    * re-checks the number's owner under its lock, so if an admin saves,
    * removes or moves the number between the lookup and the write, nothing
@@ -1540,14 +1792,15 @@ export function createTicketDesk(ports: DeskPorts) {
   /**
    * The single Done notice: a text for a Text Ticket (emailed when the text
    * can't be sent), otherwise an email to the client contacts. A Logged
-   * ticket is silent.
+   * ticket is silent. Its outcome is recorded, so the daily sweep can retry
+   * one that definitely failed (`retryFailedDoneNotices`). Never throws.
    */
-  async function notifyClientDone(ticket: DeskTicket) {
+  async function notifyClientDone(ticket: DeskTicket, doneAt: string, messageId: string | null) {
     if (!messagesClient(ticket.channel)) return;
-    const texted =
-      ticket.channel === "text" && (await textReplyToClient(ticket, doneText(ticket.number), "done"));
-    if (texted) return;
-    await emailClients({ ...ticket, status: "done" }, { kind: "done" });
+    const { outcome } = await deliverToClient(ticket, { kind: "done" });
+    await saveDelivery(() =>
+      store.recordDelivery({ ...outcome, ticketId: ticket.id, messageId, kind: "done", doneAt, at: nowIso() }),
+    );
   }
 
   /**
@@ -1665,7 +1918,7 @@ export function createTicketDesk(ports: DeskPorts) {
      * client's text conversation (the Inbox). It joins the client's most
      * recently active Open or Waiting-on-client Ticket (Waiting goes back to
      * Open); otherwise it is a Pending text. A text never joins or reopens a
-     * Done Ticket, and the client gets no automated reply. Kyle gets an
+     * Done or Logged Ticket, and the client gets no automated reply. Kyle gets an
      * alert either way. A number not saved to any client becomes an
      * Unmatched text and Kyle gets an "[unknown]" alert.
      */
@@ -1673,7 +1926,7 @@ export function createTicketDesk(ports: DeskPorts) {
       if (config.kylePersonalPhone && input.from === config.kylePersonalPhone) {
         return { status: "personal_number" };
       }
-      const keyword = input.mediaCount === 0 ? carrierKeyword(input.body) : null;
+      const keyword = await keywordFor(input);
       if (keyword) return handleCarrierKeyword(input, keyword);
       return routeClientText(input);
     },
@@ -1690,12 +1943,10 @@ export function createTicketDesk(ports: DeskPorts) {
     async receiveKylePhoneText(input: KylePhoneTextInput): Promise<KylePhoneTextResult> {
       const from = config.kylePersonalPhone;
       if (!from) throw new Error("Kyle's phone text: KYLE_PERSONAL_PHONE is not set");
-      const keyword = carrierKeyword(input.body);
+      const text: ClientTextInput = { ...input, from, mediaCount: 0 };
+      const keyword = await keywordFor(text);
       if (keyword) {
-        const handled = await handleCarrierKeyword(
-          { from, body: input.body, providerMessageId: input.providerMessageId, mediaCount: 0 },
-          keyword,
-        );
+        const handled = await handleCarrierKeyword(text, keyword);
         return handled.status === "carrier_keyword" ? handled : { status: "duplicate" };
       }
       const claimed = await store.claimKylePhoneText({
@@ -1742,11 +1993,13 @@ export function createTicketDesk(ports: DeskPorts) {
 
     /**
      * Client setup saved a new contact number: send the welcome text, once
-     * per number. A welcome that wasn't sent (texting off, a failure) is not
-     * counted, so a later save or Kyle's resend can send it.
+     * per number, and only with recorded SMS consent. A welcome that wasn't
+     * sent (no consent, texting off, a failure) is not counted, so a later
+     * save or Kyle's resend can send it.
      */
     async welcomeContactNumber(phoneE164: string): Promise<WelcomeTextResult> {
-      if (await store.isTextOptedOut(phoneE164)) return { status: "opted_out" };
+      const refusal = await welcomeRefusal(phoneE164);
+      if (refusal) return refusal;
       const claimed = await store.claimWelcomeText(phoneE164, nowIso());
       if (!claimed) return { status: "already_sent" };
 
@@ -1780,8 +2033,10 @@ export function createTicketDesk(ports: DeskPorts) {
       });
     },
 
-    /** Kyle resends the welcome text from the admin. Opted-out numbers get nothing. */
-    async resendWelcomeText(phoneE164: string): Promise<SendTextResult> {
+    /** Kyle resends the welcome text from the admin. Only numbers with recorded SMS consent get it. */
+    async resendWelcomeText(phoneE164: string): Promise<ResendWelcomeTextResult> {
+      const refusal = await welcomeRefusal(phoneE164);
+      if (refusal) return refusal;
       const result = await sendText({ to: phoneE164, body: WELCOME_TEXT });
       if (result.status === "sent") {
         await store
@@ -1797,12 +2052,26 @@ export function createTicketDesk(ports: DeskPorts) {
     },
 
     /**
+     * An inbound email reply, or some of its files, wasn't saved: one Relay
+     * alert per email. Returns false when it failed and may be retried.
+     */
+    async alertUnsavedEmailReply(input: { ticket: DeskTicket; emailId: string; text: string; detail: string }) {
+      const { ticket, emailId } = input;
+      if (!sendsRelayAlert(ticket.channel) || !config.kylePersonalPhone) return true;
+      if (!(await store.claimInboundEmailAlert(emailId, ticket.id, nowIso()))) return true;
+      const outcome = await relayToKyle(ticket, input.text, null, [input.detail]);
+      if (outcome !== "failed") return true;
+      await store.releaseInboundEmailAlert(emailId).catch(logFailure("inbound email alert release failed"));
+      return false;
+    },
+
+    /**
      * Kyle assigned an Unmatched text to a client: the number is saved to a
      * contact (so the next text matches automatically) and every held text
      * from it moves into the client's conversation as a Pending text. No
      * Ticket, triage or Notion task until Kyle converts, and no alert: Kyle
-     * acted himself. A newly saved number gets the welcome text after the
-     * response.
+     * acted himself. A newly saved number with recorded SMS consent gets
+     * the welcome text after the response.
      */
     async assignUnmatchedText(input: AssignUnmatchedTextInput): Promise<AssignUnmatchedTextResult> {
       const unmatched = await store.getUnmatchedText(input.unmatchedTextId);
@@ -1857,7 +2126,7 @@ export function createTicketDesk(ports: DeskPorts) {
      * Ticket. It must still be saved to the client with texting on and not
      * opted out; there is no email fallback, so anything else is `not_sent`
      * with its reason. A sent reply is saved with its MessageSid and marks
-     * the client's Pending texts answered. A repeated `requestId` (a
+     * the client's Pending texts up to the newest one shown answered. A repeated `requestId` (a
      * double-submit) sends nothing new.
      */
     async replyInConversation(input: ConversationReplyInput): Promise<ConversationReplyResult> {
@@ -1868,6 +2137,7 @@ export function createTicketDesk(ports: DeskPorts) {
         body: input.body,
         authorId: input.author.id,
         expectedTo: input.expectedTo ?? null,
+        seen: input.seen ?? null,
         fromNumber: config.businessNumber,
         at,
       });
@@ -1875,7 +2145,8 @@ export function createTicketDesk(ports: DeskPorts) {
         case "duplicate":
           return repeatedClaim(claim);
         case "conflict":
-          return { status: "conflict" };
+        case "stale_view":
+          return { status: claim.status };
         case "number_changed":
           return { status: "number_changed", to: claim.to };
         case "no_number":
@@ -1944,8 +2215,10 @@ export function createTicketDesk(ports: DeskPorts) {
     async dismissPendingTexts(input: {
       organizationId: string;
       pendingGroupId: string;
+      /** The client texts the page showed. Missing or null is refused (`stale_view`). */
+      seen?: SeenTexts | null;
     }): Promise<DismissPendingTextsResult> {
-      return { status: await store.archivePendingGroup(input) };
+      return { status: await store.archivePendingGroup({ ...input, seen: input.seen ?? null }) };
     },
 
     /**
@@ -1966,9 +2239,10 @@ export function createTicketDesk(ports: DeskPorts) {
         organizationId: input.organizationId,
         pendingGroupId: input.pendingGroupId,
         title,
+        seen: input.seen ?? null,
         at: nowIso(),
       });
-      if (converted.status === "not_found") return converted;
+      if (converted.status === "not_found" || converted.status === "stale_view") return converted;
       if (converted.status === "already_in_ticket") {
         // The texts are in a Ticket either way: a failed resume is left for
         // the daily sweep, never turned into an error.
@@ -2005,7 +2279,7 @@ export function createTicketDesk(ports: DeskPorts) {
      * as a client message does. No alert or client message. Safe to repeat.
      */
     async attachPendingTexts(input: AttachPendingTextsInput): Promise<AttachPendingTextsResult> {
-      const attached = await store.attachPendingGroup({ ...input, at: nowIso() });
+      const attached = await store.attachPendingGroup({ ...input, seen: input.seen ?? null, at: nowIso() });
       if (attached.status !== "attached") return attached;
       if (attached.previousStatus === "done") await reopenNotionTask(attached.ticket.id);
       return {
@@ -2015,9 +2289,40 @@ export function createTicketDesk(ports: DeskPorts) {
       };
     },
 
-    /** Kyle replied (admin screen or email), publicly or as an internal note. */
+    /** Kyle replied (admin screen), publicly or as an internal note. */
     recordKyleReply(input: KyleReplyInput): Promise<ReplyResult> {
       return postReply(input, input.visibility, false);
+    },
+
+    /**
+     * Try again on one of Kyle's replies that didn't reach the client: the
+     * same delivery, with every guard checked again, skipping audiences
+     * already emailed. Claimed first, so a double-click sends once.
+     */
+    async retryReplyDelivery(input: ReplyDeliveryRetryInput): Promise<ReplyDeliveryRetryResult> {
+      const ticket = await store.getTicket(input.ticketId);
+      if (!ticket) return { status: "not_found" };
+      if (!messagesClient(ticket.channel)) return { status: "not_retryable" };
+      const claim = await store.claimDelivery({ ticketId: ticket.id, messageId: input.messageId, at: nowIso() });
+      if (claim.status !== "claimed") return { status: claim.status };
+
+      const outcome = (await deliverKyleReply(
+        ticket,
+        input.author,
+        claim.body ?? "",
+        input.messageId,
+        claim.emailedAudiences,
+      )) ?? { status: "cancelled" as const, failure: null, emailedAudiences: claim.emailedAudiences };
+      await finishDelivery(claim, outcome);
+      switch (outcome.status) {
+        case "sent":
+        case "no_recipients":
+          return { status: outcome.status };
+        case "cancelled":
+          return { status: "not_retryable" };
+        default:
+          return { status: "failed" };
+      }
     },
 
     /** Kyle set the Ticket state. Only Done tells the client, once. */
@@ -2045,7 +2350,7 @@ export function createTicketDesk(ports: DeskPorts) {
       if (!applied) return { status: "conflict" };
 
       const next = plan.update.status;
-      await store
+      const note = await store
         .addMessage({
           ticketId: ticket.id,
           organizationId: ticket.organizationId,
@@ -2056,9 +2361,14 @@ export function createTicketDesk(ports: DeskPorts) {
           body: statusNote(ticket.status, next),
           createdAt: now,
         })
-        .catch(logFailure("status note insert failed"));
+        .catch((error: unknown) => {
+          logFailure("status note insert failed")(error);
+          return null;
+        });
 
-      if (plan.notifyClientDone) await notifyClientDone(ticket);
+      if (plan.notifyClientDone) {
+        await notifyClientDone(ticket, plan.update.done_at ?? now, note?.message.id ?? null);
+      }
 
       return { status: "changed", from: ticket.status, to: next };
     },
@@ -2117,6 +2427,68 @@ export function createTicketDesk(ports: DeskPorts) {
     },
 
     /**
+     * The daily sweep: retry Done notices that definitely failed, at most
+     * three times each within 7 days, and only while the Ticket is still in
+     * that same Done. One that may have gone out is never retried, and a
+     * retry whose request died is never taken over. With a `deadline`
+     * (epoch ms) it starts nothing after it. Never throws.
+     */
+    async retryFailedDoneNotices(
+      options: { deadline?: number } = {},
+    ): Promise<{ retried: number; errors: number }> {
+      const result = { retried: 0, errors: 0 };
+      let due: Array<{ deliveryId: string; ticketId: string }>;
+      try {
+        const now = clock.now().getTime();
+        due = await store.listFailedDoneNotices({
+          createdAfter: new Date(now - DONE_NOTICE_RETRY_WINDOW_MS).toISOString(),
+          updatedBefore: new Date(now - DONE_NOTICE_RETRY_DELAY_MS).toISOString(),
+          maxAttempts: MAX_DONE_NOTICE_ATTEMPTS,
+          limit: MAX_DONE_NOTICES_PER_SWEEP,
+        });
+      } catch (error) {
+        logFailure("Done notice sweep failed")(error);
+        return { retried: 0, errors: 1 };
+      }
+      for (const { deliveryId, ticketId } of due) {
+        if (options.deadline !== undefined && clock.now().getTime() >= options.deadline) {
+          console.warn("[ticket-desk] Done notice sweep reached its time limit; the rest wait for the next run");
+          break;
+        }
+        try {
+          // Read before claiming: a failed read then leaves the notice for the next run.
+          const ticket = await store.getTicket(ticketId);
+          if (!ticket) continue;
+          const claim = await store.claimDelivery({
+            ticketId,
+            deliveryId,
+            maxAttempts: MAX_DONE_NOTICE_ATTEMPTS,
+            at: nowIso(),
+          });
+          if (claim.status !== "claimed") continue;
+          const stillDone =
+            ticket.status === "done" &&
+            ticket.doneAt !== null &&
+            claim.doneAt !== null &&
+            Date.parse(ticket.doneAt) === Date.parse(claim.doneAt);
+          const { outcome } = stillDone
+            ? await deliverToClient(
+                ticket,
+                { kind: "done" },
+                { emailedAudiences: claim.emailedAudiences, automatic: true },
+              )
+            : { outcome: { status: "cancelled" as const, failure: null, emailedAudiences: claim.emailedAudiences } };
+          await finishDelivery(claim, outcome);
+          if (outcome.status !== "cancelled") result.retried += 1;
+        } catch (error) {
+          result.errors += 1;
+          logFailure("Done notice retry failed")(error);
+        }
+      }
+      return result;
+    },
+
+    /**
      * Bring Notion's task Status back to the desk (ADR-0001), run on a
      * schedule. A task newly Done in Notion sets its Ticket to Done, which
      * sends the single Done notice. Nothing else syncs from Notion.
@@ -2160,15 +2532,16 @@ export function createTicketDesk(ports: DeskPorts) {
           // The Done, its note and the task's Done marker commit together, so
           // a client reply after this point reopens the Ticket and resets the
           // marker, and nothing later in this run can overwrite that.
+          const doneAt = nowIso();
           const completed = await store.completeTicketFromNotion({
             ticketId: ticket.id,
             expectedRevision: task.ticketRevision,
-            at: nowIso(),
+            at: doneAt,
             note: statusNote(ticket.status, "done"),
           });
           if (!completed) continue;
           result.done += 1;
-          await notifyClientDone(ticket);
+          await notifyClientDone(ticket, doneAt, null);
         } catch (error) {
           result.errors += 1;
           logNotionFailure("sync")(error);
