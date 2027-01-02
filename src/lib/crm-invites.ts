@@ -9,10 +9,11 @@ import type { CrmProfile } from "@/types/crm";
 /**
  * Portal invitations, sent or resent by an admin from the client record.
  *
- * An address that already has a profile is checked first (disabled, or a
- * member of a different client only) and its membership is saved before any
- * email goes out. A brand-new address goes straight to `inviteUserByEmail`,
- * which creates the auth user and emails in one step, so its profile and
+ * An address that already has a profile, found by the stored email or by the
+ * address its account signs in with, is checked first (disabled, or a member
+ * of a different client only) and its membership is saved before any email
+ * goes out. A brand-new address goes straight to `inviteUserByEmail`, which
+ * creates the auth user and emails in one step, so its profile and
  * membership can only be saved afterwards.
  *
  * `inviteUserByEmail` works for new and never-confirmed auth users. For a
@@ -109,6 +110,16 @@ async function findProfileById(supabase: SupabaseClient, userId: string) {
   return data as InviteProfile | null;
 }
 
+/** The stored email can be out of date, so also match the sign-in address. */
+async function findProfilesBySignInEmail(supabase: SupabaseClient, email: string) {
+  const { data, error } = await supabase.rpc("find_invite_profile_ids", { p_email: email });
+  if (error || !Array.isArray(data)) throw safeOperationError("findInviteAccount", error);
+  const profiles = await Promise.all(
+    (data as string[]).map((userId) => findProfileById(supabase, userId)),
+  );
+  return profiles.filter((profile): profile is InviteProfile => profile !== null);
+}
+
 /** Create an `invited` profile. An existing one keeps its role and status. */
 async function ensureProfile(
   supabase: SupabaseClient,
@@ -131,11 +142,15 @@ async function ensureProfile(
   return stored;
 }
 
-/** Refuse an invite this profile can't get. Answers whether it is already a member. */
+/**
+ * Refuse an invite this profile can't get. Answers whether it is already a
+ * member. `emailSent` is for a refusal that comes after the email went out.
+ */
 async function checkEligibility(
   supabase: SupabaseClient,
   profile: InviteProfile,
   organizationId: string,
+  emailSent = false,
 ): Promise<boolean> {
   const { data, error } = await supabase
     .from("organization_members")
@@ -153,29 +168,49 @@ async function checkEligibility(
     ? `another client, ${other.organizations.name}`
     : "another client";
 
+  const late = "The invite email was sent, but this person wasn't added to this client";
+
   if (isProfileDisabled(profile)) {
+    const revoked = emailSent
+      ? `Portal access for this email has been revoked. ${late}.`
+      : "Portal access for this email has been revoked, so no invite was sent.";
     throw new InviteError(
       other
-        ? `This email already belongs to ${otherClient}, and its portal access has been revoked. No invite was sent. Access can only be given back with "Restore access" on that client's People tab.`
-        : 'Portal access for this email has been revoked, so no invite was sent. Use "Restore access" on the People tab to give it back.',
+        ? `This email already belongs to ${otherClient}, and its portal access has been revoked. ${emailSent ? late : "No invite was sent"}. Access can only be given back with "Restore access" on that client's People tab.`
+        : `${revoked} Use "Restore access" on the People tab to give it back.`,
       409,
     );
   }
   if (other) {
     throw new InviteError(
-      `This email already belongs to ${otherClient}. No invite was sent, because one portal account can be invited to only one client.`,
+      `This email already belongs to ${otherClient}. ${emailSent ? late : "No invite was sent"}, because one portal account can be invited to only one client.`,
       409,
     );
   }
   return isMember;
 }
 
-async function saveMembership(supabase: SupabaseClient, userId: string, organizationId: string) {
-  const { error } = await supabase.from("organization_members").upsert(
-    { organization_id: organizationId, user_id: userId, role: "owner" },
-    { onConflict: "organization_id,user_id", ignoreDuplicates: true },
-  );
-  if (error) throw safeOperationError("saveInviteMembership", error);
+/**
+ * Check again and save in one database step, one invite per person at a
+ * time, so overlapping invites can't add someone to two clients.
+ */
+async function saveMembership(
+  supabase: SupabaseClient,
+  userId: string,
+  organizationId: string,
+  emailSent = false,
+) {
+  const { data: saved, error } = await supabase.rpc("save_invite_membership", {
+    p_user_id: userId,
+    p_organization_id: organizationId,
+  });
+  if (error || typeof saved !== "boolean") throw safeOperationError("saveInviteMembership", error);
+  if (saved) return;
+
+  // Something changed since the first check: say what.
+  const profile = await findProfileById(supabase, userId);
+  if (profile) await checkEligibility(supabase, profile, organizationId, emailSent);
+  throw safeOperationError("saveInviteMembership", null);
 }
 
 export async function inviteClientToOrganization(
@@ -225,14 +260,15 @@ export async function inviteClientToOrganization(
     return { userId: link.userId, method: "magiclink" as const };
   }
 
-  async function attach(userId: string) {
+  async function attach(userId: string, emailSent = false) {
     const profile = await ensureProfile(adminSupabase, userId, email, args.fullName);
-    if (!(await checkEligibility(adminSupabase, profile, args.organizationId))) {
-      await saveMembership(adminSupabase, userId, args.organizationId);
+    if (!(await checkEligibility(adminSupabase, profile, args.organizationId, emailSent))) {
+      await saveMembership(adminSupabase, userId, args.organizationId, emailSent);
     }
   }
 
-  const known = await findProfilesByEmail(adminSupabase, email);
+  let known = await findProfilesByEmail(adminSupabase, email);
+  if (known.length === 0) known = await findProfilesBySignInEmail(adminSupabase, email);
 
   if (known.length > 0) {
     let isMember = false;
@@ -262,7 +298,7 @@ export async function inviteClientToOrganization(
   const invitedId = await sendSupabaseInvite();
   if (invitedId) {
     try {
-      await attach(invitedId);
+      await attach(invitedId, true);
     } catch (error) {
       if (error instanceof InviteError) throw error;
       console.error("Client invite save error:", errorSummary(error));

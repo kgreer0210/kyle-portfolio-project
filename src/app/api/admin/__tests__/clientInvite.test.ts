@@ -55,6 +55,8 @@ let delivered: Array<{ via: "invite" | "magiclink"; to: string; members: MemberR
 let resendFails: boolean;
 let inviteFails: boolean;
 let fail: { table: string; method: string } | null;
+/** Runs once, just before the next request it matches. */
+let meanwhile: { matches: (method: string, path: string) => boolean; run: () => void } | null;
 
 function organization(id: string, name: string): OrganizationSummary {
   return {
@@ -179,13 +181,42 @@ function embed(table: string, row: Row): Row {
   };
 }
 
+/** The functions in 20270102192006_atomic_invite_membership.sql, each one step. */
+function fakeRpc(name: string, body: { p_user_id: string; p_organization_id: string; p_email: string }) {
+  if (fail?.table === name) return dbError();
+  if (name === "find_invite_profile_ids") {
+    const ids = authUsers
+      .filter((user) => user.email?.toLowerCase() === body.p_email.toLowerCase())
+      .map((user) => user.id)
+      .filter((id) => profiles.some((profile) => profile.id === id));
+    return json(ids);
+  }
+  if (name === "save_invite_membership") {
+    const profile = profiles.find((candidate) => candidate.id === body.p_user_id);
+    if (!profile) return json({ code: "P0002", details: null, hint: null, message: "no profile" }, 500);
+    if (profile.status === "disabled") return json(false);
+    const held = members.filter((row) => row.user_id === profile.id);
+    if (held.some((row) => row.organization_id === body.p_organization_id)) return json(true);
+    if (held.length > 0) return json(false);
+    members.push({ organization_id: body.p_organization_id, user_id: profile.id, role: "owner", created_at: CREATED });
+    return json(true);
+  }
+  throw new Error(`Unexpected function ${name}`);
+}
+
 /** PostgREST and GoTrue answers behind the real supabase-js client. */
 async function fakeSupabase(input: RequestInfo | URL, init?: RequestInit) {
   const url = new URL(String(input));
   const method = init?.method ?? "GET";
   const headers = new Headers(init?.headers);
   const body = init?.body ? JSON.parse(String(init.body)) : {};
+  if (meanwhile?.matches(method, url.pathname)) {
+    const { run } = meanwhile;
+    meanwhile = null;
+    run();
+  }
   if (url.pathname.startsWith("/auth/v1/")) return fakeAuth(url.pathname, body);
+  if (url.pathname.startsWith("/rest/v1/rpc/")) return fakeRpc(url.pathname.split("/").at(-1)!, body);
 
   const table = url.pathname.split("/").at(-1)!;
   const rows = rowsOf(table);
@@ -246,6 +277,7 @@ beforeEach(() => {
   resendFails = false;
   inviteFails = false;
   fail = null;
+  meanwhile = null;
   mocks.admin = createClient("http://supabase.test", "test-key", {
     auth: { autoRefreshToken: false, persistSession: false },
     global: { fetch: fakeSupabase },
@@ -406,7 +438,7 @@ describe("POST client invite", () => {
   it.each([
     ["profiles", "GET"],
     ["organization_members", "GET"],
-    ["organization_members", "POST"],
+    ["save_invite_membership", "POST"],
   ])("sends nothing when %s %s fails", async (table, method) => {
     existingUser("active");
     fail = { table, method };
@@ -416,6 +448,92 @@ describe("POST client invite", () => {
     expect(failed.body.error).not.toContain("secret");
     expect(delivered).toEqual([]);
     expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain("secret");
+  });
+
+  const isSave = (method: string, path: string) =>
+    method === "POST" && (path.endsWith("/organization_members") || path.endsWith("/rpc/save_invite_membership"));
+  const joinOther = (userId: string) => {
+    members.push({ organization_id: OTHER_ORG, user_id: userId, role: "owner", created_at: CREATED });
+  };
+
+  it.each<[string, () => void]>([
+    ["an existing profile", () => existingUser("active")],
+    ["a confirmed account with no profile", () => authUsers.push(authUser(USER, EMAIL, true))],
+  ])("adds %s to only one client when two invites overlap", async (_name, seed) => {
+    seed();
+    const results = await Promise.all([invite(ORG), invite(OTHER_ORG)]);
+
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect(members).toHaveLength(1);
+    expect(delivered).toHaveLength(1);
+    const winner = organizations.find((org) => org.id === members[0].organization_id)!;
+    expect(results.find((result) => result.status === 409)?.body.error).toContain(winner.name);
+  });
+
+  it("sends nothing when access is revoked while the invite is being saved", async () => {
+    existingUser("active");
+    meanwhile = {
+      matches: isSave,
+      run: () => {
+        profiles[0].status = "disabled";
+      },
+    };
+
+    const refused = await invite();
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toContain("Restore access");
+    expect(delivered).toEqual([]);
+    expect(members).toEqual([]);
+  });
+
+  it.each<[ProfileStatus, string, string]>([
+    ["invited", OTHER_ORG, "Globex"],
+    ["disabled", ORG, "Restore access"],
+  ])("refuses an unaccepted %s account whose stored email is out of date before emailing", async (status, org, text) => {
+    existingUser(status, [org], "old@example.com");
+    authUsers = [authUser(USER, EMAIL, false)];
+
+    const refused = await invite();
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toContain(text);
+    expect(refused.body.error).toMatch(/no invite was sent/i);
+    expect(delivered).toEqual([]);
+    expect(memberships()).toEqual([org]);
+  });
+
+  it("saves the membership first for an unaccepted account whose stored email is out of date", async () => {
+    existingUser("invited", [], "old@example.com");
+
+    expect(await invite()).toEqual({ status: 200, body: { ok: true, method: "invite" } });
+    expect(memberships(delivered[0].members)).toEqual([ORG]);
+  });
+
+  it.each<[string, () => void, string]>([
+    ["joined another client", () => joinOther(NEW_USER), "Globex"],
+    ["was disabled", () => {
+      profiles[0].status = "disabled";
+    }, "Restore access"],
+    ["joined another client and was disabled", () => {
+      joinOther(NEW_USER);
+      profiles[0].status = "disabled";
+    }, "Restore access"],
+  ])("says the email went out when a new account %s during its first invite", async (_name, run, text) => {
+    meanwhile = { matches: isSave, run };
+
+    const refused = await invite();
+    expect(delivered).toHaveLength(1);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toContain(text);
+    expect(refused.body.error).toMatch(/invite email was sent/i);
+    expect(refused.body.error).not.toMatch(/no invite was sent/i);
+    expect(memberships()).not.toContain(ORG);
+  });
+
+  it("sends nothing when the account for an unknown address can't be looked up", async () => {
+    fail = { table: "find_invite_profile_ids", method: "POST" };
+
+    expect((await invite()).status).toBe(500);
+    expect(delivered).toEqual([]);
   });
 
   it("sends nothing to an existing account when its profile can't be saved", async () => {

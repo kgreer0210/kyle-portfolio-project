@@ -45,7 +45,10 @@ Admin routes validate params and bodies with zod before any query
 `inviteClientToOrganization` (`src/lib/crm-invites.ts`) invites the primary
 contact saved on the client record. Before anything is sent, it looks for a
 profile with that email, ignoring case, and reads that profile's memberships.
-A failed read stops the invite.
+When no profile stores that email, it looks for the profile of the account
+that signs in with it (`find_invite_profile_ids`), so a profile whose stored
+email is out of date is checked before sending too. A failed read stops the
+invite.
 
 An address that belongs only to a different client is refused with an error
 naming that client, because the portal shows a person just their oldest
@@ -55,6 +58,15 @@ can still be resent for any client they already belong to. A disabled
 profile is always refused, and the error points to "Restore access" on the
 People tab. When the disabled person is this client's contact, the client
 record shows that pointer in place of the invite button.
+
+Every new membership is saved through the `save_invite_membership` database
+function (`20270102192006_atomic_invite_membership.sql`, service role only,
+like `find_invite_profile_ids`). It checks again and inserts in one
+transaction, one invite per person at a time, so two overlapping invites
+can't add the same person to two clients. There is no unique constraint on
+`organization_members.user_id`, because existing people with several
+memberships keep them. Apply that migration before deploying this code;
+without it, invites that need either function fail and send nothing.
 
 An invite never changes an existing profile or membership, so an active
 profile stays active. A new profile starts as `invited`. For an existing
@@ -72,6 +84,9 @@ step, and a membership needs that account to exist, so the profile and
 membership are saved right after. Keeping that step leaves first invites on
 Supabase's invite email and creates no account when the send fails. If the
 save fails after the email went out, the admin is told and can try again.
+If another invite added the same new person to a different client in the
+meantime, or their access was revoked, this client gets no membership and
+the error says that the email was sent but the person wasn't added.
 
 ### Revoking portal access
 
