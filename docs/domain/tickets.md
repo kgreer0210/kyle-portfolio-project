@@ -57,7 +57,9 @@ message (which must be public too) all belong together in the client's
 organization. The path must be
 `<organization_id>/<ticket_id>/<message_id or "root">/<file name>`, the
 only layout the app has used, so any new upload path has to keep it.
-Admins can read every file.
+Admins can read every file. `createSignedAttachmentUrls` signs with the
+service role, so it checks the same layout against the Ticket being shown
+and gives no link for any other path.
 
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
 `text`, or `logged`). Only the desk picks it: should a client connection

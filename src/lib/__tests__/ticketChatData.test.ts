@@ -108,8 +108,8 @@ const leakyMessages = [
 ];
 
 const leakyAttachments = [
-  { id: "att-public", storage_path: "p/shot.png", file_name: "shot.png", file_size: 1024, message_id: null, visibility: "public" },
-  { id: "att-note", storage_path: "p/dns.txt", file_name: "dns.txt", file_size: 10, message_id: "msg-note", visibility: "internal" },
+  { id: "att-public", storage_path: "org-1/ticket-12/root/shot.png", file_name: "shot.png", file_size: 1024, message_id: null, visibility: "public" },
+  { id: "att-note", storage_path: "org-1/ticket-12/msg-note/dns.txt", file_name: "dns.txt", file_size: 10, message_id: "msg-note", visibility: "internal" },
 ];
 
 const profiles = [
@@ -266,5 +266,33 @@ describe("loadTicketChat for the admin", () => {
     expect(error).toBeInstanceOf(SafeOperationError);
     expect((error as Error).cause).toBeUndefined();
     expect(JSON.stringify({ ...(error as object), message: (error as Error).message })).not.toContain("+1478");
+  });
+});
+
+describe("loadTicketChat attachment links", () => {
+  it.each(["client", "admin"] as const)("signs only files in this Ticket's folder for the %s", async (audience) => {
+    const rows = {
+      ticket_messages: leakyMessages,
+      profiles,
+      ticket_attachments: [
+        ...leakyAttachments,
+        { id: "att-other", storage_path: "org-1/ticket-99/root/other.png", file_name: "other.png", file_size: 10, message_id: null, visibility: "public" },
+      ],
+    };
+    serviceRole.current = recordingClient(rows).client;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const chat = await loadTicketChat(recordingClient(rows).client as unknown as SupabaseClient, ticket, { audience, now });
+
+    logged.mockRestore();
+    expect(chat.items[0]).toMatchObject({
+      attachments: [
+        { id: "att-public", href: "https://files/org-1/ticket-12/root/shot.png" },
+        { id: "att-other", href: null },
+      ],
+    });
+    if (audience === "admin") {
+      expect(JSON.stringify(chat.items)).toContain("https://files/org-1/ticket-12/msg-note/dns.txt");
+    }
   });
 });

@@ -142,6 +142,7 @@ export async function loadTicketChat(
       message_id: string | null;
       visibility: TicketMessageVisibility;
     }>).filter((row) => admin || row.visibility === "public"),
+    { organizationId: ticket.organization_id, ticketId: ticket.id },
   );
 
   const textRows = (texts.data ?? []) as Array<{

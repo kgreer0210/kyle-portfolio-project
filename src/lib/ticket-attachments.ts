@@ -77,20 +77,55 @@ export async function uploadTicketAttachments(args: {
   return createdAttachments;
 }
 
+/**
+ * Whether a path is one `uploadTicketAttachments` writes for this Ticket and
+ * message: `<organizationId>/<ticketId>/<messageId or "root">/<file name>`.
+ * The file name allows only what `sanitizeFileName` leaves, which rules out
+ * separators, encoding and traversal. The storage read policy
+ * (20270102191100_ticket_attachment_storage_read.sql) checks the same layout.
+ */
+function isTicketAttachmentPath(
+  path: string,
+  ticket: { organizationId: string; ticketId: string },
+  messageId: string | null,
+): boolean {
+  const segments = path.split("/");
+  if (segments.length !== 4) return false;
+  const [organizationId, ticketId, folder, fileName] = segments;
+  return (
+    Boolean(ticket.organizationId && ticket.ticketId) &&
+    organizationId === ticket.organizationId &&
+    ticketId === ticket.ticketId &&
+    folder === (messageId || "root") &&
+    /^[a-zA-Z0-9.\-_]+$/.test(fileName) &&
+    fileName !== "." &&
+    fileName !== ".."
+  );
+}
+
+/**
+ * Signs download links with the service role. `ticket` is the Ticket the
+ * caller already authorized; a path outside its folder gets no link.
+ */
 export async function createSignedAttachmentUrls<
   T extends {
     id: string;
     storage_path: string;
     file_name: string;
-    message_id?: string | null;
+    message_id: string | null;
     file_size?: number | null;
     mime_type?: string | null;
   },
->(attachments: T[]) {
+>(attachments: T[], ticket: { organizationId: string; ticketId: string }) {
   const supabase = createAdminSupabaseClient();
 
   return Promise.all(
     attachments.map(async (attachment) => {
+      if (!isTicketAttachmentPath(attachment.storage_path, ticket, attachment.message_id)) {
+        console.error("Ticket attachment path refused: outside its Ticket's folder");
+        return { ...attachment, signedUrl: null };
+      }
+
       const { data } = await supabase.storage
         .from(ticketAttachmentBucket)
         .createSignedUrl(attachment.storage_path, 60 * 60, {
