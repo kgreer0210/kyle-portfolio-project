@@ -918,9 +918,14 @@ begin
 end $$;
 
 -- 13. Ticket numbers are database-assigned. A signed-in client inserting its
---    own Ticket (the member insert policy) can't choose the number: a
+--    own Ticket can't choose the number: a
 --    supplied one is overwritten, even one that would collide with the next
 --    number, and later Tickets still get the next number in sequence.
+--    Clients can no longer insert (20270102191000); the triggers stay as a
+--    second guard, so this test reopens client inserts until 13c ends.
+grant insert on public.tickets, public.ticket_messages to authenticated;
+create policy test_client_insert on public.tickets for insert to authenticated with check (true);
+create policy test_client_insert on public.ticket_messages for insert to authenticated with check (true);
 insert into auth.users (id, email)
 values ('00000000-0000-0000-0000-0000000000b1', 'jane@example.test');
 insert into public.profiles (id, email, role)
@@ -1010,8 +1015,8 @@ begin
     'anon cannot update tickets.number';
   assert has_column_privilege('service_role', 'public.tickets', 'status', 'update'),
     'service_role can still update other columns';
-  assert has_column_privilege('authenticated', 'public.tickets', 'priority', 'update'),
-    'authenticated (admins, through RLS) can still update other columns';
+  assert not has_column_privilege('authenticated', 'public.tickets', 'priority', 'update'),
+    'authenticated cannot update other columns either';
   assert not has_sequence_privilege('service_role', 'public.tickets_number_seq', 'usage'),
     'service_role has no usage on the ticket number sequence';
   assert not has_sequence_privilege('service_role', 'public.tickets_number_seq', 'update'),
@@ -1050,7 +1055,7 @@ begin
 end $$;
 reset role;
 
--- An admin through the signed-in connection (RLS allows admins to update).
+-- An admin through the signed-in connection.
 set role authenticated;
 set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000000a1","role":"authenticated"}';
 set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000000a1';
@@ -1121,6 +1126,9 @@ select substring(label from 9)::uuid, '00000000-0000-0000-0000-00000000c001',
   '00000000-0000-0000-0000-0000000000b1', 'public', 'text', 'Client picks text'
 from ticket_number_check where label like 'channel:%';
 reset role;
+drop policy test_client_insert on public.tickets;
+drop policy test_client_insert on public.ticket_messages;
+revoke insert on public.tickets, public.ticket_messages from authenticated;
 set role service_role;
 insert into public.tickets (organization_id, created_by, channel, title, description)
 values ('00000000-0000-0000-0000-00000000c001', null, 'logged', 'Desk logs one', 'desk');
@@ -1595,8 +1603,8 @@ begin
     'grants: the desk can finish';
 end $$;
 
--- 22. A portal member's message must name a Ticket of the organization it
---     says it's for: another client's ticket_id is refused by RLS.
+-- 22. A portal member can't insert messages directly, on another client's
+--     Ticket or on their own.
 insert into public.tickets (id, organization_id, created_by, channel, status, title, description)
 values ('00000000-0000-0000-0000-0000000000f7'::uuid, '00000000-0000-0000-0000-00000000c002', null,
   'portal', 'open', 'Globex private', 'theirs');
@@ -1612,17 +1620,21 @@ begin
     assert false, 'message policy: another client''s Ticket must be refused';
   exception when insufficient_privilege then null;
   end;
-  insert into public.ticket_messages (ticket_id, organization_id, author_id, visibility, body)
-  values ('00000000-0000-0000-0000-0000000000f1', '00000000-0000-0000-0000-00000000c001',
-    '00000000-0000-0000-0000-0000000000b1', 'public', 'Into my own Ticket');
+  begin
+    insert into public.ticket_messages (ticket_id, organization_id, author_id, visibility, body)
+    values ('00000000-0000-0000-0000-0000000000f1', '00000000-0000-0000-0000-00000000c001',
+      '00000000-0000-0000-0000-0000000000b1', 'public', 'Into my own Ticket');
+    assert false, 'message policy: a direct insert on the member''s own Ticket must be refused';
+  exception when insufficient_privilege then null;
+  end;
 end $$;
 reset role;
 do $$
 begin
   assert not exists (select 1 from public.ticket_messages where body = 'Into another client''s Ticket'),
     'message policy: nothing written to another client''s Ticket';
-  assert exists (select 1 from public.ticket_messages where body = 'Into my own Ticket'),
-    'message policy: a message on the member''s own Ticket goes through';
+  assert not exists (select 1 from public.ticket_messages where body = 'Into my own Ticket'),
+    'message policy: nothing written to the member''s own Ticket';
 end $$;
 
 -- 23. A follow-up's triage is an object (summary and flags) or nothing.

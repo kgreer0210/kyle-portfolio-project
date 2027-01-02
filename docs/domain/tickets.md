@@ -45,12 +45,17 @@ task, and `POST /api/crm/tickets` answers `201` with the `ticketId` and an
 opens the Ticket with `?attachments=failed`, which shows that message, so
 the client never resubmits and duplicates the Ticket.
 
+Only the service role writes `tickets`, `ticket_messages`,
+`ticket_attachments` and the files in the `ticket-attachments` bucket. The
+signed-in connection, an admin's included, can only read them: it has no
+write grants or write policies, so a client can't write around the desk
+through the Supabase API (`supabase/tests/ticket_privacy.test.sql`).
+
 Every Ticket and Ticket message records its Channel (`portal`, `email`,
-`text`, or `logged`). Only the desk picks it: an insert by a client
-connection (`anon` or `authenticated`, e.g. through the member insert
-policies) is forced to `portal` by a BEFORE INSERT trigger
-(`force_client_channel`), so a client can't pick `logged` and silence
-every message to them; service-role writes keep what they set. Tickets
+`text`, or `logged`). Only the desk picks it: should a client connection
+(`anon` or `authenticated`) ever insert again, a BEFORE INSERT trigger
+(`force_client_channel`) forces `portal`, so a client can't pick `logged`
+and silence every message to them; service-role writes keep what they set. Tickets
 also have a human-facing `number`, which only the database assigns and
 which never changes: a BEFORE INSERT trigger (`assign_ticket_number`,
 security definer, `tickets_number_seq`) overwrites any supplied value on
@@ -59,7 +64,7 @@ any change. No role but the owner has any privilege on the sequence (not
 even `service_role`), and nobody has UPDATE on `tickets.number`: table
 UPDATE is replaced by column-level UPDATE on every other column, so a
 column added to `tickets` later needs its own
-`grant update (col) ... to authenticated, service_role`. Never insert or
+`grant update (col) ... to service_role`. Never insert or
 set `number` from code.
 `tickets.created_by` is null for Tickets with no client author (Text and
 Logged).
