@@ -4,7 +4,11 @@ import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
 import { requireApiClientUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
-import { readTicketAssistChecklist } from "@/lib/ticketAssist";
+import {
+  readTicketAssistChecklist,
+  ticketAssistRateLimit,
+  ticketAssistRateLimitMessage,
+} from "@/lib/ticketAssist";
 
 export const runtime = "nodejs";
 // Up to 5 minutes per request to allow longer streaming completions on
@@ -65,8 +69,9 @@ function buildAssistSystemPrompt(draft: {
 }
 
 export async function POST(req: NextRequest) {
+  let userId: string;
   try {
-    await requireApiClientUser();
+    userId = (await requireApiClientUser()).user.id;
   } catch (error) {
     return jsonFromAuthError(error) || jsonError("Unauthorized", 401);
   }
@@ -101,6 +106,13 @@ export async function POST(req: NextRequest) {
   const lastMessage = trimmedMessages[trimmedMessages.length - 1];
   if (!lastMessage || lastMessage.role !== "user") {
     return jsonError("messages must end with a non-empty user message");
+  }
+
+  const wait = await ticketAssistRateLimit(userId);
+  if (wait !== null) {
+    const response = jsonError(ticketAssistRateLimitMessage(wait), 429);
+    response.headers.set("Retry-After", String(wait));
+    return response;
   }
 
   const systemPrompt = buildAssistSystemPrompt({

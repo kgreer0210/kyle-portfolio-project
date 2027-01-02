@@ -110,6 +110,12 @@ Before submitting a Portal Ticket, a client can use the ticket assistant
 the model into repeating its prompt, so the prompt holds only the client-safe
 checklist in `src/data/knowledge/ticket-assist.md`. Never give it the triage
 rubric, and keep priority, scope and billing rules out of the checklist.
+Each signed-in user gets 10 assistant messages a minute and 60 an hour,
+checked before the model is called through the shared limiter
+(`src/lib/sharedRateLimiter.ts`, keyed with an HMAC of the user ID under
+`RATE_LIMIT_SECRET`). Over the limit the route answers `429` with an `error`
+and `Retry-After`, and the panel keeps the unsent text for a retry. This limit
+does not apply to the plain Ticket form.
 
 ### Notion sync
 

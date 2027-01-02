@@ -188,6 +188,15 @@ export default function TicketAssistPanel({
         const errBody = (await response
           .json()
           .catch(() => ({}))) as { error?: string };
+        if (response.status === 429) {
+          // Nothing was sent to the model, so hand the text back for a retry.
+          setMessages(messages);
+          setInput((current) => current || trimmed);
+          throw new Error(
+            errBody.error ||
+              "You've sent a lot of messages to the ticket assistant. Please try again in a few minutes, or use the form to submit your ticket now.",
+          );
+        }
         throw new Error(
           errBody.error || `Assistant request failed (${response.status})`,
         );
