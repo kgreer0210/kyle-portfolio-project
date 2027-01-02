@@ -247,7 +247,8 @@ export interface TicketStore {
    * primary contact email (a client never invited to the portal has only
    * that), deduplicated ignoring case. Only portal members can reply by
    * email (inbound email accepts members alone), so the primary contact
-   * is listed apart unless it is also a member's address.
+   * is listed apart unless it is also a member's address. Throws when the
+   * lookup fails.
    */
   listClientEmails(organizationId: string): Promise<ClientEmailRecipients>;
 
@@ -431,6 +432,30 @@ export interface TicketStore {
   claimInboundEmailAlert(emailId: string, ticketId: string, at: string): Promise<boolean>;
   /** Forget a claim whose alert wasn't sent, so a webhook retry sends it. */
   releaseInboundEmailAlert(emailId: string): Promise<void>;
+
+  /**
+   * Record the first attempt's outcome for a reply or a Done notice
+   * (`ticket_deliveries`, admin-only). A repeat for the same message writes
+   * nothing. A new Done notice cancels the Ticket's earlier failed ones.
+   */
+  recordDelivery(input: NewDelivery): Promise<void>;
+  /**
+   * Claim one retry, atomically (`desk_claim_ticket_delivery`). A reply
+   * (by message) may be claimed when failed or uncertain, or when an
+   * earlier retry died over 10 minutes ago. A Done notice (by delivery)
+   * only when it definitely failed, under `maxAttempts`, and while the
+   * Ticket is still in the same Done; otherwise it is cancelled.
+   */
+  claimDelivery(input: DeliveryClaimInput): Promise<DeliveryClaim>;
+  /** Record a claimed retry's outcome. False when the claim is no longer held. */
+  finishDelivery(input: DeliveryOutcome & { deliveryId: string; attempt: number; at: string }): Promise<boolean>;
+  /** Failed Done notices with attempts left, oldest first. */
+  listFailedDoneNotices(input: {
+    createdAfter: string;
+    updatedBefore: string;
+    maxAttempts: number;
+    limit: number;
+  }): Promise<Array<{ deliveryId: string; ticketId: string }>>;
   // Notion sync (#166). Admin-only data: never shown to clients.
 
   /** The organization's Notion Client page ID, if Kyle linked one. */
@@ -923,6 +948,44 @@ export type DeskEmail =
  * replies would be refused, so the email asks them to text or email Kyle.
  */
 export type EmailAudience = "portal" | "direct";
+
+export type DeliveryStatus = "sending" | "sent" | "no_recipients" | "failed" | "uncertain" | "cancelled";
+/** What failed: the recipient lookup, an email, or a text with nobody to email instead. */
+export type DeliveryFailure = "recipients_lookup" | "email" | "text";
+
+export interface DeliveryOutcome {
+  status: Exclude<DeliveryStatus, "sending">;
+  failure: DeliveryFailure | null;
+  /** Every audience emailed so far, across attempts: a retry skips them. */
+  emailedAudiences: EmailAudience[];
+}
+
+export type NewDelivery = DeliveryOutcome & {
+  ticketId: string;
+  /** The reply, or a Done notice's status note when known. */
+  messageId: string | null;
+  kind: "reply" | "done";
+  /** A Done notice: the `doneAt` of the Done it announces. */
+  doneAt: string | null;
+  at: string;
+};
+
+export type DeliveryClaimInput = { ticketId: string; at: string } & (
+  | { messageId: string }
+  | { deliveryId: string; maxAttempts: number }
+);
+
+export type DeliveryClaim =
+  | {
+      status: "claimed";
+      deliveryId: string;
+      attempt: number;
+      emailedAudiences: EmailAudience[];
+      /** The reply's body; null for a Done notice. */
+      body: string | null;
+      doneAt: string | null;
+    }
+  | { status: "in_flight" | "not_retryable" | "not_found" };
 
 export interface Mailer {
   send(email: DeskEmail): Promise<void>;

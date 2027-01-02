@@ -63,11 +63,17 @@ retries" below assumes this override. It then calls the desk's
   conversation with its `MessageSid` (`desk_record_ticket_reply_text`), so
   it shows in the Inbox with its delivery status; a reply that went by
   email instead is saved there as `email_fallback` ("Sent by email
-  instead").
+  instead") only once every audience's email went out. When the text and
+  the email both fail, or the text fails and there is nobody to email, the
+  reply shows as not delivered in the admin Ticket chat. Try again runs the
+  same checks and delivery again, or only emails the remaining audience
+  when one already got it (see "Reply delivery and Done notice retries" in
+  `docs/domain/tickets.md`).
 - Client emails (replies, Done notices, and these fallbacks) go to the
   organization's portal members plus its primary contact email from Client
   setup, deduplicated ignoring case (`listClientEmails`), so a client
-  created without a portal invite still gets them. Inbound email accepts
+  created without a portal invite still gets them. A failed lookup is an
+  error, never an empty list. Inbound email accepts
   replies only from active portal members (admin senders are refused;
   see `docs/domain/tickets.md`), so the desk sends one email per
   audience (`DeskEmail.audience`): `portal` members get the reply
@@ -179,7 +185,9 @@ under way (not finished, claimed under 60 seconds ago, as the desk counts
 a claim in flight) and Status unknown after (`textChatDelivery`). A 2xx
 from Twilio with no usable MessageSid counts as an unknown outcome (the
 claim is kept), never "Not sent". Welcome texts, Done notices,
-Relay alerts and the auto-answer set no callback.
+Relay alerts and the auto-answer set no callback. A Ticket reply that never
+reached Twilio or Resend uses the same Not delivered and Try again pattern
+from `ticket_deliveries`.
 
 Follow-ups (`ticket_follow_ups`): the steps a new Ticket still owes after
 its transaction (triage, the Notion task, and for an older assignment the
@@ -201,6 +209,8 @@ cron (`/api/cron/notion-sync`, `resumeUnfinishedFollowUps`) resumes
 `assignment` and `convert` follow-ups left unfinished in the last 7 days.
 The cron runs `syncNotionTasks` first and gives the sweep a deadline inside
 `maxDuration`, so a slow sweep never delays closing Tickets done in Notion.
+Failed Done notices are retried under that same deadline, before the
+follow-ups (`retryFailedDoneNotices`).
 Any route that can run triage must be in `outputFileTracingIncludes` in
 `next.config.ts` (it reads `ticket-triage.md`).
 

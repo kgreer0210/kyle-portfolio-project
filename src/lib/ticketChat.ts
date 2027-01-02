@@ -7,14 +7,15 @@
  *   one collapsed card where the Ticket opened, and each text reply with
  *   its delivery status (from `text_conversation_messages`, joined by
  *   `ticket_message_id`; a Try again resend has no Ticket message and shows
- *   as its own text).
+ *   as its own text), and each reply that didn't reach the client (from
+ *   `ticket_deliveries`).
  * - `client` (the portal, #191): public messages only. Notes, triage,
  *   internal attachments, delivery status and conversation texts are never
  *   put in the timeline, whatever the caller passes.
  */
-import type { ChatAttachment, ChatChannel, ChatTimelineItem } from "@/components/crm/chat/types";
+import type { ChatAttachment, ChatChannel, ChatDelivery, ChatTimelineItem } from "@/components/crm/chat/types";
 import { chatItemTime, textChatDelivery, textDestinationLabel } from "@/lib/chatTimeline";
-import type { ConversationDeliveryStatus } from "@/lib/ticketDesk/ports";
+import type { ConversationDeliveryStatus, DeliveryFailure, DeliveryStatus } from "@/lib/ticketDesk/ports";
 import type { TicketChannel, TicketMessageVisibility } from "@/types/crm";
 
 export type TicketChatAudience = "admin" | "client";
@@ -55,6 +56,16 @@ export interface TicketChatTextRow {
   retried: boolean;
 }
 
+/** Admin only: what became of delivering one of Kyle's replies (`ticket_deliveries`). */
+export interface TicketChatDeliveryRow {
+  messageId: string;
+  status: DeliveryStatus;
+  failure: DeliveryFailure | null;
+  /** Some of the client's contacts got it. */
+  partlyEmailed: boolean;
+  updatedAt: string;
+}
+
 export interface TicketChatSource {
   ticket: {
     id: string;
@@ -71,6 +82,8 @@ export interface TicketChatSource {
   attachments: TicketChatAttachmentRow[];
   /** Admin only; ignored for the client. */
   texts?: TicketChatTextRow[];
+  /** Admin only; ignored for the client. */
+  deliveries?: TicketChatDeliveryRow[];
 }
 
 const priorityPattern = /^Priority:\s*([^—\-(]+?)\s*(?:—|-|\(|$)/m;
@@ -98,6 +111,38 @@ function attachmentsFor(rows: TicketChatAttachmentRow[], messageId: string | nul
     .map(({ id, fileName, sizeLabel, href }) => ({ id, fileName, sizeLabel, href }));
 }
 
+const deliveryFailureLabels: Record<DeliveryFailure, string> = {
+  email: "The email couldn't be sent",
+  recipients_lookup: "Couldn't look up the client's email",
+  text: "The text couldn't be sent and there's no email on file",
+};
+/** The same lease `desk_claim_ticket_delivery` gives a retry. */
+const DELIVERY_RETRY_LEASE_MS = 10 * 60 * 1000;
+
+/** What to show for a reply that didn't (fully) reach the client; null when nothing is wrong. */
+function replyChatDelivery(row: TicketChatDeliveryRow, now: Date): ChatDelivery | null {
+  const retry = { retryable: true, retryReply: true };
+  switch (row.status) {
+    case "failed":
+      return {
+        state: "not_delivered",
+        detail: row.partlyEmailed
+          ? "Some contacts didn't get the email"
+          : row.failure
+            ? deliveryFailureLabels[row.failure]
+            : null,
+        ...retry,
+      };
+    case "sending":
+      if (now.getTime() - Date.parse(row.updatedAt) < DELIVERY_RETRY_LEASE_MS) return { state: "sending" };
+      return { state: "unknown", detail: "It may not have reached the client", ...retry };
+    case "uncertain":
+      return { state: "unknown", detail: "It may not have reached the client", ...retry };
+    default:
+      return null;
+  }
+}
+
 /**
  * The Ticket's messages as a chat timeline for `audience`: the opening
  * message first, then (admin) the triage card, then everything else oldest
@@ -113,6 +158,9 @@ export function ticketChatTimeline(
   const attachments = admin ? source.attachments : source.attachments.filter((row) => row.visibility === "public");
   const texts = admin ? (source.texts ?? []) : [];
   const textByMessage = new Map(texts.flatMap((text) => (text.ticketMessageId ? [[text.ticketMessageId, text]] : [])));
+
+  const deliveries = admin && ticket.channel !== "logged" ? (source.deliveries ?? []) : [];
+  const deliveryByMessage = new Map(deliveries.map((row) => [row.messageId, row]));
 
   const openedTime = chatItemTime(`${ticket.id}:opened`, ticket.createdAt, options.now);
   const opener: ChatTimelineItem = {
@@ -169,6 +217,8 @@ export function ticketChatTimeline(
 
     const text = textByMessage.get(message.id);
     const delivery = text ? textChatDelivery(text, options.now) : null;
+    const recorded = deliveryByMessage.get(message.id);
+    const undelivered = recorded ? replyChatDelivery(recorded, options.now) : null;
     let channel: ChatChannel;
     if (text) channel = text.deliveryStatus === "email_fallback" ? "email" : "text";
     else channel = message.channel === "portal" ? ticket.channel : message.channel;
@@ -179,7 +229,7 @@ export function ticketChatTimeline(
       body: message.body,
       authorLabel: message.authorLabel,
       attachments: files,
-      delivery: delivery && text && delivery.retryable ? { ...delivery, retryId: text.id } : delivery,
+      delivery: undelivered ?? (delivery && text && delivery.retryable ? { ...delivery, retryId: text.id } : delivery),
     });
   }
 

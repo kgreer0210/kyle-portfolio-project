@@ -51,6 +51,8 @@ export interface ChatDelivery {
    * id (a Ticket reply's text). Defaults to the item's id.
    */
   retryId?: string;
+  /** Try again delivers the item's own Ticket reply again (`retryReplyDelivery`). */
+  retryReply?: boolean;
 }
 
 /**

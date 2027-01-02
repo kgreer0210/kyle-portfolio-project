@@ -20,6 +20,7 @@ import type {
   Clock,
   ConversationMessage,
   DeskMessage,
+  EmailAudience,
   DeskTicket,
   Mailer,
   NotionTaskStatus,
@@ -759,6 +760,83 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async releaseInboundEmailAlert(emailId) {
       const { error } = await supabase.from("inbound_email_alerts").delete().eq("email_id", emailId);
       if (error) throw safeOperationError("releaseInboundEmailAlert", error);
+    },
+
+    async recordDelivery(input) {
+      const { error } = await supabase.rpc("desk_record_ticket_delivery", {
+        p_ticket_id: input.ticketId,
+        p_message_id: input.messageId,
+        p_kind: input.kind,
+        p_status: input.status,
+        p_failure: input.failure,
+        p_emailed_audiences: input.emailedAudiences,
+        p_done_at: input.doneAt,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("recordDelivery", error);
+    },
+
+    async claimDelivery(input) {
+      const { data, error } = await supabase.rpc("desk_claim_ticket_delivery", {
+        p_ticket_id: input.ticketId,
+        p_message_id: "messageId" in input ? input.messageId : null,
+        p_delivery_id: "deliveryId" in input ? input.deliveryId : null,
+        p_max_attempts: "maxAttempts" in input ? input.maxAttempts : null,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("claimDelivery", error);
+      const row = ((data ?? []) as Array<{
+        out_status: string;
+        out_delivery_id: string;
+        out_attempt: number;
+        out_emailed_audiences: EmailAudience[] | null;
+        out_body: string | null;
+        out_done_at: string | null;
+      }>)[0];
+      switch (row?.out_status) {
+        case "claimed":
+          return {
+            status: "claimed",
+            deliveryId: row.out_delivery_id,
+            attempt: row.out_attempt,
+            emailedAudiences: row.out_emailed_audiences ?? [],
+            body: row.out_body,
+            doneAt: row.out_done_at,
+          };
+        case "in_flight":
+        case "not_retryable":
+        case "not_found":
+          return { status: row.out_status };
+        default:
+          throw safeOperationError("claimDelivery", null);
+      }
+    },
+
+    async finishDelivery(input) {
+      const { data, error } = await supabase.rpc("desk_finish_ticket_delivery", {
+        p_delivery_id: input.deliveryId,
+        p_attempt: input.attempt,
+        p_status: input.status,
+        p_failure: input.failure,
+        p_emailed_audiences: input.emailedAudiences,
+        p_at: input.at,
+      });
+      if (error) throw safeOperationError("finishDelivery", error);
+      return data === true;
+    },
+
+    async listFailedDoneNotices(input) {
+      const { data, error } = await supabase.rpc("desk_list_failed_done_notices", {
+        p_created_after: input.createdAfter,
+        p_updated_before: input.updatedBefore,
+        p_max_attempts: input.maxAttempts,
+        p_limit: input.limit,
+      });
+      if (error) throw safeOperationError("listFailedDoneNotices", error);
+      return ((data ?? []) as Array<{ out_delivery_id: string; out_ticket_id: string }>).map((row) => ({
+        deliveryId: row.out_delivery_id,
+        ticketId: row.out_ticket_id,
+      }));
     },
 
     async getOrganizationNotionClient(organizationId) {

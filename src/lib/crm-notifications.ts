@@ -5,7 +5,7 @@ import { getAdminNotificationEmails, getSiteUrl } from "@/lib/crm";
 import { buildReplyAddress, getInboundConfig } from "@/lib/inboundEmail";
 import { escapeHtml } from "@/lib/notifications";
 import { dedupeEmails } from "@/lib/emailAddresses";
-import { errorSummary, SafeOperationError } from "@/lib/safeError";
+import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
 import type { ClientEmailRecipients, EmailAudience } from "@/lib/ticketDesk/ports";
 
 /**
@@ -153,7 +153,8 @@ async function getOrganizationMemberEmails(organizationId: string) {
 
   const active: string[] = [];
   const disabled: string[] = [];
-  if (error || !data) {
+  if (error) throw safeOperationError("member email lookup", error);
+  if (!data) {
     return { active, disabled };
   }
 
@@ -263,7 +264,8 @@ export async function sendTicketReplyEmail(args: {
  * portal invite has only that). Deduplicated case-insensitively. Only
  * active portal members can reply by email, so everyone else (the primary
  * contact, unless a member uses that address, and disabled members) is a
- * direct contact.
+ * direct contact. A failed lookup throws: it must never pass for a client
+ * with nobody to email.
  */
 export async function listClientContactEmails(
   organizationId: string,
@@ -277,9 +279,7 @@ export async function listClientContactEmails(
       .eq("id", organizationId)
       .maybeSingle(),
   ]);
-  if (error) {
-    console.error("[crm-notifications] primary contact lookup failed:", errorSummary(error));
-  }
+  if (error) throw safeOperationError("primary contact lookup", error);
   const primary = String(
     (organization as { primary_contact_email?: string | null } | null)?.primary_contact_email ?? "",
   ).trim();

@@ -16,7 +16,10 @@ import type {
   ClaimSendState,
   ConversationMessage,
   TextDeliveryStatus,
+  DeliveryStatus,
   DeskConfig,
+  EmailAudience,
+  NewDelivery,
   DeskEmail,
   DeskMessage,
   DeskTicket,
@@ -62,6 +65,14 @@ export interface FakeContactPhone {
   /** Client setup's texting switch for the number; on unless set false. */
   textingEnabled?: boolean;
 }
+
+export type FakeDelivery = Omit<NewDelivery, "status" | "at"> & {
+  id: string;
+  status: DeliveryStatus;
+  attempt: number;
+  createdAt: string;
+  updatedAt: string;
+};
 
 export interface InMemoryTicketStore extends TicketStore {
   readonly organizations: Map<string, FakeOrganization>;
@@ -140,6 +151,12 @@ export interface InMemoryTicketStore extends TicketStore {
   readonly smsConsents: TextKeywordConsent[];
   /** Contact numbers that got their Client setup welcome text, with when. */
   readonly welcomeTexts: Map<string, string>;
+  /** Delivery outcomes of replies and Done notices (`ticket_deliveries`), oldest first. */
+  readonly deliveries: FakeDelivery[];
+  /** Make the client email recipient lookup fail, as a lost database connection would. */
+  failClientEmailLookup: boolean;
+  /** Make recording a delivery outcome fail. */
+  failDeliveryRecord: boolean;
   readonly tickets: Map<string, DeskTicket>;
   readonly messages: DeskMessage[];
   readonly attachments: Array<Omit<AttachFilesInput, "files"> & { fileNames: string[] }>;
@@ -171,6 +188,7 @@ export interface InMemoryTicketStore extends TicketStore {
 
 export function createInMemoryTicketStore(): InMemoryTicketStore {
   const organizations = new Map<string, FakeOrganization>();
+  const deliveries: FakeDelivery[] = [];
   const contactPhones: FakeContactPhone[] = [];
   const inboundTexts: InMemoryTicketStore["inboundTexts"] = [];
   const relayAlerts: RelayAlert[] = [];
@@ -486,6 +504,9 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     failOptOutLookup: false,
     beforeConversationTextCheck: null,
     failNextFollowUpClaim: false,
+    deliveries,
+    failClientEmailLookup: false,
+    failDeliveryRecord: false,
     outboundTexts,
     followUps,
     organizations,
@@ -652,6 +673,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async listClientEmails(organizationId) {
+      if (store.failClientEmailLookup) throw new Error("connection to the database lost");
       const organization = organizations.get(organizationId);
       const portalMembers = dedupeEmails(organization?.memberEmails ?? []);
       const members = new Set(portalMembers.map((email) => email.toLowerCase()));
@@ -1140,6 +1162,91 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       inboundEmailAlerts.delete(emailId);
     },
 
+    async recordDelivery({ at, ...input }) {
+      // Mirrors desk_record_ticket_delivery.
+      if (store.failDeliveryRecord) throw new Error("connection to the database lost");
+      if (input.messageId && deliveries.some((row) => row.messageId === input.messageId)) return;
+      const row: FakeDelivery = {
+        ...input,
+        emailedAudiences: [...input.emailedAudiences],
+        id: `delivery-${deliveries.length + 1}`,
+        attempt: 1,
+        createdAt: at,
+        updatedAt: at,
+      };
+      if (row.kind === "done") {
+        const earlier = deliveries.filter((entry) => entry.ticketId === row.ticketId && entry.kind === "done");
+        if (earlier.some((entry) => Date.parse(entry.doneAt!) > Date.parse(row.doneAt!))) {
+          if (row.status === "failed") row.status = "cancelled";
+        } else {
+          for (const entry of earlier) {
+            if (entry.status === "failed") Object.assign(entry, { status: "cancelled", updatedAt: at });
+          }
+        }
+      }
+      deliveries.push(row);
+    },
+
+    async claimDelivery(input) {
+      // Mirrors desk_claim_ticket_delivery. No awaits: nothing interleaves.
+      const row = deliveries.find(
+        (entry) =>
+          entry.ticketId === input.ticketId &&
+          ("messageId" in input
+            ? entry.kind === "reply" && entry.messageId === input.messageId
+            : entry.kind === "done" && entry.id === input.deliveryId),
+      );
+      if (!row) return { status: "not_found" };
+      if (row.status === "sending" && (row.kind === "done" || Date.parse(input.at) - Date.parse(row.updatedAt) < 600_000)) {
+        return { status: "in_flight" };
+      }
+      let body: string | null = null;
+      if ("messageId" in input) {
+        if (!["failed", "uncertain", "sending"].includes(row.status)) return { status: "not_retryable" };
+        const message = messages.find((entry) => entry.id === row.messageId);
+        if (!message || message.visibility !== "public" || message.isSystem) return { status: "not_retryable" };
+        body = message.body;
+      } else {
+        if (row.status !== "failed" || row.attempt >= input.maxAttempts) return { status: "not_retryable" };
+        const ticket = tickets.get(row.ticketId);
+        if (ticket?.status !== "done" || ticket.doneAt !== row.doneAt) {
+          Object.assign(row, { status: "cancelled", updatedAt: input.at });
+          return { status: "not_retryable" };
+        }
+      }
+      Object.assign(row, { status: "sending", attempt: row.attempt + 1, updatedAt: input.at });
+      return {
+        status: "claimed",
+        deliveryId: row.id,
+        attempt: row.attempt,
+        emailedAudiences: [...row.emailedAudiences],
+        body,
+        doneAt: row.doneAt,
+      };
+    },
+
+    async finishDelivery({ deliveryId, attempt, at, ...outcome }) {
+      if (store.failDeliveryRecord) throw new Error("connection to the database lost");
+      const row = deliveries.find((entry) => entry.id === deliveryId);
+      if (!row || row.attempt !== attempt || row.status !== "sending") return false;
+      Object.assign(row, outcome, { emailedAudiences: [...outcome.emailedAudiences], updatedAt: at });
+      return true;
+    },
+
+    async listFailedDoneNotices({ createdAfter, updatedBefore, maxAttempts, limit }) {
+      return deliveries
+        .filter(
+          (row) =>
+            row.kind === "done" &&
+            row.status === "failed" &&
+            Date.parse(row.createdAt) >= Date.parse(createdAfter) &&
+            Date.parse(row.updatedAt) <= Date.parse(updatedBefore) &&
+            row.attempt < maxAttempts,
+        )
+        .slice(0, limit)
+        .map((row) => ({ deliveryId: row.id, ticketId: row.ticketId }));
+    },
+
     async getOrganizationNotionClient(organizationId) {
       return organizations.get(organizationId)?.notionClientPageId ?? null;
     },
@@ -1368,6 +1475,8 @@ export interface RecordingMailer extends Mailer {
   readonly sent: DeskEmail[];
   /** Make every send fail, as Resend erroring would. */
   failing: boolean;
+  /** Audiences whose email Resend refuses (a 429: nothing was sent). */
+  refusing: EmailAudience[];
   /** Emails of one kind. */
   sentOf(kind: DeskEmail["kind"]): DeskEmail[];
 }
@@ -1377,10 +1486,12 @@ export function createRecordingMailer(): RecordingMailer {
   const fake: RecordingMailer = {
     sent,
     failing: false,
+    refusing: [],
     async send(email) {
       // Mirrors the Resend adapter: an email with nobody to send to is dropped.
       if (email.to.length === 0) return;
       if (fake.failing) throw new Error("Resend is down");
+      if (fake.refusing.includes(email.audience)) throw new SafeOperationError("ticket_email", undefined, 429);
       sent.push(email);
     },
     sentOf(kind) {

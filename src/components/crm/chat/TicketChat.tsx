@@ -155,22 +155,34 @@ export default function TicketChat({
     return { ok: true, notice: payload?.attachmentError ?? null };
   }
 
-  /** Try again on a text reply that wasn't delivered: a new text, then a refresh. */
-  async function retry(conversationMessageId: string) {
+  /**
+   * Try again on a reply that wasn't delivered, then a refresh: a text
+   * Twilio couldn't deliver goes out as a new text; a reply that never left
+   * is delivered again.
+   */
+  async function retry(id: string) {
     if (retryInFlight.current) return;
     retryInFlight.current = true;
     setRetryError(null);
+    const retryReply = items.some((item) => item.id === id && item.kind === "kyle_message" && item.delivery?.retryReply);
     try {
-      const response = await fetch(`/api/admin/inbox/${encodeURIComponent(organizationId)}/retry`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationMessageId }),
-      });
+      const response = await fetch(
+        retryReply
+          ? `/api/admin/tickets/${encodeURIComponent(ticketId)}/retry-delivery`
+          : `/api/admin/inbox/${encodeURIComponent(organizationId)}/retry`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(retryReply ? { messageId: id } : { conversationMessageId: id }),
+        },
+      );
       if (response.ok) {
         router.refresh();
       } else {
         const payload = (await response.json().catch(() => null)) as { error?: string } | null;
         setRetryError(payload?.error ?? "Something went wrong. Try again.");
+        // A refused or failed retry may still have changed the reply's state.
+        if (retryReply) router.refresh();
       }
     } catch {
       setRetryError("I couldn't reach the server. Check the connection and try again.");

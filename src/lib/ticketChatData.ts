@@ -4,7 +4,8 @@
  * - `admin`: pass the signed-in admin's connection
  *   (`requireAdminUser().supabase`). Reads every message and attachment,
  *   and the Ticket's texts in `text_conversation_messages` (admin-only by
- *   RLS) for delivery status and where a reply would be texted.
+ *   RLS) for delivery status and where a reply would be texted, and
+ *   `ticket_deliveries` (admin-only by RLS) for replies that weren't delivered.
  * - `client` (the portal, #191): pass the client's own connection, after
  *   checking the Ticket is theirs. Only public messages and attachments are
  *   queried, the conversation tables never are, and author names come from
@@ -23,10 +24,11 @@ import {
   ticketChatTimeline,
   ticketReplyDestination,
   type TicketChatAudience,
+  type TicketChatDeliveryRow,
   type TicketChatMessageRow,
   type TicketChatTextRow,
 } from "@/lib/ticketChat";
-import type { ConversationDeliveryStatus } from "@/lib/ticketDesk/ports";
+import type { ConversationDeliveryStatus, DeliveryFailure, DeliveryStatus } from "@/lib/ticketDesk/ports";
 import type { TicketChannel, TicketMessageVisibility } from "@/types/crm";
 
 /** The Ticket's fields the chat needs (`select("*")`; the caller has the rest). */
@@ -75,7 +77,7 @@ export async function loadTicketChat(
     .eq("ticket_id", ticket.id);
   if (!admin) attachmentsQuery = attachmentsQuery.eq("visibility", "public");
 
-  const [messages, attachments, texts, opener] = await Promise.all([
+  const [messages, attachments, texts, opener, deliveries] = await Promise.all([
     messagesQuery.order("created_at", { ascending: true }),
     attachmentsQuery.order("created_at", { ascending: true }),
     admin
@@ -90,6 +92,14 @@ export async function loadTicketChat(
     ticket.created_by
       ? resolveTicketAuthors([ticket.created_by]).then((authors) => authors.get(ticket.created_by!) ?? null)
       : Promise.resolve(null),
+    admin
+      ? supabase
+          .from("ticket_deliveries")
+          .select("message_id, status, failure, emailed_audiences, updated_at")
+          .eq("ticket_id", ticket.id)
+          .eq("kind", "reply")
+          .in("status", ["failed", "uncertain", "sending"])
+      : Promise.resolve({ data: [], error: null }),
   ]);
 
   // An empty thread must never pass for "no replies yet": fail loudly,
@@ -98,6 +108,7 @@ export async function loadTicketChat(
   // Summaries only: a raw Supabase error can echo a phone number or a text.
   if (attachments.error) console.error("Ticket chat attachments error:", errorSummary(attachments.error));
   if (texts.error) console.error("Ticket chat texts error:", errorSummary(texts.error));
+  if (deliveries.error) console.error("Ticket chat deliveries error:", errorSummary(deliveries.error));
 
   const messageRows = (messages.data ?? []) as unknown as Array<{
     id: string;
@@ -168,6 +179,22 @@ export async function loadTicketChat(
     retried: retried.has(row.id),
   }));
 
+  const chatDeliveries: TicketChatDeliveryRow[] = (
+    (deliveries.data ?? []) as Array<{
+      message_id: string;
+      status: DeliveryStatus;
+      failure: DeliveryFailure | null;
+      emailed_audiences: string[] | null;
+      updated_at: string;
+    }>
+  ).map((row) => ({
+    messageId: row.message_id,
+    status: row.status,
+    failure: row.failure,
+    partlyEmailed: (row.emailed_audiences ?? []).length > 0,
+    updatedAt: row.updated_at,
+  }));
+
   const items = ticketChatTimeline(
     {
       ticket: {
@@ -188,6 +215,7 @@ export async function loadTicketChat(
         href: row.signedUrl,
       })),
       texts: admin ? chatTexts : [],
+      deliveries: admin ? chatDeliveries : [],
     },
     { audience: options.audience, now: options.now ?? new Date() },
   );

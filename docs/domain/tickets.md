@@ -6,8 +6,8 @@ Every Ticket event goes through the ticket desk (`src/lib/ticketDesk/`). It
 owns the Ticket state and notification rules; routes only authenticate,
 validate input, and call a desk entry point (`createPortalTicket`,
 `receiveClientText`, `receiveKylePhoneText`, `createLoggedTicket`,
-`recordClientReply`, `alertUnsavedEmailReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
-`resumeUnfinishedFollowUps`, `sendText`, `welcomeContactNumber`,
+`recordClientReply`, `alertUnsavedEmailReply`, `recordKyleReply`, `retryReplyDelivery`, `setTicketState`, `syncNotionTasks`,
+`resumeUnfinishedFollowUps`, `retryFailedDoneNotices`, `sendText`, `welcomeContactNumber`,
 `resendWelcomeText`, `assignUnmatchedText`, `ignoreUnmatchedText`, and for
 the Inbox `replyInConversation`, `dismissPendingTexts`,
 `convertPendingTexts`, `attachPendingTexts`, `retryText` and
@@ -105,6 +105,44 @@ set `number` from code.
 `tickets.created_by` is null for Tickets with no client author (Text and
 Logged).
 
+### Reply delivery and Done notice retries
+
+The desk records what became of each public reply Kyle posts and of each
+Done notice in `ticket_deliveries`. Admins can read that table, only the
+service role writes it, and clients never see it. It holds the outcome and
+which email audiences got the message, never an address or content.
+`deliverToClient` in `desk.ts` is the one delivery path for first tries and
+retries, so every guard is checked each time. Replies go through
+`deliverKyleReply`, and anything delivery needs must come from the saved
+reply so a retry has it too.
+
+A failed recipient lookup throws in `listClientContactEmails` and is
+recorded as a failure, as is a refused email to either audience. The reply
+stays saved and the route still answers `201`. A client with nobody to
+reach is recorded as `no_recipients`. Logged tickets, internal notes and
+copies of a client's own reply get no record, and messages from before this
+table have none. If the outcome itself can't be saved after two tries, that
+is only logged.
+
+The admin Ticket chat shows a failed reply as Not delivered with Try again.
+When the provider may have taken it (`providerOutcomeUncertain`), it shows
+Status unknown with Try again.
+`POST /api/admin/tickets/[ticketId]/retry-delivery` calls `retryReplyDelivery`,
+which claims the retry atomically (`desk_claim_ticket_delivery`), so a
+double-click sends once. The retry skips audiences already emailed. A retry
+whose request died can be tried again after 10 minutes.
+
+The daily cron (`/api/cron/notion-sync`) retries Done notices that
+definitely failed, after the Notion sync and inside the sweep's deadline
+(`retryFailedDoneNotices`). Each notice gets at most three retries within 7
+days, at least an hour after its last try, and a run takes at most 20. A
+notice is retried only while the Ticket is still in that same Done, and is
+cancelled otherwise. The claim makes sure two runs never send it twice. A
+notice whose text or email may have gone out is never retried
+automatically, a retry whose text may have gone out stops without emailing,
+and a retry whose request died is never taken over. Apply
+`20270102194030_ticket_deliveries.sql` before deploying this code.
+
 ## Logged tickets
 
 A Logged ticket (Channel `logged`) is one Kyle creates from a text sent to his
@@ -122,7 +160,8 @@ see GLOSSARY.md). Admin may set any of the three. A public client reply on a
 Waiting-on-client or Done Ticket reopens it to Open (`statusAfterReply` in
 `src/lib/ticketDesk/rules.ts`). The only status message a client gets is one Done
 notice when a Ticket moves to Done (a text for Text Tickets, otherwise an
-email). Nothing nudges or
+email). A Done notice that definitely failed is retried by the daily cron
+(see "Reply delivery and Done notice retries"). Nothing nudges or
 auto-resolves Tickets. The portal's open view is Open plus Waiting on client.
 
 New client tickets are triaged after creation (the desk's `followUp`, run with
