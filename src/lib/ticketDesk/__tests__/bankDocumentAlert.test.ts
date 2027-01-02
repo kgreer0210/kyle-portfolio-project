@@ -30,7 +30,7 @@ describe("ticket desk: Relay alert for a Bank document", () => {
     ]);
   });
 
-  it("sends and logs nothing when Kyle's phone opted out", async () => {
+  it("texts and logs nothing, and stays undelivered, when Kyle's phone opted out and no fallback is set", async () => {
     const { desk, store, sms, clock } = createTestDesk();
     await store.recordTextKeywordConsent({
       phoneE164: testKylePhone,
@@ -45,12 +45,12 @@ describe("ticket desk: Relay alert for a Bank document", () => {
       organizationName: "Acme",
     });
 
-    expect(outcome).toBe("not_due");
+    expect(outcome).toBe("failed");
     expect(alertsToKyle(sms)).toEqual([]);
     expect(store.relayAlerts).toEqual([]);
   });
 
-  it("sends nothing without Kyle's phone configured", async () => {
+  it("texts nothing, and stays undelivered, without Kyle's phone or a fallback", async () => {
     const { desk, sms } = createTestDesk({ kylePersonalPhone: null });
 
     expect(
@@ -59,7 +59,7 @@ describe("ticket desk: Relay alert for a Bank document", () => {
         organizationId: "org-1",
         organizationName: "Acme",
       }),
-    ).toBe("not_due");
+    ).toBe("failed");
     expect(sms.sent).toEqual([]);
   });
 });

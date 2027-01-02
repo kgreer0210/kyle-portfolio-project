@@ -22,15 +22,12 @@ describe("resolveTriagedPriority", () => {
 });
 
 describe("resolveTriagedCategory", () => {
-  it("fills a blank category regardless of confidence", () => {
-    expect(resolveTriagedCategory(null, "hosting", "low")).toBe("hosting");
+  it("fills a blank category", () => {
+    expect(resolveTriagedCategory(null, "hosting")).toBe("hosting");
   });
 
-  it("overrides an explicit choice only with high confidence", () => {
-    expect(resolveTriagedCategory("website", "hosting", "high")).toBe("hosting");
-    expect(resolveTriagedCategory("website", "hosting", "medium")).toBe(
-      "website",
-    );
+  it("keeps a category Kyle already set", () => {
+    expect(resolveTriagedCategory("website", "hosting")).toBe("website");
   });
 });
 

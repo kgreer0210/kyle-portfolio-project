@@ -422,11 +422,12 @@ export function createSupabaseBankDocumentStore(supabase: SupabaseClient): BankD
       if (error) throw safeOperationError("bankReleaseAdminUploadSweep", error);
     },
 
-    async listUnalertedDocuments() {
+    async listUnalertedDocuments(uploadedAfter) {
       const { data, error } = await supabase
         .from("bank_documents")
         .select("id, organization_id")
         .is("alerted_at", null)
+        .gte("uploaded_at", uploadedAfter)
         .order("uploaded_at", { ascending: true })
         .limit(100);
       if (error) throw safeOperationError("bankListUnalerted", error);

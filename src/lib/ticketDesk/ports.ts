@@ -199,6 +199,10 @@ export type ClientTextIntakeResult =
   | { status: "rerouted" };
 
 export interface TicketStore {
+  /**
+   * Save a new Ticket together with its unfinished `new_ticket` follow-up,
+   * in one transaction (production: the `tickets_record_follow_up` trigger).
+   */
   createTicket(input: NewTicket): Promise<DeskTicket>;
   getTicket(ticketId: string): Promise<DeskTicket | null>;
   /**
@@ -235,12 +239,20 @@ export interface TicketStore {
    * Apply a patch. With `expectedStatus`, only applies if the Ticket is still
    * in that state (so a race can't apply a change twice); with
    * `expectedRevision`, only if the Ticket hasn't changed at all since it
-   * was read. Returns whether the patch was applied.
+   * was read; with `expectedTriageFields`, only if its priority and
+   * category still hold those values (checked in the same statement as
+   * the write). A patch that moves a Ticket out of Done marks its Notion
+   * task's reset as pending in the same transaction. Returns whether the
+   * patch was applied.
    */
   updateTicket(
     ticketId: string,
     patch: TicketPatch,
-    options?: { expectedStatus?: TicketStatus; expectedRevision?: string },
+    options?: {
+      expectedStatus?: TicketStatus;
+      expectedRevision?: string;
+      expectedTriageFields?: Pick<DeskTicket, "priority" | "category">;
+    },
   ): Promise<boolean>;
   /**
    * Who client emails go to: the organization's portal members plus its
@@ -445,7 +457,7 @@ export interface TicketStore {
   recordNotionTaskCreated(ticketId: string, taskId: string): Promise<void>;
   /**
    * The create's outcome is unknown (a timeout, or a claim whose request
-   * died): mark it so Kyle is told once. Returns false when it was already
+   * died): mark it, after telling Kyle, so he is told once. Returns false when it was already
    * marked or the task's ID is known.
    */
   markNotionTaskCreateUncertain(ticketId: string, at: string): Promise<boolean>;
@@ -516,6 +528,28 @@ export interface TicketStore {
   finishRelayAlert(alertId: string, providerMessageId: string | null): Promise<void>;
   /** Forget a pending alert that was never sent (Kyle's phone opted out). */
   discardRelayAlert(alertId: string): Promise<void>;
+
+  // Relay alert deliveries: one record per alert that no follow-up retries.
+
+  /**
+   * Record an alert as `sending` (attempt 1) right before it is sent.
+   * `claimed` is false, writing nothing, when its subject already has a
+   * record; `delivery` is then that record.
+   */
+  startRelayDelivery(alert: RelayAlertDraft, at: string): Promise<{ claimed: boolean; delivery: RelayDelivery }>;
+  /**
+   * Take an `owed` delivery for one more attempt (it becomes `sending`).
+   * Null when it isn't owed any more or someone else took it.
+   */
+  claimRelayDelivery(deliveryId: string, at: string): Promise<RelayDelivery | null>;
+  /** Record how that attempt ended. Applies only while that attempt is `sending`. */
+  finishRelayDelivery(
+    delivery: Pick<RelayDelivery, "id" | "attempts">,
+    outcome: RelayDeliveryOutcome,
+    at: string,
+  ): Promise<void>;
+  /** `owed` deliveries made since `createdAfter`, oldest first. */
+  listOwedRelayDeliveries(createdAfter: string, limit: number): Promise<RelayDelivery[]>;
   // Unmatched texts (#172). Admin-only data: never shown to clients.
 
   /**
@@ -559,7 +593,7 @@ export interface TicketStore {
     at: string;
   }): Promise<AssignUnmatchedTextsOutcome>;
 
-  // Follow-up a new Ticket owes after its transaction (an assignment).
+  // Follow-up a new Ticket owes after its transaction.
 
   /**
    * Claim a Ticket's unfinished follow-up: only when nobody holds a live
@@ -575,7 +609,26 @@ export interface TicketStore {
    */
   saveTicketFollowUpTriage(ticketId: string, triage: FollowUpTriage): Promise<void>;
   /**
-   * Ticket IDs of assignment and convert follow-ups that are not done, that nobody
+   * Record that a follow-up's Relay alert is about to be sent. Returns false,
+   * recording nothing, when an earlier attempt is recorded or it is settled.
+   */
+  startTicketFollowUpAlert(ticketId: string): Promise<boolean>;
+  /**
+   * Record how that attempt ended: `settled` (never sent again) or `failed`
+   * (nothing went out, so the attempt is cleared and the alert stays owed).
+   */
+  settleTicketFollowUpAlert(ticketId: string, outcome: "settled" | "failed"): Promise<void>;
+  /**
+   * Whether the Relay alert log holds an alert about the new Ticket itself
+   * (no message) that Twilio took. A pending one doesn't count: the
+   * follow-up's own attempt mark covers any of its sends that may have
+   * gone out.
+   */
+  hasNewTicketAlert(ticketId: string): Promise<boolean>;
+  /** What a `new_ticket` follow-up triages with when it is resumed. */
+  getNewTicketTriageContext(ticket: DeskTicket): Promise<NewTicketTriageContext>;
+  /**
+   * Ticket IDs of assignment, convert and `new_ticket` follow-ups that are not done, that nobody
    * holds a live claim on, and that were made within `withinDays` (the
    * daily sweep). Rows of the retired `split` kind are never listed.
    */
@@ -659,6 +712,12 @@ export interface TicketStore {
     title: string;
     at: string;
   }): Promise<PendingGroupConversion>;
+  /**
+   * The bodies of the texts Convert moved into `ticketId`, oldest first
+   * (the opener, then the rest). Texts that joined or were added to the
+   * Ticket later, and Kyle's replies, are left out.
+   */
+  listConvertedTexts(ticketId: string): Promise<string[]>;
   /**
    * Add to Ticket, in one transaction (`desk_attach_pending_texts`) under
    * the client's intake lock: the group's texts in no Ticket yet join
@@ -765,12 +824,27 @@ export type NotionTaskCreateClaim =
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
   ticketId: string;
-  /** `assignment`: an Unmatched assignment. `convert`: Convert to Ticket (no welcome text). */
-  kind: "assignment" | "convert";
+  /**
+   * `assignment`: an Unmatched assignment. `convert`: Convert to Ticket (no
+   * welcome text). `new_ticket`: any other new Ticket (Portal, Logged), the
+   * only kind that owes Kyle a Relay alert.
+   */
+  kind: "assignment" | "convert" | "new_ticket";
   /** An assignment that newly saved the number: welcome it. */
   welcomePhone: string | null;
   /** Saved once triage ran, for a resume after it. */
   triage: FollowUpTriage | null;
+  /**
+   * The new Ticket's Relay alert. `attempted`: a send started and its
+   * outcome was never recorded, so it may have gone out.
+   */
+  kyleAlert: "owed" | "attempted" | "settled";
+}
+
+export interface NewTicketTriageContext {
+  billingType: BillingType | null;
+  /** Names of the files the Ticket was opened with. */
+  attachmentNames: string[];
 }
 
 export type ClientTextAuthorization =
@@ -833,7 +907,7 @@ export interface TicketNotionTask {
   taskId: string;
   status: NotionTaskStatus;
   /**
-   * Non-null while a client's reopen still has to set the task back to To
+   * Non-null while a reopen still has to set the task back to To
    * do. Written with the reopen itself, so the Notion sync never finishes
    * the reopened Ticket from the task's old Done; it identifies that
    * reopen, so clearing it never clears a newer one.
@@ -883,6 +957,52 @@ export interface RelayAlert {
   providerMessageId: string | null;
 }
 
+/** A Relay alert before it is sent. */
+export type RelayAlertDraft = Omit<RelayAlert, "providerMessageId" | "sentAt">;
+
+/**
+ * `sending`: an attempt is under way, or its request died mid-send, so it
+ * may have gone out. `owed`: nothing went out; the daily sweep tries again.
+ * `abandoned`: every attempt failed.
+ */
+export type RelayDeliveryState = "sending" | "owed" | "delivered" | "uncertain" | "abandoned";
+
+export type RelayDeliveryOutcome =
+  | { state: "delivered"; via: "text" | RelayFallbackChannel }
+  | { state: "owed" | "uncertain" | "abandoned" };
+
+/** Whether one Relay alert reached Kyle (`relay_alert_deliveries`). */
+export interface RelayDelivery {
+  id: string;
+  alert: RelayAlertDraft;
+  state: RelayDeliveryState;
+  attempts: number;
+  createdAt: string;
+}
+
+/** Where a Relay alert goes when it can't be texted. Both reach only Kyle. */
+export type RelayFallbackChannel = "email" | "discord";
+
+export interface RelayFallbackAlert {
+  /** The same for every attempt at one alert, so a provider that can sends it once. */
+  key: string;
+  subject: string;
+  text: string;
+  /** The admin link. */
+  url: string;
+}
+
+/**
+ * Kyle's fallback channels. The adapter holds the recipients: the desk
+ * can't address anyone else through it.
+ */
+export interface RelayFallback {
+  /** The configured channels, in the order to try them. Empty when there are none. */
+  readonly channels: readonly RelayFallbackChannel[];
+  /** Throws on failure; see `providerOutcomeUncertain`. */
+  send(channel: RelayFallbackChannel, alert: RelayFallbackAlert): Promise<void>;
+}
+
 export interface TriageEmailSummary {
   summary: string;
   appliedPriority: TicketPriority;
@@ -896,7 +1016,8 @@ export interface TriageEmailSummary {
 
 /**
  * Every email the desk sends. The adapter renders it; the desk picks who
- * gets it. Kyle gets no Ticket emails: Relay alerts reach his phone instead.
+ * gets it. Kyle gets none of these: Relay alerts reach his phone, or
+ * `RelayFallback` when they can't be texted.
  */
 export type DeskEmail =
   | {
@@ -969,6 +1090,11 @@ export interface NotionTasks {
 
 export interface TriageRequest {
   ticket: DeskTicket;
+  /**
+   * What to analyze in place of `ticket.description`: every text of the
+   * Pending group a converted Ticket was opened from.
+   */
+  description?: string;
   billingType: BillingType | null;
   attachmentNames: string[];
 }
@@ -979,9 +1105,19 @@ export interface TriageAnalysis {
   hasScope: boolean;
 }
 
-/** Analyze a new Ticket. May return null or throw; the desk tolerates both. */
+/**
+ * What one analysis came to: the analysis; `null` when triage is off
+ * (nothing to retry); `"failed"` when it ran and failed (a follow-up stays
+ * open and tries again).
+ */
+export type TriageOutcome = TriageAnalysis | "failed" | null;
+
+/**
+ * Analyze a new Ticket. A throw counts as `"failed"`; the desk tolerates
+ * every outcome. `abortSignal` fires when the desk stops waiting.
+ */
 export interface Triage {
-  analyze(request: TriageRequest): Promise<TriageAnalysis | null>;
+  analyze(request: TriageRequest, abortSignal?: AbortSignal): Promise<TriageOutcome>;
 }
 
 export interface Clock {
@@ -993,8 +1129,8 @@ export interface DeskConfig {
   adminEmails: string[];
   /**
    * Kyle's personal phone (E.164), where Relay alerts go. His texts to the
-   * Business number get one auto-answer, never relayed. Null turns Relay
-   * alerts off.
+   * Business number get one auto-answer, never relayed. With null, Relay
+   * alerts go straight to the fallback.
    */
   kylePersonalPhone: string | null;
   /** The site's absolute URL (`NEXT_PUBLIC_SITE_URL`), for admin links in alerts. */
@@ -1011,6 +1147,8 @@ export interface DeskPorts {
   store: TicketStore;
   mailer: Mailer;
   sms: SmsGateway;
+  /** Absent: no fallback for Relay alerts. */
+  relayFallback?: RelayFallback;
   notion: NotionTasks;
   triage: Triage;
   clock: Clock;

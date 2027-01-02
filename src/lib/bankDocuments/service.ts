@@ -196,8 +196,8 @@ export interface BankDocumentStore {
     documentPath: string | null;
   } | null>;
   releaseAdminUploadSweep(uploadId: string): Promise<void>;
-  /** Received documents whose Relay alert hasn't gone out. */
-  listUnalertedDocuments(): Promise<Array<{ id: string; organizationId: string }>>;
+  /** Documents received since `uploadedAfter` whose Relay alert isn't recorded as gone out. */
+  listUnalertedDocuments(uploadedAfter: string): Promise<Array<{ id: string; organizationId: string }>>;
   markAlerted(documentId: string, now: string): Promise<void>;
 }
 
@@ -216,8 +216,14 @@ export interface BankFileStorage {
   signedDownloadUrl(path: string, fileName: string, seconds: number): Promise<string>;
 }
 
-/** The desk's Relay alert outcomes; only "failed" is retried. */
+/**
+ * The desk's Relay alert outcomes; only "failed" stays unrecorded. The desk
+ * sends each document's alert at most once and retries a failed one itself.
+ */
 export type BankAlertOutcome = "sent" | "failed" | "uncertain" | "not_due";
+
+/** A day longer than the desk retries a failed alert, so its last outcome is still recorded. */
+const ALERT_SWEEP_WINDOW_MS = 8 * 24 * 60 * 60 * 1000;
 
 export interface BankDocumentAlerts {
   /** Never throws (the desk's Relay alert). */
@@ -715,7 +721,8 @@ export function createBankDocumentService(ports: BankDocumentPorts) {
           store.releaseAdminUploadSweep(listed.id),
         );
       }
-      for (const document of await store.listUnalertedDocuments()) {
+      const uploadedAfter = new Date(now.getTime() - ALERT_SWEEP_WINDOW_MS).toISOString();
+      for (const document of await store.listUnalertedDocuments(uploadedAfter)) {
         await alertOnce(document.id, document.organizationId);
       }
       return { removed };

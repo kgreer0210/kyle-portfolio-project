@@ -1634,6 +1634,8 @@ begin
     assert false, 'follow-up triage: an array must be refused';
   exception when check_violation then null;
   end;
+  -- The insert trigger already recorded one for this Portal Ticket.
+  delete from public.ticket_follow_ups where ticket_id = '00000000-0000-0000-0000-0000000000f6';
   insert into public.ticket_follow_ups (ticket_id, kind, triage)
   values ('00000000-0000-0000-0000-0000000000f6', 'assignment', '{"summary": null, "flags": ["urgent"]}');
 end $$;
@@ -2812,6 +2814,143 @@ begin
     where organization_id = '00000000-0000-0000-0000-00000000c0c2') = array['+14785553101'],
     'save race: a fresh save applies';
 end $$;
+
+-- 34. Every new Portal Ticket and Logged ticket gets a follow-up in the
+--     same transaction (20270102193020_new_ticket_follow_ups.sql).
+insert into auth.users (id, email)
+values ('00000000-0000-0000-0000-0000000f3b01', 'member@follow-ups.example.test');
+insert into public.profiles (id, email, role)
+values ('00000000-0000-0000-0000-0000000f3b01', 'member@follow-ups.example.test', 'client');
+insert into public.organizations (id, name, slug)
+values ('00000000-0000-0000-0000-0000000f3c01', 'Initech', 'initech-follow-ups'),
+       ('00000000-0000-0000-0000-0000000f3c02', 'Hooli', 'hooli-follow-ups');
+insert into public.organization_members (organization_id, user_id)
+values ('00000000-0000-0000-0000-0000000f3c01', '00000000-0000-0000-0000-0000000f3b01');
+
+-- 34a. The desk's own inserts (service role) record an unclaimed follow-up.
+set role service_role;
+do $$
+declare
+  v_channel public.ticket_channel;
+  v_ticket uuid;
+  v_row public.ticket_follow_ups%rowtype;
+  v_claim jsonb;
+begin
+  foreach v_channel in array array['portal', 'logged', 'email']::public.ticket_channel[] loop
+    insert into public.tickets (organization_id, created_by, channel, title, description)
+    values ('00000000-0000-0000-0000-0000000f3c01', null, v_channel, 'Desk ' || v_channel, 'x')
+    returning id into v_ticket;
+
+    select * into v_row from public.ticket_follow_ups where ticket_id = v_ticket;
+    assert found, v_channel || ': a follow-up is recorded with the Ticket';
+    assert v_row.kind = 'new_ticket', v_channel || ': kind new_ticket';
+    assert v_row.claimed_at is null and v_row.done_at is null and v_row.welcome_phone is null
+      and v_row.kyle_alert_attempted_at is null and v_row.kyle_alerted_at is null,
+      v_channel || ': the follow-up starts untouched';
+
+    v_claim := public.desk_claim_ticket_follow_up(v_ticket);
+    assert v_claim ->> 'kind' = 'new_ticket', v_channel || ': the desk claims it';
+    assert public.desk_claim_ticket_follow_up(v_ticket) is null, v_channel || ': claimed once';
+
+    -- The desk's alert marks.
+    update public.ticket_follow_ups set kyle_alert_attempted_at = now()
+    where ticket_id = v_ticket and kyle_alert_attempted_at is null and kyle_alerted_at is null;
+    assert found, v_channel || ': the alert attempt is recorded';
+    update public.ticket_follow_ups set claimed_at = now() - interval '11 minutes' where ticket_id = v_ticket;
+    v_claim := public.desk_claim_ticket_follow_up(v_ticket);
+    assert v_claim ->> 'kyle_alert_attempted_at' is not null, v_channel || ': a resume sees the attempt';
+  end loop;
+
+  -- Text Tickets get theirs from the function that opens them.
+  insert into public.tickets (organization_id, created_by, channel, title, description)
+  values ('00000000-0000-0000-0000-0000000f3c01', null, 'text', 'Desk text', 'x')
+  returning id into v_ticket;
+  assert not exists (select 1 from public.ticket_follow_ups where ticket_id = v_ticket),
+    'text: left to desk_convert_pending_texts';
+
+  -- A transaction that rolls back leaves neither.
+  begin
+    insert into public.tickets (organization_id, created_by, channel, title, description)
+    values ('00000000-0000-0000-0000-0000000f3c01', null, 'portal', 'Rolled back', 'x')
+    returning id into v_ticket;
+    raise exception 'undo' using errcode = 'P0001';
+  exception when raise_exception then null;
+  end;
+  assert not exists (select 1 from public.ticket_follow_ups where ticket_id = v_ticket),
+    'rollback: no follow-up';
+end $$;
+reset role;
+
+-- 34b. A member's direct insert gets one too, without any access to it.
+set role authenticated;
+set request.jwt.claims = '{"sub":"00000000-0000-0000-0000-0000000f3b01","role":"authenticated"}';
+set request.jwt.claim.sub = '00000000-0000-0000-0000-0000000f3b01';
+insert into public.tickets (organization_id, created_by, channel, title, description)
+values ('00000000-0000-0000-0000-0000000f3c01', '00000000-0000-0000-0000-0000000f3b01',
+  'text', 'Member insert', 'x');
+do $$
+begin
+  begin
+    perform 1 from public.ticket_follow_ups;
+    assert false, 'member: reading follow-ups must be refused';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    update public.ticket_follow_ups set done_at = now();
+    assert false, 'member: closing follow-ups must be refused';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    insert into public.tickets (organization_id, created_by, title, description)
+    values ('00000000-0000-0000-0000-0000000f3c02', '00000000-0000-0000-0000-0000000f3b01', 'Not mine', 'x');
+    assert false, 'member: another client''s Ticket must be refused';
+  exception when insufficient_privilege then null;
+  end;
+end $$;
+reset role;
+reset request.jwt.claims;
+reset request.jwt.claim.sub;
+
+do $$
+begin
+  assert (select f.kind from public.ticket_follow_ups f join public.tickets t on t.id = f.ticket_id
+    where t.title = 'Member insert' and t.channel = 'portal') = 'new_ticket',
+    'member insert: a follow-up is recorded';
+  assert (select count(*) from public.ticket_follow_ups f join public.tickets t on t.id = f.ticket_id
+    where t.organization_id in ('00000000-0000-0000-0000-0000000f3c01', '00000000-0000-0000-0000-0000000f3c02')) = 4,
+    'one follow-up per new Ticket';
+
+  assert not has_table_privilege('authenticated', 'public.ticket_follow_ups', 'select, insert, update, delete'),
+    'authenticated has no access to follow-ups';
+  assert not has_table_privilege('anon', 'public.ticket_follow_ups', 'select, insert, update, delete'),
+    'anon has no access to follow-ups';
+  assert not exists (select 1 from pg_policies where schemaname = 'public' and tablename = 'ticket_follow_ups'),
+    'follow-ups have no RLS policy';
+  assert not has_function_privilege('authenticated', 'public.record_new_ticket_follow_up()', 'execute'),
+    'authenticated cannot call the trigger function';
+  assert not has_function_privilege('anon', 'public.record_new_ticket_follow_up()', 'execute'),
+    'anon cannot call the trigger function';
+  assert (select prosecdef and proconfig = array['search_path=""'] from pg_proc
+    where oid = 'public.record_new_ticket_follow_up()'::regprocedure),
+    'the trigger function is security definer with a fixed search_path';
+end $$;
+
+-- 34c. A Ticket is never saved without its follow-up.
+alter table public.ticket_follow_ups
+  add constraint refuse_new_ticket_for_test check (kind <> 'new_ticket') not valid;
+set role service_role;
+do $$
+begin
+  begin
+    insert into public.tickets (organization_id, created_by, channel, title, description)
+    values ('00000000-0000-0000-0000-0000000f3c01', null, 'logged', 'No follow-up', 'x');
+    assert false, 'atomic: the insert must fail';
+  exception when check_violation then null;
+  end;
+  assert not exists (select 1 from public.tickets where title = 'No follow-up'), 'atomic: no Ticket';
+end $$;
+reset role;
+alter table public.ticket_follow_ups drop constraint refuse_new_ticket_for_test;
 
 \o
 select 'ticket_desk database tests passed';

@@ -88,6 +88,8 @@ async function sendEmail(args: {
   text: string;
   replyTo?: string;
   idempotencyKey?: string;
+  /** Give up waiting after this long. */
+  timeoutMs?: number;
   /**
    * Throw a content-free SafeOperationError when Resend refuses the send
    * (not when email is simply unconfigured), so a caller that must know
@@ -117,7 +119,12 @@ async function sendEmail(args: {
       text: args.text,
       ...(args.replyTo ? { replyTo: args.replyTo } : {}),
     },
-    args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : undefined,
+    args.idempotencyKey || args.timeoutMs
+      ? {
+          ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
+          ...(args.timeoutMs ? { signal: AbortSignal.timeout(args.timeoutMs) } : {}),
+        }
+      : undefined,
   );
 
   if (error) {
@@ -138,6 +145,53 @@ async function sendEmail(args: {
   }
 
   return true;
+}
+
+/** Who gets a Relay alert by email: the admin addresses, else the business inbox. */
+export function relayFallbackEmailRecipients(): string[] {
+  if (!process.env.RESEND_API_KEY) return [];
+  const admins = getAdminNotificationEmails();
+  return admins.length > 0 ? admins : [BUSINESS_EMAIL];
+}
+
+/**
+ * A Relay alert that couldn't be texted, emailed to Kyle. One-way like the
+ * text: no reply address. Throws a SafeOperationError unless Resend took it.
+ */
+export async function sendRelayFallbackEmail(args: {
+  subject: string;
+  text: string;
+  url: string;
+  idempotencyKey: string;
+  timeoutMs: number;
+}) {
+  const operation = "relay_fallback";
+  const footer = "This alert came by email because it couldn't be texted. Use the link to answer from the admin.";
+  try {
+    const sent = await sendEmail({
+      operation,
+      throwOnFailure: true,
+      to: relayFallbackEmailRecipients(),
+      subject: toEmailSubject(args.subject),
+      html: `
+      <p>${escapeHtml(args.text).replace(/\n/g, "<br />")}</p>
+      <p style="margin:24px 0;">
+        <a href="${escapeHtml(args.url)}" style="display:inline-block;padding:12px 20px;border-radius:9999px;background:#0b3c6b;color:#ffffff;text-decoration:none;font-weight:600;">Open in the admin</a>
+      </p>
+      <p style="font-size:12px;color:#6b7280;">${escapeHtml(footer)}</p>
+    `,
+      text: `${args.text}\n\nOpen in the admin: ${args.url}\n\n${footer}`,
+      idempotencyKey: args.idempotencyKey,
+      timeoutMs: args.timeoutMs,
+    });
+    if (!sent) throw new SafeOperationError(operation, undefined, 503);
+  } catch (error) {
+    // 409: Resend already has this idempotency key, so an email may be out.
+    if (error instanceof SafeOperationError && error.status === 409) {
+      throw new SafeOperationError(operation, error.code);
+    }
+    throw error;
+  }
 }
 
 /**

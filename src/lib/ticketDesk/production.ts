@@ -11,6 +11,7 @@ import {
   sendTicketReplyEmail,
 } from "@/lib/crm-notifications";
 import { createNotionTasks, getNotionConfig } from "@/lib/notionTasks";
+import { createRelayFallback } from "@/lib/relayFallback";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { uploadTicketAttachments } from "@/lib/ticket-attachments";
 import { errorSummary, SafeOperationError, safeOperationError } from "@/lib/safeError";
@@ -23,6 +24,8 @@ import type {
   DeskTicket,
   Mailer,
   NotionTaskStatus,
+  RelayDelivery,
+  RelayDeliveryState,
   TextContact,
   TicketFollowUp,
   FollowUpTriage,
@@ -106,6 +109,27 @@ function toTicketRow(patch: TicketPatch) {
   if (patch.lastActivityAt !== undefined) row.last_activity_at = patch.lastActivityAt;
   if (patch.aiTriagedAt !== undefined) row.ai_triaged_at = patch.aiTriagedAt;
   return row;
+}
+
+function toRelayDelivery(row: Record<string, unknown>): RelayDelivery {
+  const id = (column: string) => (row[column] as string | null) ?? undefined;
+  const conversationMessageId = id("conversation_message_id");
+  const unmatchedTextId = id("unmatched_text_id");
+  const bankDocumentId = id("bank_document_id");
+  return {
+    id: row.id as string,
+    alert: {
+      ticketId: id("ticket_id") ?? null,
+      messageId: id("message_id") ?? null,
+      ...(conversationMessageId ? { conversationMessageId } : {}),
+      ...(unmatchedTextId ? { unmatchedTextId } : {}),
+      ...(bankDocumentId ? { bankDocumentId } : {}),
+      body: row.body as string,
+    },
+    state: row.state as RelayDeliveryState,
+    attempts: Number(row.attempts),
+    createdAt: row.created_at as string,
+  };
 }
 
 export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore {
@@ -214,6 +238,11 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       }
       if (options?.expectedRevision) {
         query = query.eq("updated_at", options.expectedRevision);
+      }
+      if (options?.expectedTriageFields) {
+        const { priority, category } = options.expectedTriageFields;
+        query = query.eq("priority", priority);
+        query = category === null ? query.is("category", null) : query.eq("category", category);
       }
       const { data, error } = await query.select("id").maybeSingle();
       if (error) throw safeOperationError("updateTicket", error);
@@ -672,7 +701,22 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         kind: row.kind as TicketFollowUp["kind"],
         welcomePhone: (row.welcome_phone as string | null) ?? null,
         triage: toFollowUpTriage(row.triage),
+        kyleAlert:
+          row.kyle_alerted_at != null ? "settled" : row.kyle_alert_attempted_at != null ? "attempted" : "owed",
       };
+    },
+
+    async listConvertedTexts(ticketId) {
+      // The order `desk_convert_pending_texts` moved them in.
+      const { data, error } = await supabase
+        .from("text_conversation_messages")
+        .select("body")
+        .eq("ticket_id", ticketId)
+        .eq("pending_state", "converted")
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true });
+      if (error) throw safeOperationError("list converted texts", error);
+      return (data ?? []).map((row) => row.body as string);
     },
 
     async saveTicketFollowUpTriage(ticketId, triage) {
@@ -683,6 +727,60 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("saveTicketFollowUpTriage", error);
     },
 
+    async startTicketFollowUpAlert(ticketId) {
+      const { data, error } = await supabase
+        .from("ticket_follow_ups")
+        .update({ kyle_alert_attempted_at: new Date().toISOString() })
+        .eq("ticket_id", ticketId)
+        .is("kyle_alert_attempted_at", null)
+        .is("kyle_alerted_at", null)
+        .select("ticket_id")
+        .maybeSingle();
+      if (error) throw safeOperationError("startTicketFollowUpAlert", error);
+      return Boolean(data);
+    },
+
+    async settleTicketFollowUpAlert(ticketId, outcome) {
+      const { error } = await supabase
+        .from("ticket_follow_ups")
+        .update(outcome === "settled" ? { kyle_alerted_at: new Date().toISOString() } : { kyle_alert_attempted_at: null })
+        .eq("ticket_id", ticketId)
+        .is("kyle_alerted_at", null);
+      if (error) throw safeOperationError("settleTicketFollowUpAlert", error);
+    },
+
+    async hasNewTicketAlert(ticketId) {
+      const { data, error } = await supabase
+        .from("relay_alerts")
+        .select("id")
+        .eq("ticket_id", ticketId)
+        .is("message_id", null)
+        .not("provider_message_id", "is", null)
+        .limit(1);
+      if (error) throw safeOperationError("hasNewTicketAlert", error);
+      return (data ?? []).length > 0;
+    },
+
+    async getNewTicketTriageContext(ticket) {
+      const [organization, files] = await Promise.all([
+        supabase.from("organizations").select("billing_type").eq("id", ticket.organizationId).maybeSingle(),
+        supabase
+          .from("ticket_attachments")
+          .select("file_name")
+          .eq("ticket_id", ticket.id)
+          .eq("visibility", "public")
+          .is("message_id", null)
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true }),
+      ]);
+      const error = organization.error ?? files.error;
+      if (error) throw safeOperationError("getNewTicketTriageContext", error);
+      return {
+        billingType: (organization.data?.billing_type as BillingType | null) ?? null,
+        attachmentNames: (files.data ?? []).map((row) => row.file_name as string),
+      };
+    },
+
     async listUnfinishedTicketFollowUps(withinDays) {
       const now = Date.now();
       const leaseCutoff = new Date(now - 10 * 60 * 1000).toISOString();
@@ -690,8 +788,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       const { data, error } = await supabase
         .from("ticket_follow_ups")
         .select("ticket_id")
-        // Assignments and converts: a `split` (the retired Relay `#new`) is never resumed.
-        .in("kind", ["assignment", "convert"])
+        // A `split` (the retired Relay `#new`) is never resumed.
+        .in("kind", ["assignment", "convert", "new_ticket"])
         .is("done_at", null)
         .gte("created_at", createdCutoff)
         .or(`claimed_at.is.null,claimed_at.lt.${leaseCutoff}`)
@@ -860,6 +958,53 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
     async discardRelayAlert(alertId) {
       const { error } = await supabase.from("relay_alerts").delete().eq("id", alertId).eq("pending", true);
       if (error) throw safeOperationError("discardRelayAlert", error);
+    },
+
+    async startRelayDelivery(alert, at) {
+      const { data, error } = await supabase.rpc("desk_start_relay_delivery", {
+        p_ticket_id: alert.ticketId,
+        p_message_id: alert.messageId,
+        p_conversation_message_id: alert.conversationMessageId ?? null,
+        p_unmatched_text_id: alert.unmatchedTextId ?? null,
+        p_bank_document_id: alert.bankDocumentId ?? null,
+        p_body: alert.body,
+        p_at: at,
+      });
+      if (error || !data) throw safeOperationError("startRelayDelivery", error);
+      const row = data as Record<string, unknown>;
+      return { claimed: row.claimed === true, delivery: toRelayDelivery(row) };
+    },
+
+    async claimRelayDelivery(deliveryId, at) {
+      const { data, error } = await supabase.rpc("desk_claim_relay_delivery", { p_id: deliveryId, p_at: at });
+      if (error) throw safeOperationError("claimRelayDelivery", error);
+      return data ? toRelayDelivery(data as Record<string, unknown>) : null;
+    },
+
+    async finishRelayDelivery({ id, attempts }, outcome, at) {
+      const { error } = await supabase
+        .from("relay_alert_deliveries")
+        .update({
+          state: outcome.state,
+          delivered_via: outcome.state === "delivered" ? outcome.via : null,
+          updated_at: at,
+        })
+        .eq("id", id)
+        .eq("attempts", attempts)
+        .eq("state", "sending");
+      if (error) throw safeOperationError("finishRelayDelivery", error);
+    },
+
+    async listOwedRelayDeliveries(createdAfter, limit) {
+      const { data, error } = await supabase
+        .from("relay_alert_deliveries")
+        .select("*")
+        .eq("state", "owed")
+        .gte("created_at", createdAfter)
+        .order("created_at", { ascending: true })
+        .limit(limit);
+      if (error) throw safeOperationError("listOwedRelayDeliveries", error);
+      return (data ?? []).map((row) => toRelayDelivery(row));
     },
 
     async recordUnmatchedText(input) {
@@ -1111,18 +1256,19 @@ export const resendMailer: Mailer = {
 /** The OpenRouter triage. No scope is known since Projects were retired. */
 export function createOpenRouterTriage(): Triage {
   return {
-    async analyze({ ticket, billingType, attachmentNames }) {
+    async analyze({ ticket, description, billingType, attachmentNames }, abortSignal) {
       const triage = await triageTicket({
         type: ticket.type,
         title: ticket.title,
-        description: ticket.description,
+        description: description ?? ticket.description,
         clientPriority: ticket.priority,
         clientCategory: ticket.category,
         organizationName: ticket.organizationName,
         billingType,
         attachmentNames,
-      });
-      return triage ? { triage, hasScope: false } : null;
+      }, abortSignal);
+      if (triage === null || triage === "failed") return triage;
+      return { triage, hasScope: false };
     },
   };
 }
@@ -1138,6 +1284,7 @@ export function createProductionTicketDesk() {
     mailer: resendMailer,
     // Logs instead of sending unless SMS_GATEWAY_MODE=live (A2P approval).
     sms: createTwilioSmsGateway(twilio),
+    relayFallback: createRelayFallback(),
     notion: createNotionTasks(getNotionConfig(), { siteUrl: getSiteUrl() }),
     triage: createOpenRouterTriage(),
     clock: systemClock,

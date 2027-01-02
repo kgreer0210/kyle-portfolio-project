@@ -129,7 +129,12 @@ are no live updates. Every action is a route under
   transaction (`desk_convert_pending_texts`, under the client's intake
   lock). The Ticket opens at the first text's received time (its opener),
   with the convert as its last activity. No client message and no alert. Triage and the Notion task run
-  after the response as a `convert` follow-up (below).
+  after the response as a `convert` follow-up (below). The Ticket's
+  description is its first text alone, so triage reads every text the
+  Convert moved into the Ticket, oldest first (`listConvertedTexts`), on
+  the first run and on any resume. Texts that joined or were added later
+  and Kyle's replies are left out. If those texts can't be read, triage
+  counts as failed and is run again.
 - `attach` → `attachPendingTexts`: Add to Ticket moves the same texts into
   one of that client's Tickets (`desk_attach_pending_texts`). A
   Waiting-on-client or Done Ticket reopens to Open, and a Done one's Notion
@@ -179,32 +184,76 @@ claim is kept), never "Not sent". Welcome texts, Done notices,
 Relay alerts and the auto-answer set no callback.
 
 Follow-ups (`ticket_follow_ups`): the steps a new Ticket still owes after
-its transaction (triage, the Notion task, and for an older assignment the
-welcome text). A Convert makes a `convert` one. Unmatched assignments no
+its transaction (triage, the Notion task, for a Portal Ticket Kyle's Relay
+alert, and for an older assignment the
+welcome text). A Convert makes a `convert` one. Every Ticket on another
+Channel gets a `new_ticket` one from an AFTER INSERT trigger
+(`tickets_record_follow_up`), in the same transaction as the Ticket. The
+trigger is security definer with a fixed `search_path`, so a member's
+direct insert records one too while `ticket_follow_ups` stays service-role
+only. Tickets from before that trigger have none. The desk claims it after
+the response; if the claim fails, the daily cron runs it. Unmatched assignments no
 longer make one, so only assignments from before the Inbox have
 `assignment` rows; `split` rows (the retired Relay `#new`) are never
 resumed. Follow-ups are claimed with `desk_claim_ticket_follow_up` (a
 10-minute lease). Triage's result is saved on the follow-up
 (`ticket_follow_ups.triage`) before the Ticket is marked triaged, so a
-resume after triage still has the Notion summary. The follow-up is marked
+resume after triage still has the Notion summary. A resume keeps any
+priority or category Kyle set on the Ticket meanwhile (see the triage rules
+in `docs/domain/tickets.md`). The triage port tells
+triage that is off from triage that failed: `null` means off
+(`OPENROUTER_API_KEY` is unset), and `"failed"` or a throw means the model
+call failed, took longer than 20 seconds or returned unusable output. A
+resumed `new_ticket` follow-up reads the client's billing type and the
+names of the files the Ticket opened with; if that read fails, triage
+counts as failed. The follow-up is marked
 done only when triage ran (a failed run or save leaves the Ticket untriaged
-and is run again; triage that is off counts as done) and the Notion task
-and welcome text didn't fail; otherwise it stays open. A provider error
+and is run again; triage that is off counts as done) and the Relay alert,
+the Notion task
+and welcome text didn't fail; otherwise it stays open. Each Channel keeps
+its behavior on a resume: only a `new_ticket` follow-up on a Channel that
+alerts (`sendsRelayAlert`) sends a Relay alert, with the saved triage
+flags, and a Logged ticket stays silent. That alert's attempt is recorded
+before the send (`kyle_alert_attempted_at`) and settled after it
+(`kyle_alerted_at`, in `alertKyleAboutNewTicket`). An alert that
+definitely didn't go out has its attempt cleared and is sent by a later
+run. An alert counts as gone out only when Twilio or a fallback channel
+took it (see "When a Relay alert can't be texted"), so one that reached
+Kyle on no channel stays owed, even when no channel is configured. The
+Notion task is created regardless. One that may have gone out, including
+an attempt a died request left with no outcome, is never sent again. Before
+sending, the desk also checks `relay_alerts`: an alert about the Ticket
+itself that Twilio took settles the follow-up's alert without another send.
+That covers a Portal Ticket the earlier code opened and alerted about
+between the migration that added the trigger and the deploy that uses it.
+A `pending` row there doesn't count. When a text definitely didn't go out
+and the log couldn't record that, the row stays pending while the
+follow-up's attempt is cleared, so the alert is still owed. The follow-up's
+own attempt mark is what keeps its uncertain sends from going out again.
+The cost is that a Relay alert the earlier code left pending in that window
+may reach Kyle twice, because a lost alert is worse. A provider error
 whose outcome is unknown (`providerOutcomeUncertain` in `rules.ts`: a
 timeout, a lost connection, or a 408/500/502/504) counts as possibly done,
 never as failed. Converting the same texts again (or assigning such an
 older Unmatched text again) resumes the unfinished steps, and the daily
 cron (`/api/cron/notion-sync`, `resumeUnfinishedFollowUps`) resumes
-`assignment` and `convert` follow-ups left unfinished in the last 7 days.
+`assignment`, `convert` and `new_ticket` follow-ups left unfinished in the
+last 7 days, whether or not Notion sync is on.
 The cron runs `syncNotionTasks` first and gives the sweep a deadline inside
 `maxDuration`, so a slow sweep never delays closing Tickets done in Notion.
+The sweep starts no follow-up after 180 of the cron's 300 seconds. One
+follow-up takes at most about 70 seconds (20 seconds of triage, then the
+Relay alert beside the Notion task and its notice, 20 seconds a call and
+5 for each fallback channel), so the last one still finishes and the rest
+wait for the next run.
 Any route that can run triage must be in `outputFileTracingIncludes` in
 `next.config.ts` (it reads `ticket-triage.md`).
 
 ## Relay alerts and Kyle's phone (ADR-0003)
 
-Kyle gets no Ticket emails. His personal phone (`KYLE_PERSONAL_PHONE`) gets
-Relay alerts only; he replies from the admin. Alerts go out for:
+Kyle gets no routine Ticket emails: an email or Discord message reaches him
+only when a Relay alert can't be texted (below). His personal phone
+(`KYLE_PERSONAL_PHONE`) gets Relay alerts only; he replies from the admin. Alerts go out for:
 
 - A client's text to the Business number, joined or Pending:
   `[#12 Acme · Jane Doe] can you swap the hero image?` (the Ticket number
@@ -231,10 +280,10 @@ alert is logged in `relay_alerts` (Ticket, message, Pending text
 `conversation_message_id` or `unmatched_text_id`, text, time sent, Twilio
 SID; admins read, service role writes). The row is written as `pending`
 right before the send (`startRelayAlert`; if that write fails nothing is
-sent) and finished with Twilio's answer after it (`finishRelayAlert`). An
+texted) and finished with Twilio's answer after it (`finishRelayAlert`). An
 alert the gateway didn't send (`SMS_GATEWAY_MODE` not `live`) or Twilio
 refused is logged for the record; one suppressed because Kyle's phone
-opted out is not. Without `KYLE_PERSONAL_PHONE`, no alerts are sent.
+opted out is not. Without `KYLE_PERSONAL_PHONE`, no alerts are texted.
 
 A text from `KYLE_PERSONAL_PHONE` to the Business number
 (`receiveKylePhoneText`) never reaches a client:
@@ -251,6 +300,50 @@ The Relay reply path (replying to an alert by text, with plain, `#12`,
 `#new` and IGNORE routing) is retired. `relay_replies` and its rows stay as
 read-only history, and `desk_split_text`, `desk_post_relay_reply` and
 `desk_ignore_unmatched_text_by_relay` stay in the database, uncalled.
+
+### When a Relay alert can't be texted
+
+An alert that definitely wasn't texted goes to Kyle another way
+(`sendRelayAlert` in `desk.ts`, adapters in `src/lib/relayFallback.ts`).
+That covers a disabled or partly configured gateway, a missing
+`KYLE_PERSONAL_PHONE`, Kyle's phone having opted out or texting off, a
+failed opt-out check or log write, and a refusal from Twilio. The text
+itself still obeys every opt-out rule. An alert that may have gone out on
+any channel is never sent again, on that channel or another.
+
+The desk tries email first (`RESEND_API_KEY`), to the addresses in
+`CONTACT_EMAIL` and `CRM_ADMIN_EMAILS`, or the business inbox when both are
+unset. If email isn't configured or Resend refuses it, the desk tries
+Discord (`DISCORD_WEBHOOK_URL`). Each call is limited to 5 seconds. The
+adapter holds the recipients, so a fallback never reaches a client. It is
+one-way like the text and carries no reply address. This applies to every
+Relay alert and to the notice about a Notion task that may not exist.
+
+What a fallback carries (`relayFallbackContent` in `rules.ts`):
+
+- Email carries the alert's own lines and link, with phone numbers
+  removed, because `/privacy` excludes mobile numbers from sharing with
+  service providers. An Unmatched text's email therefore only says that
+  one arrived.
+- Discord carries a fixed, generic sentence and the admin link, with no
+  names, excerpt or triage flags.
+- Neither carries internal notes, the triage summary, or the reason the
+  text wasn't sent, which could reveal an opt-out.
+
+An alert that reached Kyle on no channel is retried, including when no
+channel is configured. A new Ticket's alert and the Notion notice are
+retried only by that Ticket's follow-up. Every other alert has one row per
+subject in `relay_alert_deliveries` (service role only), recorded as
+`sending` before the send. Only a row marked `owed` is tried again: the
+daily cron (`/api/cron/notion-sync`, `retryFailedRelayAlerts`) claims each
+one after the Notion sync and before follow-ups, up to 50 a run. It tries
+the text and then the fallbacks again. An alert gets at most 5 attempts
+(`RELAY_DELIVERY_MAX_ATTEMPTS`) within 7 days and is then left alone. A
+row left `sending` by a request that died is never sent again. If the row
+can't be recorded, a client message's or text's alert is still tried once,
+and a Bank document's waits for its sweep. A request that dies between
+saving a message and recording its alert sends none. Apply
+`20270102193030_relay_alert_deliveries.sql` before deploying this code.
 
 ## Unmatched texts
 
@@ -304,8 +397,8 @@ logged with `unmatched_text_id`.
   in the same transaction as the consent row (`desk_record_text_keyword`),
   so a retried webhook records once. The keyword lists are in
   `src/lib/ticketDesk/rules.ts` (`carrierKeyword`) and match Twilio's.
-- This includes `KYLE_PERSONAL_PHONE`: his STOP stops his Relay alerts
-  until his START.
+- This includes `KYLE_PERSONAL_PHONE`: his STOP stops texted Relay alerts
+  until his START, and they go by email or Discord meanwhile.
 - The desk never texts an opted-out number, or one saved with texting off
   (`texting_enabled = false`, status `texting_off`): replies, Done notices, the welcome text, and any future text. Every desk
   text goes through `sendText` (or the guarded gateway inside

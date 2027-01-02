@@ -80,7 +80,8 @@ _Avoid_: Resolved, closed, in progress
 **Relay alert**:
 A text to Kyle's personal phone announcing a new Ticket, a client message,
 an **Unmatched text**, or a **Bank document** that arrived, with a link to
-it in the admin (never the document itself). It is one-way: Kyle
+it in the admin (never the document itself). When it can't be texted, it
+reaches Kyle by email or Discord instead. It is one-way: Kyle
 replies from the admin, never by texting back.
 _Avoid_: Notification (too broad), forward
 

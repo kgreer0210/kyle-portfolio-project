@@ -8,7 +8,7 @@ validate input, and call a desk entry point (`createPortalTicket`,
 `receiveClientText`, `receiveKylePhoneText`, `createLoggedTicket`,
 `recordClientReply`, `recordKyleReply`, `setTicketState`, `syncNotionTasks`,
 `resumeUnfinishedFollowUps`, `sendText`, `welcomeContactNumber`,
-`resendWelcomeText`, `assignUnmatchedText`, `ignoreUnmatchedText`, and for
+`retryFailedRelayAlerts`, `resendWelcomeText`, `assignUnmatchedText`, `ignoreUnmatchedText`, and for
 the Inbox `replyInConversation`, `dismissPendingTexts`,
 `convertPendingTexts`, `attachPendingTexts`, `retryText` and
 `recordTextDelivery`). Do not add state or
@@ -72,7 +72,9 @@ check `messagesClient(channel)` in `src/lib/ticketDesk/rules.ts`, so no
 reply delivery (email or SMS) or Done notice reaches the
 client, including a Done set from Notion. It is still triaged, gets a Notion
 task through the desk's `startNotionTask` (its task ID is saved like any
-other Ticket's), and shows in the client's portal history. Kyle logs one from
+other Ticket's), and shows in the client's portal history. Both run as a
+durable follow-up, and a resume keeps the same rules: no Relay alert and
+no message to the client. Kyle logs one from
 the admin quick-add screen, `/admin/tickets/new`, opened directly or through
 the Android share sheet (see Admin workspace).
 
@@ -87,7 +89,24 @@ auto-resolves Tickets. The portal's open view is Open plus Waiting on client.
 New client tickets are triaged after creation (the desk's `followUp`, run with
 Next's `after()`). AI may add an internal-only analysis note, raise priority,
 infer category, and add flags to Kyle's first Relay alert. A triage failure must not block
-ticket creation. Never return internal notes to a client. The editable rubric
+ticket creation. The triage port reports a failure (`"failed"`, or a throw)
+apart from triage being off (`null`), so a durable follow-up retries only
+the failure (see "Inbox" in `docs/domain/texting.md`). The desk waits at
+most 20 seconds for the model (`TRIAGE_TIMEOUT_MS`). After that it aborts
+the call, ignores any later answer and counts triage as failed, so the
+Relay alert and the Notion task still go out and a later resume triages
+again. Every new Ticket's triage, Relay alert and Notion task run as such
+a follow-up, recorded in the same transaction as the Ticket. For a Ticket opened
+by Convert, triage reads every text of the Pending group that moved into
+it, so the Notion summary covers more than the first text. Every Ticket
+opens with normal priority and no category, so any other value before
+triage is Kyle's and is kept, on the first run and on a resume: triage
+raises only an untouched priority and fills only a blank category, however
+confident the model is. It reads both fields again after the model answers
+and writes only if they still hold what it read (`expectedTriageFields` on
+`updateTicket`, checked in the same statement), deciding again up to three
+times when Kyle edits in between. The note and the Relay alert flags show
+what was saved. Never return internal notes to a client. The editable rubric
 is `src/data/knowledge/ticket-triage.md`.
 
 ### Notion sync
@@ -96,17 +115,29 @@ Per ADR-0001, each new Ticket gets one task in the KYGR Solutions HQ Tasks
 database (`src/lib/notionTasks.ts`, plain `fetch`): Name is the Ticket title,
 Status (a select) is To do, Client relates to the organization's Notion Client
 page, and Notes holds the triage summary and the admin Ticket link. The desk
-creates it in `announceNewTicket`, the shared follow-up every new Ticket runs
-(Portal and Text); any new Ticket entry point must use it too. A Ticket
+creates it in `finishFollowUp`, the shared follow-up every new Ticket runs
+(Portal, Logged and Text). A Ticket saved through `createTicket` gets that
+follow-up from a database trigger; any new Ticket entry point must record
+one in the same transaction and run it the same way. A Ticket
 gets at most one task, even when Notion's answer is lost: the create is
 claimed in `ticket_notion_task_creates` right before the call, and the claim
-is given back only when Notion refused it. A task made whose link
+is given back only when Notion refused it. The client's Notion link is read
+before the claim is taken, so a failed read leaves no claim and a later run
+can still create the task. A task made whose link
 (`ticket_notion_tasks`) failed to save keeps its ID on the claim and is
 linked by a later run, never created again. A timeout, or a claim past the
 10-minute lease with no task ID, is unknown: the desk never creates again
-and texts Kyle once to check Notion. A client
+and tells Kyle once to check Notion. Like a Relay alert, that notice is
+texted, or sent by email or Discord when it can't be texted (see "When a
+Relay alert can't be texted" in `docs/domain/texting.md`). The claim is
+marked as noticed (`uncertain_at`) only after the notice is sent. If it
+definitely reached Kyle on no channel, including when none is configured,
+the claim stays unmarked and the follow-up stays open, so a later run
+sends it. A notice that may have gone out (a timeout) counts as sent. If
+marking fails after the send, a later run may tell him again. A client
 message on a Done Ticket (a portal or email reply, or a text that reopens it)
-sets the task back to To do. Nothing else syncs.
+sets the task back to To do, and so does Kyle moving a Done Ticket to Open
+or Waiting on client in the admin. Nothing else syncs.
 
 Done comes back by polling, not a webhook: `GET /api/cron/notion-sync`
 (Vercel Cron in `vercel.json`, `Authorization: Bearer $CRON_SECRET`, checked by
@@ -118,13 +149,20 @@ The Done, its status note and the task's Done marker
 (`ticket_notion_tasks.notion_status`) commit together
 (`desk_complete_ticket_from_notion`) before the notice goes out, so a
 client reply while the notice is sending reopens the Ticket and resets the
-marker, and nothing later in the run overwrites that. A client's reopen of
-a Done Ticket (`desk_post_ticket_reply`, `desk_attach_pending_texts`) marks
-the task's reset as pending (`ticket_notion_tasks.reset_pending`, a token
-for that reopen) in the same transaction. While it is set the sync never
+marker, and nothing later in the run overwrites that. Every reopen of
+a Done Ticket marks the task's reset as pending
+(`ticket_notion_tasks.reset_pending`, a token for that reopen) in the same
+transaction. A client's reopen does it in `desk_post_ticket_reply` and
+`desk_attach_pending_texts`. A database trigger
+(`tickets_mark_notion_reset_on_reopen`) does it for any write that moves a
+Ticket out of Done, which covers Kyle's reopen in the admin
+(`setTicketState`). The sync only ever moves a Ticket to Done, so its own
+changes never mark a reset. While it is set the sync never
 finishes the Ticket (Kyle may have closed it in the admin with the task
 already Done in Notion): it sets the task back to To do instead. The
-reopen's follow-up does the same reset. Both must claim it right before
+reopen's follow-up, and `setTicketState` right after Kyle's reopen, do the
+same reset, so a Done Kyle then sets in Notion before the next sync
+finishes the Ticket. Both must claim it right before
 calling Notion (`desk_claim_notion_task_reset`): the claim applies only if
 the marker still holds the value they read, the task's `task_revision`
 (bumped by a trigger on every change to its status or marker) is still the

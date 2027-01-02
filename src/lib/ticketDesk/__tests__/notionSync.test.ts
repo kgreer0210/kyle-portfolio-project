@@ -551,8 +551,11 @@ describe("ticket desk: only the current reset token's holder resets Notion", () 
 describe("ticket desk: a Notion reset is fenced on the task revision it read", () => {
   it("a poll that stalls after reading a Done marker never resets after another reset and a fresh Done", async () => {
     const { desk, store, notion, ticket, taskId } = await doneTicketWithTask();
-    // Kyle reopens in the admin: the marker still says Done, so a sync resets the task.
-    await desk.setTicketState({ ticketId: ticket.id, status: "open", actorId: "admin-1" });
+    // A Ticket reopened in the admin before such reopens marked a reset:
+    // the marker still says Done, so a sync resets the task.
+    const legacyReopen = () =>
+      store.tickets.set(ticket.id, { ...store.tickets.get(ticket.id)!, status: "open", doneAt: null });
+    legacyReopen();
     expect(store.notionTasks.get(ticket.id)).toMatchObject({ status: "Done", resetPending: null });
 
     // Poll A reads the task (Done marker, no pending reset), then stalls on
@@ -570,7 +573,7 @@ describe("ticket desk: a Notion reset is fenced on the task revision it read", (
         notion.setStatusInNotion(taskId, "Done");
         await desk.syncNotionTasks();
         expect(store.tickets.get(ticket.id)?.status).toBe("done");
-        await desk.setTicketState({ ticketId: ticket.id, status: "open", actorId: "admin-1" });
+        legacyReopen();
       }
       return status;
     };

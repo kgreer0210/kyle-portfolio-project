@@ -1,6 +1,7 @@
 import { Resend } from "resend";
 import { BUSINESS_EMAIL } from "@/data/contact";
 import { formatUsPhone } from "./chatContact";
+import { SafeOperationError } from "./safeError";
 import type { Qualification } from "./leadQualification";
 
 /* ------------------------------------------------------------------ */
@@ -496,4 +497,45 @@ export async function sendSmsConsentEmail(
       error instanceof Error ? error.name : "unknown",
     );
   }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Relay alert fallback                                               */
+/* ------------------------------------------------------------------ */
+
+export function isDiscordConfigured(): boolean {
+  return Boolean(process.env.DISCORD_WEBHOOK_URL);
+}
+
+/**
+ * Posts a Relay alert that couldn't be texted or emailed. The caller passes
+ * only a generic notice and an admin link. Throws a content-free
+ * SafeOperationError with Discord's status when refused; a timeout or lost
+ * connection throws without one.
+ */
+export async function sendRelayFallbackDiscord(
+  data: { text: string; url: string },
+  timeoutMs: number,
+): Promise<void> {
+  const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
+  if (!webhookUrl) throw new SafeOperationError("relay_fallback_discord", undefined, 503);
+  let url: URL;
+  try {
+    url = new URL(webhookUrl);
+  } catch {
+    throw new SafeOperationError("relay_fallback_discord", undefined, 400);
+  }
+  // Without wait=true Discord answers before saving, hiding failures.
+  url.searchParams.set("wait", "true");
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      content: `${data.text}\n${data.url}`,
+      allowed_mentions: { parse: [] },
+      flags: 4, // SUPPRESS_EMBEDS
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new SafeOperationError("relay_fallback_discord", undefined, response.status);
 }

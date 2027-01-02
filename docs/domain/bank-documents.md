@@ -140,12 +140,20 @@ hours.
 
 `[Acme] Bank document received` plus the link to the client's Bank documents
 tab (`formatBankDocumentAlert`), logged in `relay_alerts.bank_document_id`.
-Never the file or anything from it. A failed alert is retried: the
-document's `alerted_at` stays null until it goes out (or isn't due), and the
-next finish on that link or the daily sweep sends it again. Cleanup after
-recording never blocks the alert. Sent through the desk
+Never the file or anything from it. Sent through the desk
 (`alertBankDocumentReceived`), so it follows `SMS_GATEWAY_MODE` and Kyle's
-opt-out like every other alert.
+opt-out like every other alert. When it can't be texted, including while
+the gateway is disabled, it is emailed to Kyle with the same content, or
+posted to Discord without the client's name (see "When a Relay alert can't
+be texted" in `docs/domain/texting.md`).
+
+The desk sends each document's alert at most once and retries a failed one
+from `/api/cron/notion-sync`, up to 5 attempts within 7 days. The
+document's `alerted_at` stays null until the alert goes out or may have.
+The next finish on that link, or the daily sweep for documents received in
+the last 8 days, asks the desk again: that starts an alert that never
+started and otherwise only records how it stands. Cleanup after recording
+never blocks the alert.
 
 ### Admin routes
 
