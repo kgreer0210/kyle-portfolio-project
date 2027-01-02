@@ -8,6 +8,7 @@ import {
   maxTicketAttachmentsPerSubmission,
   validateAttachmentSelection,
 } from "@/lib/crm";
+import { attachTicketUploads } from "@/lib/browserTicketUpload";
 import { readTextStream } from "@/lib/readTextStream";
 import { useBodyScrollLock } from "@/lib/useBodyScrollLock";
 import ChatComposer, { type ChatComposerToolsApi, type ChatSendResult } from "./ChatComposer";
@@ -138,7 +139,8 @@ export default function TicketChat({
     const form = new FormData();
     form.set("body", body);
     form.set("visibility", mode === "note" ? "internal" : "public");
-    for (const file of files) form.append("attachments", file);
+    const uploadError = await attachTicketUploads(form, files, ticketId);
+    if (uploadError) return { ok: false, error: uploadError };
 
     let response: Response;
     try {
