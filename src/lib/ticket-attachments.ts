@@ -1,5 +1,8 @@
 import { maxTicketAttachmentBytes, ticketAttachmentBucket } from "@/lib/crm";
 import { createAdminSupabaseClient } from "@/lib/supabase";
+import { errorSummary, safeOperationError } from "@/lib/safeError";
+import { storedFileSize } from "@/lib/ticketUploadProduction";
+import { isStagedTicketFile, stagedFileBelongs, type TicketAttachmentFile } from "@/lib/ticketUploads";
 import type { TicketMessageVisibility } from "@/types/crm";
 
 function sanitizeFileName(name: string): string {
@@ -11,7 +14,7 @@ export async function uploadTicketAttachments(args: {
   ticketId: string;
   uploadedBy: string;
   visibility: TicketMessageVisibility;
-  files: File[];
+  files: TicketAttachmentFile[];
   messageId?: string;
 }) {
   const supabase = createAdminSupabaseClient();
@@ -34,21 +37,48 @@ export async function uploadTicketAttachments(args: {
     }
 
     const storagePath = `${args.organizationId}/${args.ticketId}/${args.messageId || "root"}/${crypto.randomUUID()}-${sanitizeFileName(file.name)}`;
-    const { error: uploadError } = await supabase.storage
-      .from(ticketAttachmentBucket)
-      .upload(storagePath, file, {
-        cacheControl: "3600",
-        upsert: false,
-        contentType: file.type || undefined,
-      });
+    const bucket = supabase.storage.from(ticketAttachmentBucket);
+    const staged = isStagedTicketFile(file) ? file : null;
+    let size = file.size;
 
-    if (uploadError) {
-      throw uploadError;
+    const discardMoved = async () => {
+      const { error } = await bucket.remove([storagePath]);
+      if (error) console.error("Moved ticket attachment removal failed:", errorSummary(error));
+    };
+
+    if (isStagedTicketFile(file)) {
+      if (!stagedFileBelongs(file, args)) throw safeOperationError("ticketUploadOwner", null);
+      // Moving consumes the staged file, so only one submit can take it.
+      const { error: moveError } = await bucket.move(file.staged.path, storagePath);
+      if (moveError) throw safeOperationError("ticketUploadMove", moveError);
+      // The upload URL outlives the move, so measure what actually moved.
+      try {
+        size = (await storedFileSize(bucket, storagePath)) ?? 0;
+        if (size <= 0 || size > maxTicketAttachmentBytes) {
+          throw safeOperationError("ticketUploadSize", null);
+        }
+      } catch (error) {
+        await discardMoved();
+        throw error;
+      }
+    } else {
+      const { error: uploadError } = await bucket
+        .upload(storagePath, file, {
+          cacheControl: "3600",
+          upsert: false,
+          contentType: file.type || undefined,
+        });
+
+      if (uploadError) {
+        throw uploadError;
+      }
     }
 
     const { data, error: insertError } = await supabase
       .from("ticket_attachments")
       .insert({
+        // The upload's ID is the row's, so an upload is attached only once.
+        ...(staged ? { id: staged.staged.uploadId } : {}),
         ticket_id: args.ticketId,
         organization_id: args.organizationId,
         message_id: args.messageId || null,
@@ -57,10 +87,16 @@ export async function uploadTicketAttachments(args: {
         storage_path: storagePath,
         file_name: file.name,
         mime_type: file.type || null,
-        file_size: file.size,
+        file_size: size,
       })
       .select("id, storage_path, file_name, message_id")
       .single();
+
+    // Only a refusal from the database is certain; without a code the row
+    // may have been saved, so the file stays.
+    if (staged && insertError?.code) {
+      await discardMoved();
+    }
 
     if (insertError || !data) {
       throw insertError || new Error("Unable to save attachment metadata.");

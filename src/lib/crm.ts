@@ -350,7 +350,7 @@ export function formatFieldValue(
   return trimmed;
 }
 
-export function validateAttachmentSelection(files: File[]): string | null {
+export function validateAttachmentSelection(files: ReadonlyArray<{ name: string; size: number }>): string | null {
   if (files.length > maxTicketAttachmentsPerSubmission) {
     return `You can attach up to ${maxTicketAttachmentsPerSubmission} files.`;
   }
