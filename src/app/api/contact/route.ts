@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 import { qualifyLead } from "@/lib/leadQualification";
 import { sendContactLeadNotifications } from "@/lib/notifications";
+import { errorSummary } from "@/lib/safeError";
 
 interface ContactFormData {
   name: string;
@@ -179,7 +180,7 @@ export async function POST(request: NextRequest) {
       .single();
 
     if (insertError || !insertedLead) {
-      console.error("Failed to persist contact lead:", insertError);
+      console.error("Failed to persist contact lead:", errorSummary(insertError));
       return NextResponse.json(
         { error: "An unexpected error occurred. Please try again later." },
         { status: 500 },

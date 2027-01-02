@@ -2,6 +2,7 @@ import { generateText, Output } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
 import type { ChatMessageRecord } from "@/lib/chatStorage";
+import { errorSummary } from "@/lib/safeError";
 
 export const chatScoringSchema = z.object({
   intent: z
@@ -187,7 +188,7 @@ export async function scoreChatTranscript(
 
     return { ...normalized, overall_score, score_tier };
   } catch (error) {
-    console.error("Chat lead scoring failed:", error);
+    console.error("Chat lead scoring failed:", errorSummary(error));
     return null;
   }
 }

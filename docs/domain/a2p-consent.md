@@ -124,6 +124,18 @@ use it for texting.
   `/api/sms-consent` route
   catches everything it throws and logs only the error name, so nothing
   reaches `onRequestError` with submitted data in its message.
+- The same central scrubber also keeps email addresses and webhook secrets
+  out of Sentry. It redacts email addresses in every string it scrubs,
+  including the `%40` form inside a URL path, by scanning outward from each
+  `@`. It leaves alone values that only resemble an address: the key in a
+  URL's authority such as the Sentry DSN, package versions (`next@16.5.3`)
+  and image names (`logo@2x.png`). The DSN in the envelope header is never
+  scrubbed. Everything after `/api/webhooks/` (or `/api/v10/webhooks/`) in a
+  URL or path is redacted, because the Discord webhook token lives there.
+  A console breadcrumb loses its `data.arguments`, and its message keeps only
+  the leading string, since later arguments are often raw errors; a console
+  call that doesn't start with a string is recorded as `[Filtered]`.
+  `src/lib/__tests__/sentryScrubSecrets.test.ts` checks these rules.
 - Anyone can post to `/monitoring`, so the scrubber's cost is bounded. Every
   pattern in `src/lib/sentryScrub.ts` must run in linear or bounded time and
   use no regex lookbehind, because the same file runs in Safari. Query
