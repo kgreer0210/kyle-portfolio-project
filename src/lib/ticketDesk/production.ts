@@ -677,6 +677,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
         kind: row.kind as TicketFollowUp["kind"],
         welcomePhone: (row.welcome_phone as string | null) ?? null,
         triage: toFollowUpTriage(row.triage),
+        kyleAlert:
+          row.kyle_alerted_at != null ? "settled" : row.kyle_alert_attempted_at != null ? "attempted" : "owed",
       };
     },
 
@@ -701,6 +703,48 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       if (error) throw safeOperationError("saveTicketFollowUpTriage", error);
     },
 
+    async startTicketFollowUpAlert(ticketId) {
+      const { data, error } = await supabase
+        .from("ticket_follow_ups")
+        .update({ kyle_alert_attempted_at: new Date().toISOString() })
+        .eq("ticket_id", ticketId)
+        .is("kyle_alert_attempted_at", null)
+        .is("kyle_alerted_at", null)
+        .select("ticket_id")
+        .maybeSingle();
+      if (error) throw safeOperationError("startTicketFollowUpAlert", error);
+      return Boolean(data);
+    },
+
+    async settleTicketFollowUpAlert(ticketId, outcome) {
+      const { error } = await supabase
+        .from("ticket_follow_ups")
+        .update(outcome === "settled" ? { kyle_alerted_at: new Date().toISOString() } : { kyle_alert_attempted_at: null })
+        .eq("ticket_id", ticketId)
+        .is("kyle_alerted_at", null);
+      if (error) throw safeOperationError("settleTicketFollowUpAlert", error);
+    },
+
+    async getNewTicketTriageContext(ticket) {
+      const [organization, files] = await Promise.all([
+        supabase.from("organizations").select("billing_type").eq("id", ticket.organizationId).maybeSingle(),
+        supabase
+          .from("ticket_attachments")
+          .select("file_name")
+          .eq("ticket_id", ticket.id)
+          .eq("visibility", "public")
+          .is("message_id", null)
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true }),
+      ]);
+      const error = organization.error ?? files.error;
+      if (error) throw safeOperationError("getNewTicketTriageContext", error);
+      return {
+        billingType: (organization.data?.billing_type as BillingType | null) ?? null,
+        attachmentNames: (files.data ?? []).map((row) => row.file_name as string),
+      };
+    },
+
     async listUnfinishedTicketFollowUps(withinDays) {
       const now = Date.now();
       const leaseCutoff = new Date(now - 10 * 60 * 1000).toISOString();
@@ -708,8 +752,8 @@ export function createSupabaseTicketStore(supabase: AdminSupabase): TicketStore 
       const { data, error } = await supabase
         .from("ticket_follow_ups")
         .select("ticket_id")
-        // Assignments and converts: a `split` (the retired Relay `#new`) is never resumed.
-        .in("kind", ["assignment", "convert"])
+        // A `split` (the retired Relay `#new`) is never resumed.
+        .in("kind", ["assignment", "convert", "new_ticket"])
         .is("done_at", null)
         .gte("created_at", createdCutoff)
         .or(`claimed_at.is.null,claimed_at.lt.${leaseCutoff}`)
@@ -1129,7 +1173,7 @@ export const resendMailer: Mailer = {
 /** The OpenRouter triage. No scope is known since Projects were retired. */
 export function createOpenRouterTriage(): Triage {
   return {
-    async analyze({ ticket, description, billingType, attachmentNames }) {
+    async analyze({ ticket, description, billingType, attachmentNames }, abortSignal) {
       const triage = await triageTicket({
         type: ticket.type,
         title: ticket.title,
@@ -1139,7 +1183,7 @@ export function createOpenRouterTriage(): Triage {
         organizationName: ticket.organizationName,
         billingType,
         attachmentNames,
-      });
+      }, abortSignal);
       if (triage === null || triage === "failed") return triage;
       return { triage, hasScope: false };
     },

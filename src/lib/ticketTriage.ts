@@ -288,11 +288,13 @@ export function buildTriageUserPrompt(input: TicketTriageInput): string {
 /**
  * Run AI triage on a new ticket. Uses Claude Haiku 4.5 via OpenRouter for
  * speed + cost. Returns null if the OpenRouter key is missing (triage is
- * off) and "failed" if the call fails or returns unusable output. Never
+ * off) and "failed" if the call fails, is aborted (`abortSignal`, the
+ * desk's timeout) or returns unusable output. Never
  * throws — ticket creation must never depend on triage succeeding.
  */
 export async function triageTicket(
   input: TicketTriageInput,
+  abortSignal?: AbortSignal,
 ): Promise<TicketTriage | "failed" | null> {
   const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) {
@@ -305,6 +307,7 @@ export async function triageTicket(
     const userPrompt = buildTriageUserPrompt(input);
 
     const { output } = await generateText({
+      abortSignal,
       model: openrouter.chat("anthropic/claude-haiku-4.5"),
       system: buildSystemPrompt(),
       prompt: userPrompt,

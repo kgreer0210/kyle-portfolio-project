@@ -184,8 +184,15 @@ claim is kept), never "Not sent". Welcome texts, Done notices,
 Relay alerts and the auto-answer set no callback.
 
 Follow-ups (`ticket_follow_ups`): the steps a new Ticket still owes after
-its transaction (triage, the Notion task, and for an older assignment the
-welcome text). A Convert makes a `convert` one. Unmatched assignments no
+its transaction (triage, the Notion task, for a Portal Ticket Kyle's Relay
+alert, and for an older assignment the
+welcome text). A Convert makes a `convert` one. Every Ticket on another
+Channel gets a `new_ticket` one from an AFTER INSERT trigger
+(`tickets_record_follow_up`), in the same transaction as the Ticket. The
+trigger is security definer with a fixed `search_path`, so a member's
+direct insert records one too while `ticket_follow_ups` stays service-role
+only. Tickets from before that trigger have none. The desk claims it after
+the response; if the claim fails, the daily cron runs it. Unmatched assignments no
 longer make one, so only assignments from before the Inbox have
 `assignment` rows; `split` rows (the retired Relay `#new`) are never
 resumed. Follow-ups are claimed with `desk_claim_ticket_follow_up` (a
@@ -196,18 +203,36 @@ priority or category Kyle set on the Ticket meanwhile (see the triage rules
 in `docs/domain/tickets.md`). The triage port tells
 triage that is off from triage that failed: `null` means off
 (`OPENROUTER_API_KEY` is unset), and `"failed"` or a throw means the model
-call failed or returned unusable output. The follow-up is marked
+call failed, took longer than 20 seconds or returned unusable output. A
+resumed `new_ticket` follow-up reads the client's billing type and the
+names of the files the Ticket opened with; if that read fails, triage
+counts as failed. The follow-up is marked
 done only when triage ran (a failed run or save leaves the Ticket untriaged
-and is run again; triage that is off counts as done) and the Notion task
-and welcome text didn't fail; otherwise it stays open. A provider error
+and is run again; triage that is off counts as done) and the Relay alert,
+the Notion task
+and welcome text didn't fail; otherwise it stays open. Each Channel keeps
+its behavior on a resume: only a `new_ticket` follow-up on a Channel that
+alerts (`sendsRelayAlert`) sends a Relay alert, with the saved triage
+flags, and a Logged ticket stays silent. That alert's attempt is recorded
+before the send (`kyle_alert_attempted_at`) and settled after it
+(`kyle_alerted_at`, in `alertKyleAboutNewTicket`). An alert that
+definitely didn't go out has its attempt cleared and is sent by a later
+run. One that may have gone out, including an attempt a died request left
+with no outcome, is never sent again, and one that isn't owed (Kyle's
+phone unset, opted out or with texting off) is settled too. A provider error
 whose outcome is unknown (`providerOutcomeUncertain` in `rules.ts`: a
 timeout, a lost connection, or a 408/500/502/504) counts as possibly done,
 never as failed. Converting the same texts again (or assigning such an
 older Unmatched text again) resumes the unfinished steps, and the daily
 cron (`/api/cron/notion-sync`, `resumeUnfinishedFollowUps`) resumes
-`assignment` and `convert` follow-ups left unfinished in the last 7 days.
+`assignment`, `convert` and `new_ticket` follow-ups left unfinished in the
+last 7 days, whether or not Notion sync is on.
 The cron runs `syncNotionTasks` first and gives the sweep a deadline inside
 `maxDuration`, so a slow sweep never delays closing Tickets done in Notion.
+The sweep starts no follow-up after 180 of the cron's 300 seconds. One
+follow-up takes at most about a minute (20 seconds of triage, then the
+Relay alert beside the Notion task and its notice, 20 seconds a call), so
+the last one still finishes and the rest wait for the next run.
 Any route that can run triage must be in `outputFileTracingIncludes` in
 `next.config.ts` (it reads `ticket-triage.md`).
 

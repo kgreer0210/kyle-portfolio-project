@@ -199,6 +199,10 @@ export type ClientTextIntakeResult =
   | { status: "rerouted" };
 
 export interface TicketStore {
+  /**
+   * Save a new Ticket together with its unfinished `new_ticket` follow-up,
+   * in one transaction (production: the `tickets_record_follow_up` trigger).
+   */
   createTicket(input: NewTicket): Promise<DeskTicket>;
   getTicket(ticketId: string): Promise<DeskTicket | null>;
   /**
@@ -565,7 +569,7 @@ export interface TicketStore {
     at: string;
   }): Promise<AssignUnmatchedTextsOutcome>;
 
-  // Follow-up a new Ticket owes after its transaction (an assignment).
+  // Follow-up a new Ticket owes after its transaction.
 
   /**
    * Claim a Ticket's unfinished follow-up: only when nobody holds a live
@@ -581,7 +585,19 @@ export interface TicketStore {
    */
   saveTicketFollowUpTriage(ticketId: string, triage: FollowUpTriage): Promise<void>;
   /**
-   * Ticket IDs of assignment and convert follow-ups that are not done, that nobody
+   * Record that a follow-up's Relay alert is about to be sent. Returns false,
+   * recording nothing, when an earlier attempt is recorded or it is settled.
+   */
+  startTicketFollowUpAlert(ticketId: string): Promise<boolean>;
+  /**
+   * Record how that attempt ended: `settled` (never sent again) or `failed`
+   * (nothing went out, so the attempt is cleared and the alert stays owed).
+   */
+  settleTicketFollowUpAlert(ticketId: string, outcome: "settled" | "failed"): Promise<void>;
+  /** What a `new_ticket` follow-up triages with when it is resumed. */
+  getNewTicketTriageContext(ticket: DeskTicket): Promise<NewTicketTriageContext>;
+  /**
+   * Ticket IDs of assignment, convert and `new_ticket` follow-ups that are not done, that nobody
    * holds a live claim on, and that were made within `withinDays` (the
    * daily sweep). Rows of the retired `split` kind are never listed.
    */
@@ -777,12 +793,27 @@ export type NotionTaskCreateClaim =
 /** What a new Ticket still owes after the transaction that made it. */
 export interface TicketFollowUp {
   ticketId: string;
-  /** `assignment`: an Unmatched assignment. `convert`: Convert to Ticket (no welcome text). */
-  kind: "assignment" | "convert";
+  /**
+   * `assignment`: an Unmatched assignment. `convert`: Convert to Ticket (no
+   * welcome text). `new_ticket`: any other new Ticket (Portal, Logged), the
+   * only kind that owes Kyle a Relay alert.
+   */
+  kind: "assignment" | "convert" | "new_ticket";
   /** An assignment that newly saved the number: welcome it. */
   welcomePhone: string | null;
   /** Saved once triage ran, for a resume after it. */
   triage: FollowUpTriage | null;
+  /**
+   * The new Ticket's Relay alert. `attempted`: a send started and its
+   * outcome was never recorded, so it may have gone out.
+   */
+  kyleAlert: "owed" | "attempted" | "settled";
+}
+
+export interface NewTicketTriageContext {
+  billingType: BillingType | null;
+  /** Names of the files the Ticket was opened with. */
+  attachmentNames: string[];
 }
 
 export type ClientTextAuthorization =
@@ -1003,9 +1034,12 @@ export interface TriageAnalysis {
  */
 export type TriageOutcome = TriageAnalysis | "failed" | null;
 
-/** Analyze a new Ticket. A throw counts as `"failed"`; the desk tolerates every outcome. */
+/**
+ * Analyze a new Ticket. A throw counts as `"failed"`; the desk tolerates
+ * every outcome. `abortSignal` fires when the desk stops waiting.
+ */
 export interface Triage {
-  analyze(request: TriageRequest): Promise<TriageOutcome>;
+  analyze(request: TriageRequest, abortSignal?: AbortSignal): Promise<TriageOutcome>;
 }
 
 export interface Clock {

@@ -6,7 +6,8 @@ export const runtime = "nodejs";
 export const maxDuration = 300;
 /**
  * Room left for one follow-up already started when the sweep's deadline
- * passes: triage, then Twilio and Notion calls bounded at 20 s each.
+ * passes: triage, then Twilio and Notion calls bounded at 20 s each, so
+ * about 60 s at worst.
  */
 const FOLLOW_UP_MARGIN_SECONDS = 120;
 
@@ -15,7 +16,8 @@ const FOLLOW_UP_MARGIN_SECONDS = 120;
  * any scheduler that sends `Authorization: Bearer $CRON_SECRET`. A Ticket
  * whose Notion task is Done is set to Done through the desk. It also
  * finishes any new Ticket's follow-up left unfinished (a died request, or a
- * failed Notion task or welcome text), then forgets Twilio delivery
+ * failed triage, Relay alert, Notion task or welcome text), whether or not
+ * Notion sync is on, then forgets Twilio delivery
  * statuses staged over 7 days ago for a MessageSid no text got.
  *
  * The Notion sync runs first: a slow follow-up sweep (triage, Twilio and

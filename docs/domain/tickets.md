@@ -72,7 +72,9 @@ check `messagesClient(channel)` in `src/lib/ticketDesk/rules.ts`, so no
 reply delivery (email or SMS) or Done notice reaches the
 client, including a Done set from Notion. It is still triaged, gets a Notion
 task through the desk's `startNotionTask` (its task ID is saved like any
-other Ticket's), and shows in the client's portal history. Kyle logs one from
+other Ticket's), and shows in the client's portal history. Both run as a
+durable follow-up, and a resume keeps the same rules: no Relay alert and
+no message to the client. Kyle logs one from
 the admin quick-add screen, `/admin/tickets/new`, opened directly or through
 the Android share sheet (see Admin workspace).
 
@@ -89,7 +91,12 @@ Next's `after()`). AI may add an internal-only analysis note, raise priority,
 infer category, and add flags to Kyle's first Relay alert. A triage failure must not block
 ticket creation. The triage port reports a failure (`"failed"`, or a throw)
 apart from triage being off (`null`), so a durable follow-up retries only
-the failure (see "Inbox" in `docs/domain/texting.md`). For a Ticket opened
+the failure (see "Inbox" in `docs/domain/texting.md`). The desk waits at
+most 20 seconds for the model (`TRIAGE_TIMEOUT_MS`). After that it aborts
+the call, ignores any later answer and counts triage as failed, so the
+Relay alert and the Notion task still go out and a later resume triages
+again. Every new Ticket's triage, Relay alert and Notion task run as such
+a follow-up, recorded in the same transaction as the Ticket. For a Ticket opened
 by Convert, triage reads every text of the Pending group that moved into
 it, so the Notion summary covers more than the first text. Every Ticket
 opens with normal priority and no category, so any other value before
@@ -108,8 +115,10 @@ Per ADR-0001, each new Ticket gets one task in the KYGR Solutions HQ Tasks
 database (`src/lib/notionTasks.ts`, plain `fetch`): Name is the Ticket title,
 Status (a select) is To do, Client relates to the organization's Notion Client
 page, and Notes holds the triage summary and the admin Ticket link. The desk
-creates it in `announceNewTicket`, the shared follow-up every new Ticket runs
-(Portal and Text); any new Ticket entry point must use it too. A Ticket
+creates it in `finishFollowUp`, the shared follow-up every new Ticket runs
+(Portal, Logged and Text). A Ticket saved through `createTicket` gets that
+follow-up from a database trigger; any new Ticket entry point must record
+one in the same transaction and run it the same way. A Ticket
 gets at most one task, even when Notion's answer is lost: the create is
 claimed in `ticket_notion_task_creates` right before the call, and the claim
 is given back only when Notion refused it. The client's Notion link is read

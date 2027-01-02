@@ -546,6 +546,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         claimed: false,
         done: false,
         triage: null,
+        kyleAlert: "owed",
       });
     },
 
@@ -585,7 +586,20 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
     },
 
     async createTicket(input) {
-      return insertTicket(input);
+      // One transaction, like the tickets_record_follow_up trigger.
+      const ticket = insertTicket(input);
+      if (ticket.channel !== "text") {
+        followUps.set(ticket.id, {
+          ticketId: ticket.id,
+          kind: "new_ticket",
+          welcomePhone: null,
+          claimed: false,
+          done: false,
+          triage: null,
+          kyleAlert: "owed",
+        });
+      }
+      return ticket;
     },
 
     async getTicket(ticketId) {
@@ -865,6 +879,27 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
       if (entry) entry.triage = { ...triage, flags: [...triage.flags] };
     },
 
+    async startTicketFollowUpAlert(ticketId) {
+      const entry = followUps.get(ticketId);
+      if (entry?.kyleAlert !== "owed") return false;
+      entry.kyleAlert = "attempted";
+      return true;
+    },
+
+    async settleTicketFollowUpAlert(ticketId, outcome) {
+      const entry = followUps.get(ticketId);
+      if (entry && entry.kyleAlert !== "settled") entry.kyleAlert = outcome === "settled" ? "settled" : "owed";
+    },
+
+    async getNewTicketTriageContext(ticket) {
+      return {
+        billingType: organizations.get(ticket.organizationId)?.billingType ?? null,
+        attachmentNames: attachments
+          .filter((entry) => entry.ticketId === ticket.id && !entry.messageId && entry.visibility === "public")
+          .flatMap((entry) => entry.fileNames),
+      };
+    },
+
     async startConversationReply({ organizationId, requestId, body, authorId, expectedTo, fromNumber, at }) {
       // One transaction, like desk_start_conversation_reply.
       const claimedId = replyRequests.get(requestId);
@@ -1074,6 +1109,7 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         claimed: false,
         done: false,
         triage: null,
+        kyleAlert: "owed",
       });
       maybeLoseResponse();
       return { status: "converted" as const, ticket: { ...tickets.get(ticket.id)! } };

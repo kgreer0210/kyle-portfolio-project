@@ -437,14 +437,14 @@ describe("Supabase ticket store: claimKylePhoneText", () => {
 });
 
 describe("Supabase ticket store: listUnfinishedTicketFollowUps", () => {
-  it("lists assignment and convert follow-ups, never a retired split", async () => {
+  it("lists assignment, convert and new_ticket follow-ups, never a retired split", async () => {
     const record: Array<[string, unknown[]]> = [];
     const store = createSupabaseTicketStore({
       from: vi.fn(() => chain({ data: [{ ticket_id: "t1" }], error: null }, record)),
     } as unknown as StoreClient);
 
     expect(await store.listUnfinishedTicketFollowUps(7)).toEqual(["t1"]);
-    expect(record).toContainEqual(["in", ["kind", ["assignment", "convert"]]]);
+    expect(record).toContainEqual(["in", ["kind", ["assignment", "convert", "new_ticket"]]]);
   });
 });
 
