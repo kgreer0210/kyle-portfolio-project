@@ -21,7 +21,7 @@ vi.mock("motion/react", () => {
 import Contact from "../Contact";
 import { GENERAL_INQUIRY_SUBJECT } from "@/lib/idxContact";
 
-let tiers: Array<string | null>;
+let tiers: Array<string | null | 503>;
 let polls: number;
 
 beforeEach(() => {
@@ -33,6 +33,7 @@ beforeEach(() => {
     }
     const tier = tiers[Math.min(polls, tiers.length - 1)];
     polls += 1;
+    if (tier === 503) return Response.json({ error: "Tier unavailable" }, { status: 503 });
     return Response.json({ tier });
   });
 });
@@ -79,6 +80,23 @@ describe("contact form tier", () => {
     await wait(60_000);
     expect(polls).toBe(asked);
     expect(screen.getByText("Thanks!")).toBeTruthy();
+  });
+
+  it("still offers a Consult call after a failed poll", async () => {
+    tiers = [503, "high"];
+    await submit();
+    await wait(3000);
+    expect(screen.getByText(/great fit/)).toBeTruthy();
+  });
+
+  it("stops retrying after unmount", async () => {
+    tiers = [503];
+    await submit();
+    await wait(3000);
+    expect(polls).toBe(2);
+    cleanup();
+    await wait(30_000);
+    expect(polls).toBe(2);
   });
 
   it("stops asking after unmount", async () => {

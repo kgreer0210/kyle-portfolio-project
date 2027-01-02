@@ -260,7 +260,9 @@ is sent again with it.
 to 15 seconds) and the email and Discord notifications (10 seconds each) then
 run in the background through `src/lib/contactLeadDelivery.ts`. The form asks
 `/api/contact/tier` for the result for about 20 seconds and offers a Consult
-call when the tier is high.
+call when the tier is high. A network error, a server error, or a 408 or 429
+response counts as one of those attempts and polling continues; other error
+responses, a new submission, or unmounting the form stop it.
 
 Each channel keeps its own state: `pending`, `sent`, `failed`, or
 `not_configured`. A channel that was not configured on the first attempt is
