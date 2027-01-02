@@ -28,7 +28,9 @@ always null: `20270102192000_move_organization_notes.sql` moved existing
 values into `organization_notes`, and its trigger moves any later write
 there. The column stays only so the previously deployed app keeps working.
 Moved notes are attributed to an admin, or have no author when no admin
-profile exists.
+profile exists. That migration must be applied before deploying the code
+that stopped reading `organizations.notes`. Deploying the code first hides
+existing notes from the admin client page until the migration runs.
 
 Each client contact can have mobile numbers in `contact_phone_numbers`:
 stored in E.164, unique across all clients so a text matches one contact.

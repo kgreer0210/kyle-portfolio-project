@@ -5,7 +5,12 @@
 --
 -- The column itself stays: the app deployed before this migration selects
 -- it in the portal's membership query and writes it when creating a client.
--- The trigger below moves any such write, so either deploy order is safe.
+-- The trigger below moves any such write, so that app keeps working after
+-- this migration and shows the moved notes in its Notes tab.
+--
+-- Apply this migration before deploying the code that ships with it. That
+-- code no longer reads organizations.notes, so deploying it first hides
+-- existing notes from the admin client page until this migration runs.
 
 -- 1. organization_notes.author_id may be null. organizations.notes never
 --    recorded an author; moved notes go to an admin, or to nobody when no
