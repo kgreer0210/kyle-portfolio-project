@@ -52,7 +52,7 @@ retries" below assumes this override. It then calls the desk's
   texts (`desk_record_unmatched_text`) are claimed the same way.
   `desk_append_client_text` and `desk_open_text_ticket` stay in the
   database, unused: a text never opens a Ticket on arrival.
-- Kyle's public replies on a Text Ticket (admin Ticket page or email) go
+- Kyle's public replies on a Text Ticket (admin Ticket page) go
   to the number that last texted about it, as an SMS from the Business
   number, instead of a client email. The number must still be saved to the
   Ticket's client with texting on; a former contact, a number now saved to
@@ -68,7 +68,8 @@ retries" below assumes this override. It then calls the desk's
   organization's portal members plus its primary contact email from Client
   setup, deduplicated ignoring case (`listClientEmails`), so a client
   created without a portal invite still gets them. Inbound email accepts
-  replies only from active portal members, so the desk sends one email per
+  replies only from active portal members (admin senders are refused;
+  see `docs/domain/tickets.md`), so the desk sends one email per
   audience (`DeskEmail.audience`): `portal` members get the reply
   invitation and the signed reply address; `direct` contacts (a primary
   contact who isn't a member, or a disabled member) get no reply address,

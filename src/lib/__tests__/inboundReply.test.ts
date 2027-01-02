@@ -79,13 +79,14 @@ describe("handleInboundEmail", () => {
     expect(outsider.getEmailContent).not.toHaveBeenCalled();
   });
 
-  it("lets admins reply without org membership", async () => {
+  it("refuses admins before checking org membership", async () => {
     const d = deps({
       findProfileByEmail: vi.fn(async () => ({ id: "admin-1", email: "kyle@kygr.com", role: "admin" as const })),
-      isOrganizationMember: vi.fn(async () => false),
+      isOrganizationMember: vi.fn(async () => true),
     });
-    expect((await handleInboundEmail(event, config, d)).status).toBe("posted");
+    expect(await handleInboundEmail(event, config, d)).toEqual({ status: "ignored", reason: "admin_sender" });
     expect(d.isOrganizationMember).not.toHaveBeenCalled();
+    expect(d.postReply).not.toHaveBeenCalled();
   });
 
   it("ignores replies with no new text, falling back to HTML when text is empty", async () => {

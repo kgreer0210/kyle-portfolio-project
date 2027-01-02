@@ -25,12 +25,21 @@ rather than writing new ones.
 
 The inbound email webhook (`/api/email/inbound`, `src/lib/inboundReply.ts`)
 maps each desk outcome explicitly (`inboundWebhookAnswer`): only `posted`
-and `duplicate` are `ok`; an unknown sender, non-member, missing Ticket or
+and `duplicate` are `ok`; an unknown sender, admin sender, non-member, missing Ticket or
 `invalid_attachments` is `ok: false` (still 200, since a retry would be
 refused the same way); a thrown error is 500 so Resend retries. A posted
 reply whose upload failed reports `attachments: 0` and
 `attachmentsFailed`. Attachment download failures are logged with
 `errorSummary` only.
+
+Inbound email accepts client replies only. Kyle replies from the admin
+(ADR-0003) and gets no Ticket emails, so the path that posted an admin's
+email as Kyle's reply is gone. Resend's received-email API does report SPF,
+DKIM and DMARC results, but keeping a path nobody uses wasn't worth
+depending on them. An email whose sender has an admin profile, or whose
+address is in `CRM_ADMIN_EMAILS` or `CONTACT_EMAIL`, is refused as
+`admin_sender` before membership is checked. It never posts as a client
+reply, even when that profile is also a member of the organization.
 
 A portal or email reply's attachments are checked against the per-reply
 limits (`validateAttachmentSelection`) before anything commits. If the

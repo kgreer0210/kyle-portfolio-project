@@ -5,7 +5,7 @@ import { createHmac, timingSafeEqual } from "crypto";
  * Reply-To to `t+<ticketId>.<sig>@<INBOUND_REPLY_DOMAIN>`; the signature is
  * an HMAC of the ticket id so a guessed or edited address can't post into an
  * arbitrary ticket. The sender must still be a member of the ticket's
- * organization (or an admin) before anything is written.
+ * organization before anything is written. Admin senders are refused.
  */
 
 const SIGNATURE_LENGTH = 16;

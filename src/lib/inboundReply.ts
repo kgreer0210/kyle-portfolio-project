@@ -10,6 +10,7 @@ import type { DeskTicket } from "@/lib/ticketDesk/ports";
 import { errorSummary } from "@/lib/safeError";
 import type { ProfileRole } from "@/types/crm";
 import {
+  isAdminEmail,
   maxTicketAttachmentBytes,
   maxTicketAttachmentsPerSubmission,
 } from "@/lib/crm";
@@ -67,6 +68,7 @@ export type InboundOutcome =
         | "no_reply_address"
         | "ticket_not_found"
         | "unknown_sender"
+        | "admin_sender"
         | "sender_not_member"
         | "empty_body";
     }
@@ -104,12 +106,17 @@ export async function handleInboundEmail(
     return { status: "ignored", reason: "unknown_sender" };
   }
 
+  // Kyle replies from the admin (ADR-0003). An admin sender is refused
+  // outright, even when that profile is also a member of the organization:
+  // posting it as a client would reopen the Ticket and email the other
+  // members. Configured admin addresses count whatever their profile's role.
+  if (author.role !== "client" || isAdminEmail(author.email)) {
+    return { status: "ignored", reason: "admin_sender" };
+  }
+
   // A valid reply address proves the email came from a thread we sent; it
-  // doesn't prove who is replying. Only org members and admins may post.
-  if (
-    author.role !== "admin" &&
-    !(await deps.isOrganizationMember(author.id, ticket.organizationId))
-  ) {
+  // doesn't prove who is replying. Only org members may post.
+  if (!(await deps.isOrganizationMember(author.id, ticket.organizationId))) {
     return { status: "ignored", reason: "sender_not_member" };
   }
 

@@ -99,17 +99,16 @@ export async function POST(request: NextRequest) {
       return new File([blob], info.filename || "attachment", { type: info.content_type });
     },
     async postReply({ ticket, author, body, files, externalMessageId }) {
-      const reply = {
+      // Email replies are client replies only; handleInboundEmail refuses
+      // admin senders.
+      return desk.recordClientReply({
         ticketId: ticket.id,
         author: { id: author.id, email: author.email },
         body,
         files,
-        channel: "email" as const,
+        channel: "email",
         externalMessageId,
-      };
-      return author.role === "admin"
-        ? desk.recordKyleReply({ ...reply, visibility: "public" })
-        : desk.recordClientReply(reply);
+      });
     },
   };
 
