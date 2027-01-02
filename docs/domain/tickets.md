@@ -136,7 +136,8 @@ the claim stays unmarked and the follow-up stays open, so a later run
 sends it. A notice that may have gone out (a timeout) counts as sent. If
 marking fails after the send, a later run may tell him again. A client
 message on a Done Ticket (a portal or email reply, or a text that reopens it)
-sets the task back to To do. Nothing else syncs.
+sets the task back to To do, and so does Kyle moving a Done Ticket to Open
+or Waiting on client in the admin. Nothing else syncs.
 
 Done comes back by polling, not a webhook: `GET /api/cron/notion-sync`
 (Vercel Cron in `vercel.json`, `Authorization: Bearer $CRON_SECRET`, checked by
@@ -148,13 +149,20 @@ The Done, its status note and the task's Done marker
 (`ticket_notion_tasks.notion_status`) commit together
 (`desk_complete_ticket_from_notion`) before the notice goes out, so a
 client reply while the notice is sending reopens the Ticket and resets the
-marker, and nothing later in the run overwrites that. A client's reopen of
-a Done Ticket (`desk_post_ticket_reply`, `desk_attach_pending_texts`) marks
-the task's reset as pending (`ticket_notion_tasks.reset_pending`, a token
-for that reopen) in the same transaction. While it is set the sync never
+marker, and nothing later in the run overwrites that. Every reopen of
+a Done Ticket marks the task's reset as pending
+(`ticket_notion_tasks.reset_pending`, a token for that reopen) in the same
+transaction. A client's reopen does it in `desk_post_ticket_reply` and
+`desk_attach_pending_texts`. A database trigger
+(`tickets_mark_notion_reset_on_reopen`) does it for any write that moves a
+Ticket out of Done, which covers Kyle's reopen in the admin
+(`setTicketState`). The sync only ever moves a Ticket to Done, so its own
+changes never mark a reset. While it is set the sync never
 finishes the Ticket (Kyle may have closed it in the admin with the task
 already Done in Notion): it sets the task back to To do instead. The
-reopen's follow-up does the same reset. Both must claim it right before
+reopen's follow-up, and `setTicketState` right after Kyle's reopen, do the
+same reset, so a Done Kyle then sets in Notion before the next sync
+finishes the Ticket. Both must claim it right before
 calling Notion (`desk_claim_notion_task_reset`): the claim applies only if
 the marker still holds the value they read, the task's `task_revision`
 (bumped by a trigger on every change to its status or marker) is still the

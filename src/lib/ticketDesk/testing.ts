@@ -675,6 +675,10 @@ export function createInMemoryTicketStore(): InMemoryTicketStore {
         return false;
       }
       patchTicket(ticketId, patch);
+      // Like the tickets_mark_notion_reset_on_reopen trigger.
+      if (ticket.status === "done" && patch.status !== undefined && patch.status !== "done") {
+        markNotionResetPending(ticketId);
+      }
       return true;
     },
 

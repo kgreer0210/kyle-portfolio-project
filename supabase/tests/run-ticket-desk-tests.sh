@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Applies every migration in supabase/migrations/ in order to a throwaway
 # Supabase Postgres container, then runs the database tests:
-# sms_consents.test.sql, ticket_desk.test.sql, bank_documents.test.sql and
-# relay_alert_deliveries.test.sql. Needs
+# sms_consents.test.sql, ticket_desk.test.sql, bank_documents.test.sql,
+# relay_alert_deliveries.test.sql and admin_reopen_notion.test.sql. Needs
 # Docker; never touches a real project. Usage: supabase/tests/run-ticket-desk-tests.sh
 # (If your docker group membership isn't active in this shell, use
 #  sg docker -c 'supabase/tests/run-ticket-desk-tests.sh'.)
@@ -79,4 +79,6 @@ psql_run -v race_dsn="host=$CONTAINER_IP dbname=postgres user=postgres password=
   < "$ROOT/supabase/tests/bank_documents.test.sql"
 echo "test relay_alert_deliveries.test.sql"
 psql_run < "$ROOT/supabase/tests/relay_alert_deliveries.test.sql"
+echo "test admin_reopen_notion.test.sql"
+psql_run < "$ROOT/supabase/tests/admin_reopen_notion.test.sql"
 echo "All database tests passed."

@@ -2237,7 +2237,10 @@ export function createTicketDesk(ports: DeskPorts) {
       return postReply(input, input.visibility, false);
     },
 
-    /** Kyle set the Ticket state. Only Done tells the client, once. */
+    /**
+     * Kyle set the Ticket state. Only Done tells the client, once. Leaving
+     * Done sets the Notion task back to To do, as a client's reopen does.
+     */
     async setTicketState(input: SetTicketStateInput): Promise<SetTicketStateResult> {
       const ticket = await store.getTicket(input.ticketId);
       if (!ticket) return { status: "not_found" };
@@ -2276,6 +2279,9 @@ export function createTicketDesk(ports: DeskPorts) {
         .catch(logFailure("status note insert failed"));
 
       if (plan.notifyClientDone) await notifyClientDone(ticket);
+      // The write above marked the reset pending in the same transaction.
+      // Resetting now lets a Done Kyle sets in Notion next count as new.
+      if (ticket.status === "done") await reopenNotionTask(ticket.id);
 
       return { status: "changed", from: ticket.status, to: next };
     },
@@ -2372,7 +2378,7 @@ export function createTicketDesk(ports: DeskPorts) {
      * schedule. A task newly Done in Notion sets its Ticket to Done, which
      * sends the single Done notice. Nothing else syncs from Notion.
      *
-     * A task with a reset pending (a client reopened its Done Ticket and
+     * A task with a reset pending (its Done Ticket was reopened and
      * the task isn't back to To do yet), or last seen Done on a Ticket
      * that is no longer Done, is never read as a fresh Done: the reset is
      * done here instead, so a stale Done never sends a second notice.

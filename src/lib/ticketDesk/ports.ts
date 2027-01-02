@@ -241,7 +241,9 @@ export interface TicketStore {
    * `expectedRevision`, only if the Ticket hasn't changed at all since it
    * was read; with `expectedTriageFields`, only if its priority and
    * category still hold those values (checked in the same statement as
-   * the write). Returns whether the patch was applied.
+   * the write). A patch that moves a Ticket out of Done marks its Notion
+   * task's reset as pending in the same transaction. Returns whether the
+   * patch was applied.
    */
   updateTicket(
     ticketId: string,
@@ -898,7 +900,7 @@ export interface TicketNotionTask {
   taskId: string;
   status: NotionTaskStatus;
   /**
-   * Non-null while a client's reopen still has to set the task back to To
+   * Non-null while a reopen still has to set the task back to To
    * do. Written with the reopen itself, so the Notion sync never finishes
    * the reopened Ticket from the task's old Done; it identifies that
    * reopen, so clearing it never clears a newer one.
