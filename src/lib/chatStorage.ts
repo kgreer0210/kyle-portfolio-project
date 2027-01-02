@@ -1,4 +1,8 @@
-import type { ConversationState, TurnstileState } from "@/lib/chatGuard";
+import {
+  CONVERSATION_ENDED_CODE,
+  type ConversationState,
+  type TurnstileState,
+} from "@/lib/chatGuard";
 import { createAdminSupabaseClient } from "@/lib/supabase";
 
 export type ChatStorageOperation = "read" | "write" | "append";
@@ -16,6 +20,10 @@ export class ChatStorageError extends Error {
     super(`Chat storage ${operation} failed`);
     this.name = "ChatStorageError";
   }
+}
+
+function isEnded(row: { status?: string | null; ended_at?: string | null }) {
+  return Boolean(row.ended_at) || (row.status != null && row.status !== "active");
 }
 
 function storageFailure(
@@ -50,6 +58,8 @@ export interface ChatConversationRecord {
   leadScore: number | null;
   scoreTier: "high" | "medium" | "low" | null;
   followUpStatus: "pending" | "in_progress" | "completed" | "no_action";
+  /** The ended conversation this one continues. */
+  continuedFrom?: string | null;
 }
 
 interface UpsertConversationInput {
@@ -59,6 +69,8 @@ interface UpsertConversationInput {
   /** E.164, e.g. +14045550199. */
   visitorPhone?: string | null;
   turnstileState?: TurnstileState | null;
+  /** Stored only when the row is created. */
+  continuedFrom?: string | null;
 }
 
 /**
@@ -101,6 +113,7 @@ export async function getConversationState(
       email: data?.visitor_email ?? null,
       phone: data?.visitor_phone ?? null,
     },
+    ...(data && isEnded(data) ? { ended: true as const } : {}),
   };
 }
 
@@ -126,6 +139,7 @@ export async function upsertConversation(
   const insertPayload: Record<string, unknown> = {
     id: input.conversationId,
     ...writes,
+    ...(input.continuedFrom ? { continued_from: input.continuedFrom } : {}),
   };
 
   const { error: insertErr } = await supabase
@@ -138,19 +152,24 @@ export async function upsertConversation(
 
   // Step 2: if the caller supplied non-null metadata, update those columns.
   // Skip the update entirely when there's nothing new — that's the path that
-  // used to clobber existing values with null.
+  // used to clobber existing values with null. An ended conversation is left
+  // alone; the appendMessage that follows reports it.
   if (Object.keys(writes).length > 0) {
     const { error: updateErr } = await supabase
       .from("chat_conversations")
       .update(writes)
-      .eq("id", input.conversationId);
+      .eq("id", input.conversationId)
+      .eq("status", "active")
+      .is("ended_at", null);
     if (updateErr) throw storageFailure("write", updateErr);
   }
 }
 
 /**
  * Append a single message to a conversation. Used per-turn during the chat.
- * Throws ChatStorageError if the insert fails.
+ * Throws ChatStorageError if the insert fails, with CONVERSATION_ENDED_CODE
+ * when the conversation has ended. A reply that finishes after the end is
+ * dropped, so the transcript behind a digest never changes.
  */
 export async function appendMessage(
   conversationId: string,
@@ -163,90 +182,11 @@ export async function appendMessage(
     role,
     content,
   });
+  if (error?.code === CONVERSATION_ENDED_CODE) {
+    if (role === "assistant") return;
+    throw new ChatStorageError("append", CONVERSATION_ENDED_CODE);
+  }
   if (error) throw storageFailure("append", error);
-}
-
-/**
- * Atomically claim a conversation for finalization. Transitions the row
- * from `status='active'` AND `ended_at IS NULL` to the supplied terminal
- * status (`completed` or `abandoned`) with `ended_at` set to now.
- *
- * Returns true ONLY when this call actually transitioned the row. If
- * another concurrent /api/chat/end request already won the race, returns
- * false and the caller MUST skip scoring + emailing the digest.
- *
- * This is the canonical idempotency mechanism for end-of-conversation
- * side effects (digest emails). A read-then-act guard is racy; this
- * single conditional UPDATE is not.
- */
-export async function claimConversationForFinalize(
-  conversationId: string,
-  terminalStatus: "completed" | "abandoned" = "completed",
-): Promise<boolean> {
-  const supabase = createAdminSupabaseClient();
-  const { data, error } = await supabase
-    .from("chat_conversations")
-    .update({
-      status: terminalStatus,
-      ended_at: new Date().toISOString(),
-    })
-    .eq("id", conversationId)
-    .eq("status", "active")
-    .is("ended_at", null)
-    .select("id");
-
-  if (error) {
-    console.error("[chat-storage] claim failed", { code: error.code });
-    return false;
-  }
-  return Array.isArray(data) && data.length === 1;
-}
-
-/**
- * Write analytical fields and any newly-captured visitor metadata to a
- * conversation that has already been claimed via
- * claimConversationForFinalize. Skips columns whose values are undefined
- * so callers can update only what they have.
- */
-export async function writeConversationAnalytics(
-  conversationId: string,
-  fields: {
-    summary?: string | null;
-    intent?: string | null;
-    leadScore?: number | null;
-    scoreTier?: "high" | "medium" | "low" | null;
-    visitorName?: string | null;
-    visitorEmail?: string | null;
-    visitorPhone?: string | null;
-  },
-): Promise<void> {
-  const supabase = createAdminSupabaseClient();
-
-  const updates: Record<string, unknown> = {};
-  if (fields.summary !== undefined) updates.summary = fields.summary;
-  if (fields.intent !== undefined) updates.intent = fields.intent;
-  if (fields.leadScore !== undefined) updates.lead_score = fields.leadScore;
-  if (fields.scoreTier !== undefined) updates.score_tier = fields.scoreTier;
-  // Only persist visitor metadata when non-null — same rule as the upsert
-  // helper, so we never overwrite captured leads with null.
-  Object.assign(
-    updates,
-    buildConversationWrites({
-      visitorName: fields.visitorName,
-      visitorEmail: fields.visitorEmail,
-      visitorPhone: fields.visitorPhone,
-    }),
-  );
-
-  if (Object.keys(updates).length === 0) return;
-
-  const { error } = await supabase
-    .from("chat_conversations")
-    .update(updates)
-    .eq("id", conversationId);
-  if (error) {
-    console.error("[chat-storage] analytics write failed", { code: error.code });
-  }
 }
 
 /**
@@ -294,6 +234,7 @@ export async function getConversationTranscript(
         leadScore: convoRow.lead_score,
         scoreTier: convoRow.score_tier,
         followUpStatus: convoRow.follow_up_status,
+        continuedFrom: convoRow.continued_from ?? null,
       }
     : null;
 

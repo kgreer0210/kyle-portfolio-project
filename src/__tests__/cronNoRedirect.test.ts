@@ -8,6 +8,7 @@ vi.mock("@supabase/ssr", () => ({ createServerClient: vi.fn() }));
 
 import { config as middlewareConfig } from "../../middleware";
 import { GET as bankUploadSweep } from "@/app/api/cron/bank-upload-sweep/route";
+import { GET as leadDelivery } from "@/app/api/cron/lead-delivery/route";
 import { GET as notionSync } from "@/app/api/cron/notion-sync/route";
 
 // Since @sentry/nextjs 11.29, automaticVercelMonitors reports any 3xx answer
@@ -37,6 +38,7 @@ describe("Vercel Cron Jobs never get a redirect", () => {
   it("lists the cron routes this test covers", () => {
     expect(crons.map((cron) => cron.path).sort()).toEqual([
       "/api/cron/bank-upload-sweep",
+      "/api/cron/lead-delivery",
       "/api/cron/notion-sync",
     ]);
   });
@@ -65,6 +67,7 @@ describe("Vercel Cron Jobs never get a redirect", () => {
       for (const [path, handler] of [
         ["/api/cron/notion-sync", notionSync],
         ["/api/cron/bank-upload-sweep", bankUploadSweep],
+        ["/api/cron/lead-delivery", leadDelivery],
       ] as const) {
         const response = await handler(new NextRequest(`http://localhost${path}`));
         expect(response.status).toBe(401);

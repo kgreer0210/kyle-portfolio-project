@@ -1,7 +1,71 @@
-import { Resend } from "resend";
+import { Resend, type CreateEmailOptions } from "resend";
 import { BUSINESS_EMAIL } from "@/data/contact";
 import { formatUsPhone } from "./chatContact";
 import type { Qualification } from "./leadQualification";
+import { isTimeoutError, withTimeout } from "./withTimeout";
+
+/* ------------------------------------------------------------------ */
+/*  Delivery results                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * What happened to one notification. `error` is a content-free code that is
+ * safe to log and store: Resend's error name and HTTP status
+ * ("validation_error:422"), "http_429" for Discord, "timeout", or
+ * "network_error".
+ */
+export type NotificationResult =
+  | { status: "sent" }
+  | { status: "not_configured" }
+  | { status: "failed"; error: string };
+
+export interface NotificationOptions {
+  /** Resend drops a repeat of the same key within 24 hours. Email only. */
+  idempotencyKey?: string;
+  timeoutMs?: number;
+}
+
+export const NOTIFICATION_TIMEOUT_MS = 10_000;
+
+/** Resend's error names are longer than `errorSummary` allows. */
+const RESEND_ERROR_NAME = /^[a-z_]{1,40}$/;
+
+function deliveryFailed(operation: string, error: string): NotificationResult {
+  console.error("[notifications] delivery failed", { operation, error });
+  return { status: "failed", error };
+}
+
+async function deliverEmail(
+  operation: string,
+  apiKey: string,
+  email: CreateEmailOptions,
+  { idempotencyKey, timeoutMs = NOTIFICATION_TIMEOUT_MS }: NotificationOptions,
+): Promise<NotificationResult> {
+  const resend = new Resend(apiKey);
+  // Resend reports a refused send in `error`; it does not throw.
+  const { error } = await withTimeout(timeoutMs, (signal) =>
+    resend.emails.send(email, {
+      signal,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    }),
+  );
+  if (!error) return { status: "sent" };
+  const name =
+    typeof error.name === "string" && RESEND_ERROR_NAME.test(error.name)
+      ? error.name
+      : "resend_error";
+  return deliveryFailed(
+    operation,
+    Number.isInteger(error.statusCode) ? `${name}:${error.statusCode}` : name,
+  );
+}
+
+function deliveryThrew(operation: string, error: unknown): NotificationResult {
+  return deliveryFailed(
+    operation,
+    isTimeoutError(error) ? "timeout" : "network_error",
+  );
+}
 
 /* ------------------------------------------------------------------ */
 /*  Contact form lead notifications                                    */
@@ -41,20 +105,21 @@ export function escapeHtml(input: string): string {
  * Sends the qualified-lead email via Resend. This REPLACES the old raw-only
  * contact-form email: the raw submission is included at the bottom of this
  * email so Kyle still has everything in one place, no duplicate notifications.
+ * Never throws.
  */
 export async function sendContactLeadEmail(
   data: ContactLeadNotificationData,
-): Promise<void> {
+  options: NotificationOptions = {},
+): Promise<NotificationResult> {
   try {
     const apiKey = process.env.RESEND_API_KEY;
     if (!apiKey) {
       console.error(
         "RESEND_API_KEY not configured, skipping contact lead email",
       );
-      return;
+      return { status: "not_configured" };
     }
 
-    const resend = new Resend(apiKey);
     const to = process.env.CONTACT_EMAIL || BUSINESS_EMAIL;
     const q = data.qualification;
     const tier = q?.score_tier ?? null;
@@ -85,7 +150,7 @@ export async function sendContactLeadEmail(
         `
       : "";
 
-    await resend.emails.send({
+    return await deliverEmail("contact_lead_email", apiKey, {
       from: `KYGR Lead Alerts <${BUSINESS_EMAIL}>`,
       to,
       replyTo: data.email,
@@ -133,21 +198,23 @@ export async function sendContactLeadEmail(
         "--- Original message ---",
         data.message,
       ].join("\n"),
-    });
+    }, options);
   } catch (error) {
-    console.error("Failed to send contact lead email:", error);
+    return deliveryThrew("contact_lead_email", error);
   }
 }
 
 /**
  * Posts the qualified-lead embed to Discord, color-coded by score tier.
+ * Never throws.
  */
 export async function sendContactLeadDiscord(
   data: ContactLeadNotificationData,
-): Promise<void> {
+  { timeoutMs = NOTIFICATION_TIMEOUT_MS }: Pick<NotificationOptions, "timeoutMs"> = {},
+): Promise<NotificationResult> {
   try {
     const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
-    if (!webhookUrl) return;
+    if (!webhookUrl) return { status: "not_configured" };
 
     const q = data.qualification;
     const tier = q?.score_tier ?? null;
@@ -199,25 +266,39 @@ export async function sendContactLeadDiscord(
       timestamp: new Date().toISOString(),
     };
 
-    await fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ embeds: [embed] }),
-    });
+    const response = await withTimeout(timeoutMs, (signal) =>
+      fetch(webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ embeds: [embed] }),
+        signal,
+      }),
+    );
+    void response.body?.cancel().catch(() => {});
+    return response.ok
+      ? { status: "sent" }
+      : deliveryFailed("contact_lead_discord", `http_${response.status}`);
   } catch (error) {
-    console.error("Failed to send contact lead Discord notification:", error);
+    // A fetch error can quote the webhook URL, which is a secret.
+    return deliveryThrew("contact_lead_discord", error);
   }
 }
 
+export type ContactLeadChannel = "email" | "discord";
+
 /**
- * Fan out a qualified contact-form lead to both Email and Discord. Each
- * underlying helper already swallows its own errors so one failing channel
- * won't block the other.
+ * Fan out a qualified contact-form lead to both Email and Discord. Neither
+ * helper throws, so one failing channel won't block the other.
  */
 export async function sendContactLeadNotifications(
   data: ContactLeadNotificationData,
-): Promise<void> {
-  await Promise.all([sendContactLeadEmail(data), sendContactLeadDiscord(data)]);
+  options: NotificationOptions = {},
+): Promise<Record<ContactLeadChannel, NotificationResult>> {
+  const [email, discord] = await Promise.all([
+    sendContactLeadEmail(data, options),
+    sendContactLeadDiscord(data, options),
+  ]);
+  return { email, discord };
 }
 
 /* ------------------------------------------------------------------ */
@@ -374,34 +455,40 @@ export function buildChatDigestEmail(data: ChatDigestEmailData): {
 /**
  * Sends the chat digest email via Resend. Mirrors the contact-form lead
  * email structure: AI scoring at the top, full transcript at the bottom,
- * everything in one place so Kyle can triage in his inbox.
+ * everything in one place so Kyle can triage in his inbox. Never throws: a
+ * failure is logged and returned, so the caller can record it and retry.
  */
 export async function sendChatDigestEmail(
   data: ChatDigestEmailData,
-): Promise<void> {
+  options: NotificationOptions = {},
+): Promise<NotificationResult> {
   try {
     const apiKey = process.env.RESEND_API_KEY;
     if (!apiKey) {
       console.error(
         "RESEND_API_KEY not configured, skipping chat digest email",
       );
-      return;
+      return { status: "not_configured" };
     }
 
-    const resend = new Resend(apiKey);
     const to = process.env.CONTACT_EMAIL || BUSINESS_EMAIL;
     const { subject, html, text } = buildChatDigestEmail(data);
 
-    await resend.emails.send({
-      from: `KYGR Chat Alerts <${BUSINESS_EMAIL}>`,
-      to,
-      replyTo: data.visitorEmail || undefined,
-      subject,
-      html,
-      text,
-    });
+    return await deliverEmail(
+      "chat_digest_email",
+      apiKey,
+      {
+        from: `KYGR Chat Alerts <${BUSINESS_EMAIL}>`,
+        to,
+        replyTo: data.visitorEmail || undefined,
+        subject,
+        html,
+        text,
+      },
+      options,
+    );
   } catch (error) {
-    console.error("Failed to send chat digest email:", error);
+    return deliveryThrew("chat_digest_email", error);
   }
 }
 

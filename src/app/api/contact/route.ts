@@ -1,7 +1,15 @@
-import { NextRequest, NextResponse } from "next/server";
-import { createAdminSupabaseClient } from "@/lib/supabase";
-import { qualifyLead } from "@/lib/leadQualification";
-import { sendContactLeadNotifications } from "@/lib/notifications";
+import { after, NextRequest, NextResponse } from "next/server";
+import {
+  deliverContactLeadNow,
+  deliverStoredContactLead,
+  storeContactLead,
+} from "@/lib/contactLeadDelivery";
+import { errorSummary } from "@/lib/safeError";
+
+// Covers the background qualification and notifications run in after().
+export const maxDuration = 120;
+
+const SUCCESS_MESSAGE = "Thank you for your message! I'll get back to you soon.";
 
 interface ContactFormData {
   name: string;
@@ -160,90 +168,44 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Persist the raw submission to Supabase first so we never lose a lead
-    // even if the downstream AI qualification or notification fans out fails.
-    const supabase = createAdminSupabaseClient();
-    const userAgent = request.headers.get("user-agent") ?? null;
+    // Persist the raw submission and queue its delivery first, so a lead
+    // survives a failed qualification, notification, or background task.
+    const lead = { name, email, subject, message };
+    const { leadId, deliveryId } = await storeContactLead(lead, {
+      ipAddress: clientIP,
+      userAgent: request.headers.get("user-agent") ?? null,
+    });
 
-    const { data: insertedLead, error: insertError } = await supabase
-      .from("contact_leads")
-      .insert({
-        name,
-        email,
-        subject,
-        message,
-        ip_address: clientIP,
-        user_agent: userAgent,
-      })
-      .select("id")
-      .single();
-
-    if (insertError || !insertedLead) {
-      console.error("Failed to persist contact lead:", insertError);
+    if (!deliveryId) {
+      // Nothing would retry this lead later, so deliver before answering.
+      const { delivered, qualification } = await deliverContactLeadNow(lead, leadId);
+      if (!delivered) {
+        return NextResponse.json(
+          { error: "An unexpected error occurred. Please try again later." },
+          { status: 500 },
+        );
+      }
       return NextResponse.json(
-        { error: "An unexpected error occurred. Please try again later." },
-        { status: 500 },
+        { message: SUCCESS_MESSAGE, tier: qualification?.score_tier ?? "medium" },
+        { status: 200 },
       );
     }
 
-    // Qualify the lead with Claude Haiku via OpenRouter. Returns null on
-    // missing key or any failure — the UI falls back to the medium tier so
-    // qualification failures never block form submission.
-    const qualification = await qualifyLead({ name, email, subject, message });
+    after(() => deliverStoredContactLead(deliveryId, lead));
 
-    // Write qualification results back to the row (best-effort — don't fail
-    // the request if this update fails).
-    if (qualification) {
-      const { error: updateError } = await supabase
-        .from("contact_leads")
-        .update({
-          qualified_at: new Date().toISOString(),
-          intent: qualification.intent,
-          project_type: qualification.project_type,
-          project_fit_score: qualification.project_fit_score,
-          budget_signal: qualification.budget_signal,
-          timeline: qualification.timeline,
-          seriousness_score: qualification.seriousness_score,
-          overall_score: qualification.overall_score,
-          score_tier: qualification.score_tier,
-          reasoning: qualification.reasoning,
-          recommended_action: qualification.recommended_action,
-          qualification_raw: qualification,
-        })
-        .eq("id", insertedLead.id);
-
-      if (updateError) {
-        console.error(
-          "Failed to update lead with qualification:",
-          updateError,
-        );
-      }
-    }
-
-    // Fan out notifications. Each channel swallows its own errors so one
-    // failing channel won't block the other or the response.
-    await sendContactLeadNotifications({
-      name,
-      email,
-      subject,
-      message,
-      qualification,
-    });
-
-    // Return the tier so the client can branch its success UI (high-intent
-    // leads see a Calendly CTA instead of the standard thank-you). If
-    // qualification failed, default to medium.
-    const tier = qualification?.score_tier ?? "medium";
-
+    // The tier isn't known yet. The form shows the standard thank-you and
+    // asks /api/contact/tier for it; high-intent leads then see a Consult
+    // call button.
     return NextResponse.json(
       {
-        message: "Thank you for your message! I'll get back to you soon.",
-        tier,
+        message: SUCCESS_MESSAGE,
+        tier: "medium",
+        ...(process.env.OPENROUTER_API_KEY ? { tierRef: deliveryId } : {}),
       },
       { status: 200 },
     );
   } catch (error) {
-    console.error("Contact form error:", error);
+    console.error("Contact form error:", errorSummary(error));
     return NextResponse.json(
       { error: "An unexpected error occurred. Please try again later." },
       { status: 500 },

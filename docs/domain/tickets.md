@@ -90,6 +90,14 @@ infer category, and add flags to Kyle's first Relay alert. A triage failure must
 ticket creation. Never return internal notes to a client. The editable rubric
 is `src/data/knowledge/ticket-triage.md`.
 
+The client ticket assistant (`/api/crm/tickets/assist`) and Kyle's reply
+draft (`/api/admin/tickets/[ticketId]/draft-reply`) stream through
+`modelTextStreamResponse` (see `docs/domain/visitor-assistant.md`). A model
+failure before any text is a 500 JSON error, and a later one breaks the
+stream. After a failure the assistant gives the client's text back. A failed
+draft restores what was in the reply box, or keeps the partial draft with a
+warning that it was cut off.
+
 ### Notion sync
 
 Per ADR-0001, each new Ticket gets one task in the KYGR Solutions HQ Tasks

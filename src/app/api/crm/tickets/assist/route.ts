@@ -4,6 +4,7 @@ import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { z } from "zod";
 import { requireApiClientUser } from "@/lib/api-auth";
 import { jsonError, jsonFromAuthError } from "@/lib/api-response";
+import { modelTextStreamResponse } from "@/lib/modelTextStream";
 import { readTriageGuidelines } from "@/lib/ticketTriage";
 
 export const runtime = "nodejs";
@@ -108,27 +109,25 @@ export async function POST(req: NextRequest) {
     description: body.draftDescription?.trim().slice(0, 5000) || null,
   });
 
-  try {
-    const openrouter = createOpenRouter({ apiKey });
+  const modelMessages: ModelMessage[] = trimmedMessages.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }));
 
-    const modelMessages: ModelMessage[] = trimmedMessages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
-
-    const result = streamText({
-      model: openrouter.chat("anthropic/claude-haiku-4.5"),
-      system: systemPrompt,
-      messages: modelMessages,
-      temperature: 0.4,
-    });
-
-    return result.toTextStreamResponse();
-  } catch (error) {
-    console.error("Ticket assist streaming failed:", error);
-    return jsonError(
-      "The ticket assistant is temporarily unavailable — the plain form still works.",
-      500,
-    );
-  }
+  return modelTextStreamResponse({
+    operation: "ticket_assist",
+    generate: (callbacks) =>
+      streamText({
+        ...callbacks,
+        model: createOpenRouter({ apiKey }).chat("anthropic/claude-haiku-4.5"),
+        system: systemPrompt,
+        messages: modelMessages,
+        temperature: 0.4,
+      }),
+    unavailable: () =>
+      jsonError(
+        "The ticket assistant is temporarily unavailable — the plain form still works.",
+        500,
+      ),
+  });
 }

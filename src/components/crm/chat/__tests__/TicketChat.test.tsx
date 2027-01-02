@@ -193,6 +193,42 @@ describe("TicketChat reply box", () => {
     expect(url).toBe(`/api/admin/tickets/${TICKET}/draft-reply`);
     expect(JSON.parse(init.body as string)).toEqual({ instructions: "say it's fixed" });
   });
+
+  it("reports an empty AI draft and keeps my message and instructions", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fetchMock.mockResolvedValueOnce(new Response("  ", { status: 200 }));
+    renderChat();
+    const box = screen.getByRole("textbox", { name: "Text client" });
+    fireEvent.change(box, { target: { value: "My own words" } });
+
+    fireEvent.click(screen.getByText("Draft with AI"));
+    fireEvent.change(screen.getByLabelText("Instructions for the draft"), { target: { value: "say it's fixed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Draft reply" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't draft a reply");
+    expect(box).toHaveValue("My own words");
+    expect(screen.getByLabelText("Instructions for the draft")).toHaveValue("say it's fixed");
+    vi.restoreAllMocks();
+  });
+
+  it("warns when an AI draft is cut off", async () => {
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) controller.error(new TypeError("network error"));
+        else controller.enqueue(new TextEncoder().encode("Hi Jane,"));
+        sent = true;
+      },
+    });
+    fetchMock.mockResolvedValueOnce(new Response(body, { status: 200 }));
+    renderChat();
+
+    fireEvent.click(screen.getByText("Draft with AI"));
+    fireEvent.click(screen.getByRole("button", { name: "Draft reply" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("cut off");
+    expect(screen.getByRole("textbox", { name: "Text client" })).toHaveValue("Hi Jane,");
+  });
 });
 
 describe("TicketChat delivery", () => {

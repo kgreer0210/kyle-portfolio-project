@@ -11,7 +11,7 @@ import {
   buildReplyDraftPrompt,
   type DraftThreadMessage,
 } from "@/lib/ticketReplyDraft";
-import { errorSummary } from "@/lib/safeError";
+import { modelTextStreamResponse } from "@/lib/modelTextStream";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -91,29 +91,28 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     };
   });
 
-  try {
-    const result = streamText({
-      model: createOpenRouter({ apiKey }).chat(REPLY_DRAFT_MODEL),
-      system: REPLY_DRAFT_SYSTEM_PROMPT,
-      prompt: buildReplyDraftPrompt({
-        organizationName: organization?.name || "Client",
-        clientName: organization?.primary_contact_name || null,
-        ticket: {
-          title: ticket.title as string,
-          description: ticket.description as string,
-          status: ticket.status as string,
-          outOfScope: Boolean(ticket.out_of_scope),
-          costAmount: (ticket.cost_amount as number | null) ?? null,
-        },
-        messages: thread,
-        instructions: parsed.data.instructions || null,
+  return modelTextStreamResponse({
+    operation: "reply_draft",
+    generate: (callbacks) =>
+      streamText({
+        ...callbacks,
+        model: createOpenRouter({ apiKey }).chat(REPLY_DRAFT_MODEL),
+        system: REPLY_DRAFT_SYSTEM_PROMPT,
+        prompt: buildReplyDraftPrompt({
+          organizationName: organization?.name || "Client",
+          clientName: organization?.primary_contact_name || null,
+          ticket: {
+            title: ticket.title as string,
+            description: ticket.description as string,
+            status: ticket.status as string,
+            outOfScope: Boolean(ticket.out_of_scope),
+            costAmount: (ticket.cost_amount as number | null) ?? null,
+          },
+          messages: thread,
+          instructions: parsed.data.instructions || null,
+        }),
+        temperature: 0.4,
       }),
-      temperature: 0.4,
-    });
-
-    return result.toTextStreamResponse();
-  } catch (error) {
-    console.error("Reply draft error:", errorSummary(error));
-    return jsonError("Couldn't draft a reply right now.", 500);
-  }
+    unavailable: () => jsonError("Couldn't draft a reply right now.", 500),
+  });
 }

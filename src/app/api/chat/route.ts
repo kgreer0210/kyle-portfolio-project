@@ -9,6 +9,8 @@ import {
   shouldAskForContact,
 } from "@/lib/chatContact";
 import {
+  CONVERSATION_ENDED,
+  CONVERSATION_ENDED_CODE,
   guardChatRequest,
   type GuardDecision,
   type GuardDeps,
@@ -16,8 +18,10 @@ import {
 import {
   appendMessage,
   getConversationState,
+  getConversationTranscript,
   upsertConversation,
 } from "@/lib/chatStorage";
+import { modelTextStreamResponse } from "@/lib/modelTextStream";
 import { createMemoryRateLimiter, getClientIp } from "@/lib/rateLimit";
 import { getSharedRateLimiter } from "@/lib/sharedRateLimiter";
 import {
@@ -41,6 +45,11 @@ const chatRequestSchema = z.object({
   // The widget sends at most the last 40 turns; the route keeps the last 40.
   messages: z.array(z.unknown()).min(1).max(100),
   turnstileToken: z.string().max(TURNSTILE_MAX_TOKEN_LENGTH).nullish(),
+  // Set by widgets that recover from `conversation_ended`.
+  canContinue: z.boolean().nullish(),
+  continuedFrom: z.string().regex(UUID_REGEX).nullish(),
+  // The widget asks again for a reply to a message that is already stored.
+  retry: z.boolean().nullish(),
 });
 
 const chatMessageSchema = z.object({
@@ -79,6 +88,30 @@ function storageUnavailable(error: unknown) {
     },
     503,
   );
+}
+
+/**
+ * Nothing was stored. A widget loaded before this code existed restores the
+ * visitor's message only for codes it knows.
+ */
+function conversationEnded(canContinue: boolean | null | undefined) {
+  return json(
+    canContinue
+      ? { error: CONVERSATION_ENDED.message, code: CONVERSATION_ENDED.code }
+      : {
+          error:
+            "This chat has ended, so I haven't sent that. Please copy your message, refresh the page, and send it again.",
+          code: "storage_unavailable",
+        },
+    CONVERSATION_ENDED.status,
+  );
+}
+
+/** Whether this conversation's latest user message is the one being retried. */
+async function isAlreadyStored(conversationId: string, content: string) {
+  const { messages } = await getConversationTranscript(conversationId);
+  const userMessages = messages.filter((m) => m.role === "user");
+  return userMessages[userMessages.length - 1]?.content === content;
 }
 
 function buildGuardDeps(): GuardDeps {
@@ -179,6 +212,9 @@ export async function POST(req: NextRequest) {
     return storageUnavailable(error);
   }
   if (!decision.ok) {
+    if (decision.code === "conversation_ended") {
+      return conversationEnded(body.canContinue);
+    }
     return json(
       {
         error: decision.message,
@@ -200,11 +236,28 @@ export async function POST(req: NextRequest) {
   // tab close can't lose it. The widget's email form value only fills a gap:
   // it is re-sent on every turn, so letting it overwrite would undo an
   // in-chat correction.
+  // A new conversation that continues an ended one inherits its contact
+  // details. This runs after the guard, so it needs its own Turnstile pass.
+  let known = decision.conversation.contact;
+  let continuedFrom: string | null = null;
+  if (!decision.conversation.exists && body.continuedFrom) {
+    const previousId = body.continuedFrom.toLowerCase();
+    try {
+      const previous = await getConversationState(previousId);
+      if (previous.ended) {
+        known = previous.contact;
+        continuedFrom = previousId;
+      }
+    } catch (error) {
+      return storageUnavailable(error);
+    }
+  }
+
   const formEmail = extractEmails(body.visitorEmail ?? "")[0] ?? null;
   const contact = mergeContactFromMessage(
     {
-      email: decision.conversation.contact.email ?? formEmail,
-      phone: decision.conversation.contact.phone,
+      email: known.email ?? formEmail,
+      phone: known.phone,
     },
     lastUserMessage.content,
   );
@@ -222,9 +275,20 @@ export async function POST(req: NextRequest) {
       visitorEmail: contact.email,
       visitorPhone: contact.phone,
       turnstileState: decision.turnstileState,
+      ...(continuedFrom ? { continuedFrom } : {}),
     });
-    await appendMessage(conversationId, "user", lastUserMessage.content);
+    const stored =
+      body.retry &&
+      decision.conversation.exists &&
+      (await isAlreadyStored(conversationId, lastUserMessage.content));
+    if (!stored) {
+      await appendMessage(conversationId, "user", lastUserMessage.content);
+    }
   } catch (error) {
+    // Ended after the guard read it; the database refused the message.
+    if (error instanceof Error && "code" in error && error.code === CONVERSATION_ENDED_CODE) {
+      return conversationEnded(body.canContinue);
+    }
     return storageUnavailable(error);
   }
 
@@ -236,42 +300,44 @@ export async function POST(req: NextRequest) {
     messageCount: trimmedMessages.filter((m) => m.role === "user").length,
   });
 
-  try {
-    const openrouter = createOpenRouter({ apiKey });
+  const modelMessages: ModelMessage[] = trimmedMessages.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }));
 
-    const modelMessages: ModelMessage[] = trimmedMessages.map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
-
-    const result = streamText({
-      model: openrouter.chat("anthropic/claude-haiku-4.5"),
-      system: systemPrompt,
-      messages: modelMessages,
-      temperature: 0.6,
-      // Persist the assistant's final response once streaming completes.
-      // This runs after the stream has been fully consumed by the client.
-      onFinish: async ({ text }) => {
-        if (text && text.trim().length > 0) {
-          try {
-            await appendMessage(conversationId, "assistant", text);
-          } catch {
-            // Already logged without content; the visitor has their reply.
+  return modelTextStreamResponse({
+    operation: "chat",
+    headers: {
+      "X-Conversation-Id": conversationId,
+    },
+    generate: (callbacks) =>
+      streamText({
+        ...callbacks,
+        model: createOpenRouter({ apiKey }).chat("anthropic/claude-haiku-4.5"),
+        system: systemPrompt,
+        messages: modelMessages,
+        temperature: 0.6,
+        // Persist the assistant's final response once streaming completes.
+        // This runs after the stream has been fully consumed by the client.
+        onFinish: async ({ text }) => {
+          if (text && text.trim().length > 0) {
+            try {
+              await appendMessage(conversationId, "assistant", text);
+            } catch {
+              // Already logged without content; the visitor has their reply.
+            }
           }
-        }
-      },
-    });
-
-    return result.toTextStreamResponse({
-      headers: {
-        "X-Conversation-Id": conversationId,
-      },
-    });
-  } catch (error) {
-    console.error("Chat streaming failed:", error);
-    return json(
-      { error: "Sorry, the chat service is temporarily unavailable." },
-      500,
-    );
-  }
+        },
+      }),
+    // Unlike every other code, the visitor's message is already stored.
+    unavailable: () =>
+      json(
+        {
+          error:
+            "Your message was saved, but I couldn't reply just now. Please try again in a moment, or reach me directly.",
+          code: "model_unavailable",
+        },
+        502,
+      ),
+  });
 }
