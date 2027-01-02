@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const sweep = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/contactLeadDelivery", () => ({ sweepContactLeadDeliveries: sweep }));
+const chatSweep = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/chatDigestDelivery", () => ({ sweepChatDigests: chatSweep }));
 
 import { GET, maxDuration } from "@/app/api/cron/lead-delivery/route";
 
@@ -11,6 +13,7 @@ const call = (authorization = "Bearer test-secret") =>
 
 beforeEach(() => {
   sweep.mockReset();
+  chatSweep.mockReset().mockResolvedValue({ attempted: 1 });
   vi.stubEnv("CRON_SECRET", "test-secret");
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -39,8 +42,31 @@ describe("/api/cron/lead-delivery", () => {
     expect(await response.json()).toMatchObject({ ok: false, contactLeads: { error: "sweep_failed" } });
   });
 
+  it("runs the chat digest sweep under the same deadline", async () => {
+    sweep.mockResolvedValue({ attempted: 2 });
+    const response = await call();
+    expect(await response.json()).toMatchObject({ ok: true, chatDigests: { attempted: 1 } });
+    expect(chatSweep.mock.calls[0][0]).toEqual(sweep.mock.calls[0][0]);
+  });
+
+  it("keeps each sweep running when the other throws", async () => {
+    sweep.mockRejectedValue(new Error("down"));
+    expect(await (await call()).json()).toMatchObject({ chatDigests: { attempted: 1 } });
+
+    sweep.mockResolvedValue({ attempted: 2 });
+    chatSweep.mockRejectedValue(new Error("down"));
+    const response = await call();
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({
+      ok: false,
+      contactLeads: { attempted: 2 },
+      chatDigests: { error: "sweep_failed" },
+    });
+  });
+
   it("runs nothing without the secret", async () => {
     expect((await call("Bearer wrong")).status).toBe(401);
     expect(sweep).not.toHaveBeenCalled();
+    expect(chatSweep).not.toHaveBeenCalled();
   });
 });

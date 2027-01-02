@@ -143,6 +143,7 @@ function transcriptToText(messages: ChatMessageRecord[]): string {
 export async function scoreChatTranscript(
   messages: ChatMessageRecord[],
   visitorMeta: { name: string | null; email: string | null },
+  abortSignal?: AbortSignal,
 ): Promise<ChatLeadScoring | null> {
   const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) {
@@ -172,6 +173,7 @@ export async function scoreChatTranscript(
       prompt: userPrompt,
       output: Output.object({ schema: chatScoringSchema }),
       temperature: 0,
+      abortSignal,
     });
 
     const normalized = {

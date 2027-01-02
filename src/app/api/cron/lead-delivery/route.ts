@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { sweepChatDigests } from "@/lib/chatDigestDelivery";
 import { sweepContactLeadDeliveries } from "@/lib/contactLeadDelivery";
 import { isAuthorizedCron } from "@/lib/cronAuth";
 import { errorSummary } from "@/lib/safeError";
@@ -16,10 +17,14 @@ interface Sweep {
 }
 
 /** Add a sweep here to run it on the same schedule. */
-const SWEEPS: Sweep[] = [{ name: "contactLeads", run: sweepContactLeadDeliveries }];
+const SWEEPS: Sweep[] = [
+  { name: "contactLeads", run: sweepContactLeadDeliveries },
+  { name: "chatDigests", run: sweepChatDigests },
+];
 
 /**
- * Daily (vercel.json): retries Lead notifications that failed or never ran.
+ * Daily (vercel.json): retries Lead notifications and chat digests that
+ * failed or never ran, and ends idle chat conversations.
  * Sweeps run side by side, so one that is slow or throws holds up no other.
  * The answer is 500 when any sweep threw.
  */

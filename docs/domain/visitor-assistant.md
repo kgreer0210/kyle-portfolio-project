@@ -38,7 +38,7 @@ Abuse protection and contact capture (see README "Chat abuse protection"):
   `storage_unavailable` JSON before the model runs, and never continues on an
   unknown contact state.
 - Rejections are non-streaming JSON with a `code` (`turnstile_required`,
-  `turnstile_failed`, `turnstile_unavailable`, `storage_unavailable`, `rate_limited`, `invalid_request`) that the widget uses to
+  `turnstile_failed`, `turnstile_unavailable`, `storage_unavailable`, `rate_limited`, `conversation_ended`, `invalid_request`) that the widget uses to
   restore the message for a retry.
 
 `diagnostic-questions.md` keeps its historical filename but now contains the
@@ -48,5 +48,26 @@ visitor-intent response guide. Do not rename it without updating the loader.
 after 10 seconds and returns `sent`, `not_configured`, or `failed` with a
 content-free error code, which it also logs. It accepts an optional Resend
 `idempotencyKey`; a retry under the same key must send the same content.
-`/api/cron/lead-delivery` runs a list of independent sweeps and is where a
-digest retry sweep belongs.
+
+An ended conversation takes no more messages. `/api/chat` answers 409
+`conversation_ended` after the rate limits and before Turnstile, and a
+database trigger refuses a message when the conversation ends between that
+check and the write. A reply that finishes after the end is not stored.
+Widgets loaded before this change get the same refusal as
+`storage_unavailable`, which makes them keep the visitor's message.
+
+The widget keeps its conversation id across a reload or a return from the
+back-forward cache. When the server says that conversation ended, the widget
+starts a new one, gets a fresh Turnstile token, and resends the message once,
+keeping the earlier messages on screen. If that fails, the message goes back
+in the composer. The new conversation is linked to the old one
+(`continued_from`), inherits its contact details on the server, and its
+digest includes the earlier messages.
+
+`src/lib/chatDigestDelivery.ts` ends a conversation and queues its digest in
+one transaction, then builds the digest from what was stored. A failed claim
+answers 503. Scoring is limited to 20 seconds and saved before the first
+send, so retries repeat the same email under `chat-digest/<id>`. The
+`chatDigests` sweep in `/api/cron/lead-delivery` retries failed digests up to
+five attempts and ends conversations idle for an hour. It skips conversations
+created before `20270102195100_chat_digest_deliveries.sql`.

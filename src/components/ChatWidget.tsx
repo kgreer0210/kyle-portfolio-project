@@ -30,6 +30,10 @@ interface ChatMessage {
 
 interface PersistedState {
   conversationId: string | null;
+  /** The ended conversation this one continues. */
+  continuedFrom?: string | null;
+  /** True until the server accepts a message in the continuation. */
+  continuationPending?: boolean;
   visitorName: string | null;
   visitorEmail: string | null;
   messages: ChatMessage[];
@@ -57,6 +61,8 @@ function loadPersistedState(): PersistedState {
     const parsed = JSON.parse(raw) as PersistedState;
     return {
       conversationId: parsed.conversationId ?? null,
+      continuedFrom: parsed.continuedFrom ?? null,
+      continuationPending: parsed.continuationPending === true,
       visitorName: parsed.visitorName ?? null,
       visitorEmail: parsed.visitorEmail ?? null,
       messages: Array.isArray(parsed.messages) ? parsed.messages : [],
@@ -154,9 +160,10 @@ export default function ChatWidget({
   const [confirmingEnd, setConfirmingEnd] = useState(false);
 
   // Turnstile only gates the first message of a conversation. The server
-  // remembers the pass, so a restored conversation never needs a new token.
+  // remembers the pass, so a restored conversation needs a new token only
+  // when the server has ended it and a new one continues the chat.
   const [gateAccepted, setGateAccepted] = useState(
-    persisted.messages.length > 0,
+    persisted.messages.length > 0 && !persisted.continuationPending,
   );
   const gateAcceptedRef = useRef(gateAccepted);
   // The security check could not run or complete. Shows a retry button and
@@ -189,6 +196,7 @@ export default function ChatWidget({
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const conversationIdRef = useRef<string | null>(persisted.conversationId);
+  const continuedFromRef = useRef<string | null>(persisted.continuedFrom ?? null);
   // Mirrors of name/email so the pagehide handler (registered once at
   // mount) can read the latest values when the visitor closes the tab.
   // Reading them from React state in the handler would close over stale
@@ -204,11 +212,13 @@ export default function ChatWidget({
   useEffect(() => {
     persistState({
       conversationId,
+      continuedFrom: continuedFromRef.current,
+      continuationPending: Boolean(continuedFromRef.current) && !gateAccepted,
       visitorName: name,
       visitorEmail: email,
       messages,
     });
-  }, [conversationId, name, email, messages]);
+  }, [conversationId, name, email, messages, gateAccepted]);
 
   // Keep refs in sync so the pagehide handler + cleanup paths read the
   // latest values without taking these as effect dependencies.
@@ -256,7 +266,9 @@ export default function ChatWidget({
 
   // Fire the end-of-conversation digest when the visitor leaves the page.
   // Reads name/email from refs so a tab close right after the visitor
-  // saves their email still includes that lead info in the digest.
+  // saves their email still includes that lead info in the digest. The id
+  // stays in storage: if the visitor comes back (reload or back-forward
+  // cache), the server says whether it ended and sendMessage recovers.
   useEffect(() => {
     const handler = () => {
       const id = conversationIdRef.current;
@@ -302,7 +314,9 @@ export default function ChatWidget({
       // while this stream is still resolving, we use this captured value
       // to detect that we shouldn't mutate state for the now-orphaned
       // assistant response.
-      const startConversationId = ctx.conversationId;
+      let startConversationId = ctx.conversationId;
+      let continued = false;
+      let accepted = false;
 
       setStreaming(true);
       setStreamingText("");
@@ -310,35 +324,72 @@ export default function ChatWidget({
       setVerificationBlocked(false);
       let usedToken = false;
       try {
-        // First message only. No token means no request: a blocked or failed
-        // script must never become a way around verification.
-        let turnstileFields: { turnstileToken?: string } = {};
-        if (turnstileSiteKey && !gateAcceptedRef.current) {
-          const result = await getTurnstileToken();
-          if (!result.token) {
-            setVerificationBlocked(true);
-            setError(
-              "The security check didn't load. A content blocker or browser setting may be stopping it.",
-            );
-            return "rejected";
+        const post = async (): Promise<Response | null> => {
+          // First message only. No token means no request: a blocked or
+          // failed script must never become a way around verification.
+          let turnstileFields: { turnstileToken?: string } = {};
+          usedToken = false;
+          if (turnstileSiteKey && !gateAcceptedRef.current) {
+            const result = await getTurnstileToken();
+            if (continued && controller.signal.aborted) return null;
+            if (!result.token) {
+              setVerificationBlocked(true);
+              setError(
+                "The security check didn't load. A content blocker or browser setting may be stopping it.",
+              );
+              return null;
+            }
+            usedToken = true;
+            turnstileFields = { turnstileToken: result.token };
           }
-          usedToken = true;
-          turnstileFields = { turnstileToken: result.token };
-        }
 
-        const response = await fetch("/api/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            conversationId: ctx.conversationId,
-            visitorName: ctx.visitorName,
-            visitorEmail: ctx.visitorEmail,
-            // The server only reads the most recent 40 turns.
-            messages: nextMessages.slice(-40),
-            ...turnstileFields,
-          }),
-        });
+          return fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              conversationId: startConversationId,
+              canContinue: true,
+              ...(continuedFromRef.current
+                ? { continuedFrom: continuedFromRef.current }
+                : {}),
+              visitorName: ctx.visitorName,
+              visitorEmail: ctx.visitorEmail,
+              // The server only reads the most recent 40 turns.
+              messages: nextMessages.slice(-40),
+              ...turnstileFields,
+            }),
+          });
+        };
+
+        let response = await post();
+        if (!response) return "rejected";
+
+        // The server ended this conversation (the page was left, or the chat
+        // sat idle) and stored nothing. Continue once in a new conversation,
+        // which needs its own security check.
+        if (response.status === 409) {
+          const refusal = await response.clone().json().catch(() => ({}));
+          if (refusal.code === "conversation_ended") {
+            if (
+              controller.signal.aborted ||
+              conversationIdRef.current !== startConversationId
+            ) {
+              return "ok";
+            }
+            continued = true;
+            continuedFromRef.current = startConversationId;
+            startConversationId = newConversationId();
+            conversationIdRef.current = startConversationId;
+            setConversationId(startConversationId);
+            resetTurnstile();
+            gateAcceptedRef.current = false;
+            setGateAccepted(false);
+
+            response = await post();
+            if (!response) return controller.signal.aborted ? "ok" : "rejected";
+          }
+        }
 
         if (!response.ok || !response.body) {
           const errBody = await response.json().catch(() => ({}));
@@ -350,7 +401,8 @@ export default function ChatWidget({
             code === "turnstile_failed" ||
             code === "turnstile_unavailable" ||
             code === "storage_unavailable" ||
-            code === "rate_limited";
+            code === "rate_limited" ||
+            code === "conversation_ended";
           if (code.startsWith("turnstile_")) {
             gateAcceptedRef.current = false;
             setGateAccepted(false);
@@ -358,8 +410,9 @@ export default function ChatWidget({
           if (code === "turnstile_unavailable") setVerificationBlocked(true);
           if (usedToken) resetTurnstile();
           setError(errBody.error || `Chat request failed (${response.status})`);
-          return rejected ? "rejected" : "failed";
+          return rejected || continued ? "rejected" : "failed";
         }
+        accepted = true;
         gateAcceptedRef.current = true;
         setGateAccepted(true);
 
@@ -416,7 +469,7 @@ export default function ChatWidget({
             : "Something went wrong. Please try again.";
         setError(message);
         if (usedToken) resetTurnstile();
-        return "failed";
+        return continued && !accepted ? "rejected" : "failed";
       } finally {
         if (streamAbortRef.current === controller) {
           streamAbortRef.current = null;
@@ -510,6 +563,7 @@ export default function ChatWidget({
       clearPersistedState();
       setConversationId(null);
       conversationIdRef.current = null;
+      continuedFromRef.current = null;
       setName(null);
       setEmail(null);
       setMessages([]);

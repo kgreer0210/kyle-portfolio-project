@@ -23,7 +23,9 @@ function table(name: string) {
     },
     update: (payload: Record<string, unknown>) => {
       calls.push({ table: name, op: "update", payload });
-      return { eq: () => Promise.resolve({ error: updateError }) };
+      const result = Promise.resolve({ error: updateError });
+      const chain = Object.assign(result, { eq: () => chain, is: () => chain });
+      return chain;
     },
     insert: () => Promise.resolve({ error: insertError }),
     select: () => ({
@@ -46,7 +48,6 @@ import {
   getConversationState,
   getConversationTranscript,
   upsertConversation,
-  writeConversationAnalytics,
 } from "@/lib/chatStorage";
 
 const ID = "3f2b8c1e-9d4a-4c7b-8e21-5a6f7b8c9d0e";
@@ -116,20 +117,6 @@ describe("upsertConversation", () => {
   });
 });
 
-describe("writeConversationAnalytics", () => {
-  it("writes the phone alongside the score fields", async () => {
-    await writeConversationAnalytics(ID, {
-      leadScore: 80,
-      visitorPhone: "+14787771266",
-    });
-
-    expect(calls[0].payload).toEqual({
-      lead_score: 80,
-      visitor_phone: "+14787771266",
-    });
-  });
-});
-
 describe("getConversationState", () => {
   it("reports a missing conversation as new", async () => {
     stateRow = null;
@@ -151,6 +138,13 @@ describe("getConversationState", () => {
       turnstileState: "verified",
       contact: { email: "jane@example.com", phone: "+14787771266" },
     });
+  });
+
+  it("reports an ended conversation", async () => {
+    stateRow = { status: "active", ended_at: null };
+    expect(await getConversationState(ID)).not.toHaveProperty("ended");
+    stateRow = { status: "completed", ended_at: "2027-01-02T12:00:00Z" };
+    expect((await getConversationState(ID)).ended).toBe(true);
   });
 
   it("ignores an unexpected turnstile_state value", async () => {

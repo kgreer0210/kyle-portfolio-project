@@ -224,12 +224,28 @@ JSON (`storage_unavailable`, a friendly "try again" message with no request
 content) **before** the model runs, and the widget puts the message back so the
 visitor can resend. Proceeding on an unknown state would have skipped writes
 that restore a stored email, phone, or Turnstile pass. The same applies to
-`/api/chat/end`: a failed read answers 503 and leaves the conversation active so
-a later call can still finalize it and send the digest. Storage errors are
+`/api/chat/end`: a failed read or claim answers 503 and leaves the conversation
+active so a later call or the daily sweep can still finalize it and send the
+digest. Storage errors are
 logged by operation and database code only, never the message, details, or
 payload. Because writes now fail visibly, **apply the migrations before
 deploying** (a missing `visitor_phone` or `turnstile_state` column fails the
 write for a message that carries a phone or a Turnstile pass).
+
+### Chat digest delivery
+
+Leaving the page ends the chat conversation, and an ended conversation
+accepts no more messages. If the visitor comes back and keeps typing, the
+widget continues in a new linked conversation, which passes Turnstile and the
+new-conversation rate limit again and keeps the contact details already
+captured.
+
+`/api/cron/lead-delivery` also ends conversations that have been idle for an
+hour and retries digests that failed, up to five attempts. Because that cron
+is daily, such a digest can arrive up to a day late. Apply
+`20270102195100_chat_digest_deliveries.sql` before deploying; without it
+`/api/chat/end` answers 503 and the sweep fails. Conversations created before
+that migration are never swept.
 
 ### Contact form delivery
 

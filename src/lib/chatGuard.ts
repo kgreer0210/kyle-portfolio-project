@@ -16,13 +16,16 @@ export interface ConversationState {
   /** Set server-side only. null means the conversation has not passed the gate. */
   turnstileState: TurnstileState | null;
   contact: VisitorContact;
+  /** Present once the conversation was finalized; it takes no more messages. */
+  ended?: true;
 }
 
 export type ChatRejectionCode =
   | "turnstile_required"
   | "turnstile_failed"
   | "turnstile_unavailable"
-  | "rate_limited";
+  | "rate_limited"
+  | "conversation_ended";
 
 export type GuardDecision =
   | {
@@ -33,7 +36,7 @@ export type GuardDecision =
     }
   | {
       ok: false;
-      status: 403 | 429 | 503;
+      status: 403 | 409 | 429 | 503;
       code: ChatRejectionCode;
       message: string;
       retryAfterSeconds?: number;
@@ -75,6 +78,16 @@ function rateLimited(retryAfterSeconds: number): GuardDecision {
     retryAfterSeconds,
   };
 }
+
+/** SQLSTATE raised by the chat_messages_require_active trigger. */
+export const CONVERSATION_ENDED_CODE = "KC409";
+
+export const CONVERSATION_ENDED = {
+  ok: false,
+  status: 409,
+  code: "conversation_ended",
+  message: "This chat had ended, so I haven't sent that. Please send it again.",
+} as const satisfies GuardDecision;
 
 const TURNSTILE_REQUIRED: GuardDecision = {
   ok: false,
@@ -162,6 +175,9 @@ export async function guardChatRequest(
 
   const wait = longestDenial(await deps.limiter.hit(checks));
   if (wait !== null) return rateLimited(wait);
+
+  // Before Turnstile, so no token is spent on a conversation that is over.
+  if (conversation.ended) return CONVERSATION_ENDED;
 
   const pass = (turnstileState: TurnstileState | null): GuardDecision => ({
     ok: true,
